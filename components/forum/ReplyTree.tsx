@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useTransition } from 'react';
+import { useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
@@ -59,14 +59,17 @@ function ReplyNodeItem({
   const [isReplyPending, startReplyTransition] = useTransition();
   const [isModPending, startModTransition] = useTransition();
 
-  useEffect(() => {
+  const syncKey = `${node.id}|${node.user_has_voted}|${node.vote_count}|${node.is_hidden}`;
+  const [prevSyncKey, setPrevSyncKey] = useState(syncKey);
+  if (prevSyncKey !== syncKey) {
+    setPrevSyncKey(syncKey);
     setVoted(node.user_has_voted);
     setVoteCount(node.vote_count);
     setIsHidden(node.is_hidden);
     if (node.is_hidden) {
       setReplyOpen(false);
     }
-  }, [node.id, node.user_has_voted, node.vote_count, node.is_hidden]);
+  }
 
   const authorLabel = node.author.display_name || node.author.username;
 

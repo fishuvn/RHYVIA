@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useTransition } from 'react';
+import { useState, useTransition } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -66,20 +66,16 @@ export function ThreadDetailClient({ detail }: ThreadDetailClientProps) {
   const [isModPending, startModTransition] = useTransition();
   const [isFlagPending, startFlagTransition] = useTransition();
 
-  useEffect(() => {
+  const syncKey = `${thread.id}|${thread.user_has_voted}|${thread.vote_count}|${thread.is_pinned}|${thread.is_locked}|${thread.is_hidden}`;
+  const [prevSyncKey, setPrevSyncKey] = useState(syncKey);
+  if (prevSyncKey !== syncKey) {
+    setPrevSyncKey(syncKey);
     setVoted(thread.user_has_voted);
     setVoteCount(thread.vote_count);
     setIsPinned(thread.is_pinned);
     setIsLocked(thread.is_locked);
     setIsHidden(thread.is_hidden);
-  }, [
-    thread.id,
-    thread.user_has_voted,
-    thread.vote_count,
-    thread.is_pinned,
-    thread.is_locked,
-    thread.is_hidden,
-  ]);
+  }
 
   const authorLabel = thread.author.display_name || thread.author.username;
 

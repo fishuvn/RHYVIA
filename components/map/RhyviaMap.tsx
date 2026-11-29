@@ -345,17 +345,18 @@ export function RhyviaMap({
     const container = containerRef.current;
     if (!container) return;
 
-    if (!hasWebGLSupport()) {
-      setWebglUnavailable(true);
-      onBoundsChangeRef.current?.(FALLBACK_WORLD_BOUNDS);
-      return;
-    }
-
     let cancelled = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let mapInstance: MapLibreMap | null = null;
 
     async function initMap() {
+      if (!hasWebGLSupport()) {
+        if (!cancelled) {
+          setWebglUnavailable(true);
+          onBoundsChangeRef.current?.(FALLBACK_WORLD_BOUNDS);
+        }
+        return;
+      }
       try {
         const mod = await import('maplibre-gl');
         const maplibregl = mod.default;

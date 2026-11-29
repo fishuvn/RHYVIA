@@ -1,235 +1,141 @@
-<div align="center">
+# RHYVIA
 
-<img src="https://img.shields.io/badge/Next.js-16-black?style=for-the-badge&logo=next.js" />
-<img src="https://img.shields.io/badge/TypeScript-5-3178C6?style=for-the-badge&logo=typescript&logoColor=white" />
-<img src="https://img.shields.io/badge/Tailwind_CSS-v4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white" />
-<img src="https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" />
+**One rhythm. Many worlds.**
 
-# 🎵 MaiMap
-
-**Community-driven arcade locator for maimai DX**
-
-Find arcades, share tips, and connect with the community — across Vietnam, Australia, and beyond.
-
-[🗺️ View Map](#) · [📋 Browse Locations](#) · [🛡️ Admin Panel](#)
-
-</div>
+The community platform for rhythm-game enthusiasts worldwide — find arcades with specific rhythm games near you, check live cabinet status and problem reports, browse song & chart databases with YouTube gameplay video search, and join local and global forum threads.
 
 ---
 
-## ✨ Features
+## Features
 
-### For Players
-- 🗺️ **Interactive Map** — Leaflet-powered dark map with custom pins for all 60+ arcade locations
-- 📋 **List View** — Browse locations grouped by country with search & filters
-- ✅ **Verified Badges** — Community-verified locations marked by moderators
-- 💬 **Community Posts** — Share tips, hours, and news for each location
-- 🧵 **Threaded Comments** — Reply to posts with nested comment support
-- 🚩 **Report System** — Flag inappropriate content for review
-- 🔐 **Authentication** — Register/login with secure JWT-based sessions
-- 👤 **Edit Profile** — Update username, email, bio, and password from the navbar dropdown
-
-### For Moderators
-- 📥 **Content Queue** — Approve, hide, or delete pending posts and comments
-- 🚩 **Report Queue** — Resolve or dismiss community reports
-- 📍 **Location Management** — Verify locations, edit details, and **reposition map pins** via an interactive Google Maps picker
-
-### For Admins
-- 👥 **User Management** — Ban/unban users, assign roles (user / moderator / admin)
-- 🔒 **Self-protection** — Admins cannot ban or demote their own account
-- ⚙️ **Site Settings** — Toggle post/comment approval requirements, keyword filters
+- **Worldwide Arcade Map & Live GPS (`/map`)** — MapLibre GL JS over free OpenFreeMap / OpenStreetMap vector tiles (no Google Maps API key lock-in), browser live geolocation (`watchPosition`), PostGIS radius & viewport search, multi-game filtering, verified & working-only toggles, and address/city search via `/api/geocode`.
+- **Venue Detail, Cabinets & Audited Updates (`/venues/[slug]`, `/venues/new`)** — Per-cabinet tracking (edition, payment method, credit/coin cost, working status, 1-tap player "Confirm working"), instant problem reports for logged-in users, moderated venue additions/edits with `base_revision_id` optimistic concurrency, granular cabinet diffs, and immutable public revision history (`venue_revisions`).
+- **Song & Chart Database (`/songs`)** — Inspired by `arcade-songs.zetaraku.dev`. Searchable per-game song & chart database with title, artist, genre, BPM, version, date added to the game, per-chart difficulty badges & numeric level range filters, one-click YouTube gameplay video search links (plus optional curated links), and bulk JSON import.
+- **Integrated Community Forum (`/forum`, `/forum/[id]`)** — Global categories plus venue-linked and game-tagged threads, nested replies, upvotes, content flags, and XSS-safe Markdown rendering (zero `dangerouslySetInnerHTML`).
+- **Moderation & Admin Console (`/mod`)** — Side-by-side venue diff queue, problem reports queue, forum flag moderation, song database manager & bulk JSON importer (dry-run preview + error reporting), extensible rhythm-game catalog, and role/ban management with admin self-protection.
+- **Guest-Friendly Discovery** — Guests browse the map, Find Nearby, venues, song database, and forum without creating an account.
 
 ---
 
-## 🖼️ Preview
-
-| Map View | Location Detail | Admin Panel |
-|---|---|---|
-| Interactive dark map with all pins | Posts, comments, Google Maps link | Stats dashboard + moderation tools |
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-- [Node.js](https://nodejs.org/) v18 or later
-- npm
-
-### Installation
-
-```bash
-# Clone the repository
-git clone https://github.com/fishuvn/maimap.git
-cd maimap
-
-# Install dependencies
-npm install
-
-# Start the development server
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000) in your browser.
-
-> The SQLite database (`maimap.db`) is **automatically created and seeded** with all locations on first launch. No manual setup needed.
-
-### Default Admin Account
-
-| Field | Value |
-|---|---|
-| Username | `admin` |
-| Password | `admin123` |
-
-> ⚠️ Change this password immediately via **Edit Profile** after first login.
-
----
-
-## 🏗️ Tech Stack
+## Tech Stack
 
 | Layer | Technology |
 |---|---|
-| **Framework** | [Next.js 16](https://nextjs.org/) (App Router + Turbopack) |
-| **Language** | TypeScript 5 |
-| **Styling** | Tailwind CSS v4 + custom glassmorphism |
-| **Database** | SQLite via [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) |
-| **Authentication** | JWT via [jose](https://github.com/panva/jose) + [bcryptjs](https://github.com/dcodeIO/bcrypt.js) |
-| **Map** | [Google Maps](https://developers.google.com/maps) via [@vis.gl/react-google-maps](https://visgl.github.io/react-google-maps/) |
-| **Icons** | [Lucide React](https://lucide.dev/) |
+| Framework | Next.js 16 (App Router) + React 19 + TypeScript 5 |
+| Styling | Tailwind CSS v4 (Daylight Editorial Cartography tokens in `DESIGN.md`) |
+| Database & Auth | Supabase (PostgreSQL + PostGIS + `pg_trgm` + Row-Level Security + Email / Discord / Google OAuth) |
+| Maps & Geocoding | MapLibre GL JS + OpenFreeMap vector tiles + server-side Photon proxy (`/api/geocode`) |
+| Validation & Testing | Zod, Vitest, Testing Library |
 
 ---
 
-## 📁 Project Structure
+## Local Development Setup
 
-```
-maimap/
-├── app/
-│   ├── api/                    # API routes
-│   │   ├── auth/               # register, login, logout, me, profile
-│   │   ├── locations/          # list, detail, posts
-│   │   ├── posts/              # comments
-│   │   ├── reports/            # submit reports
-│   │   └── admin/              # queue, reports, users, settings, stats
-│   ├── admin/                  # Admin panel pages
-│   │   ├── queue/              # Content moderation queue
-│   │   ├── reports/            # Report management
-│   │   ├── locations/          # Location verification
-│   │   ├── users/              # User management
-│   │   └── settings/           # Site configuration
-│   ├── locations/[id]/         # Location detail page
-│   ├── login/                  # Login page
-│   ├── register/               # Registration page
-│   ├── globals.css             # Global styles + Leaflet overrides
-│   ├── layout.tsx              # Root layout
-│   └── page.tsx                # Home page (map + list view)
-├── components/
-│   ├── auth/                   # AuthProvider, AuthModal, ProfileModal
-│   ├── layout/                 # Navbar
-│   ├── location/               # LocationCard
-│   └── map/                    # MapView (Leaflet)
-├── data/
-│   └── locations.json          # Seed data (60 locations, 12 countries)
-├── lib/
-│   ├── db.ts                   # SQLite connection + schema + seeding
-│   ├── auth.ts                 # JWT sign/verify utilities
-│   └── utils.ts                # Formatting helpers, role badges, country flags
-├── proxy.ts                    # Route protection for /admin/* (Next.js 16)
-├── next.config.ts
-├── postcss.config.mjs
-└── package.json
-```
-
----
-
-## 🔐 Role System
-
-| Permission | User | Moderator | Admin |
-|---|:---:|:---:|:---:|
-| View map & locations | ✅ | ✅ | ✅ |
-| Create posts & comments | ✅ | ✅ | ✅ |
-| Edit own profile | ✅ | ✅ | ✅ |
-| Report content | ✅ | ✅ | ✅ |
-| Approve / hide content | ❌ | ✅ | ✅ |
-| Manage reports | ❌ | ✅ | ✅ |
-| Verify locations | ❌ | ✅ | ✅ |
-| Ban / unban users | ❌ | ❌ | ✅ |
-| Assign roles | ❌ | ❌ | ✅ |
-| System settings | ❌ | ❌ | ✅ |
-
----
-
-## 🌍 Locations
-
-Currently seeded with **60 arcade locations** across 12 countries:
-
-| Country | Example Cities |
-|---|---|
-| 🇻🇳 Vietnam | Ho Chi Minh City, Hanoi, Da Nang, Can Tho, Hai Phong, Binh Duong |
-| 🇦🇺 Australia | Melbourne, Sydney, Brisbane, Adelaide, Perth |
-| 🇯🇵 Japan | Tokyo (Shinjuku, Akihabara, Shibuya, Ikebukuro) |
-| 🇸🇬 Singapore | VivoCity, Jurong Point, Northpoint, Bugis+ |
-| 🇹🇼 Taiwan | New Taipei, Taipei |
-| 🇭🇰 Hong Kong | Kwun Tong, Kowloon Tong |
-| 🇲🇾 Malaysia | Subang Jaya, Kuala Lumpur |
-| 🇹🇭 Thailand | Bangkok |
-| 🇰🇷 South Korea | Seoul (Hongdae, Gangnam) |
-| 🇵🇭 Philippines | Metro Manila |
-| 🇮🇩 Indonesia | Jakarta |
-
-To add more locations, edit `data/locations.json` and delete `maimap.db` to re-seed, or use the Admin → Locations panel.
-
----
-
-## 🖥️ Self-Hosting on Proxmox LXC
+### 1. Install Dependencies
 
 ```bash
-# On Ubuntu 22.04 LXC
-
-# Install Node.js 20
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-apt install -y nodejs git
-
-# Clone and install
-git clone https://github.com/fishuvn/maimap.git /opt/maimap
-cd /opt/maimap && npm install && npm run build
-
-# Start with PM2
-npm install -g pm2
-pm2 start npm --name "maimap" -- start
-pm2 startup && pm2 save
+npm install
 ```
 
-Pair with a **Cloudflare Zero Trust Tunnel** to expose your LXC to the internet with a custom domain — no open router ports needed.
+### 2. Configure Environment Variables
 
----
+Copy `.env.example` to `.env.local` and supply your Supabase project keys:
 
-## ⚙️ Environment Variables
-
-Create a `.env.local` file:
+```bash
+cp .env.example .env.local
+```
 
 ```env
-# JWT signing secret — change this in production!
-JWT_SECRET=your-super-secret-key-here
-
-# Google Maps API key (required for the map to work)
-# Get one at: https://console.cloud.google.com/google/maps-apis
-# Enable: Maps JavaScript API
-NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=your-google-maps-api-key
-
-# Optional: Google Maps Map ID (for custom dark styling)
-# Create one at: https://console.cloud.google.com/google/maps-apis/studio/maps
-NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID=your-map-id
+NEXT_PUBLIC_SUPABASE_URL=https://your-project-ref.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
+NEXT_PUBLIC_SITE_URL=http://localhost:3000
+# Optional custom MapLibre GL style JSON (defaults to OpenFreeMap Liberty)
+NEXT_PUBLIC_MAP_STYLE_URL=https://tiles.openfreemap.org/styles/liberty
 ```
 
-> **Getting a Google Maps API key:** Go to [Google Cloud Console](https://console.cloud.google.com) → APIs & Services → Enable **Maps JavaScript API** → Credentials → Create API Key. Restrict it to your domain for production.
+> The app boots cleanly and passes builds even before `.env.local` is populated, showing a setup banner until Supabase keys are configured.
+
+### 3. Apply Database Migrations & Seed Catalog
+
+Run the migrations in order against your Supabase Postgres database (via Supabase CLI `supabase db push` or SQL Editor):
+
+1. `supabase/migrations/202611290001_extensions_and_core.sql`
+2. `supabase/migrations/202611290002_forum_and_songs.sql`
+3. `supabase/migrations/202611290003_rls_and_rpcs.sql`
+4. `supabase/seed.sql` (seeds the 14 canonical rhythm games and 5 forum categories; `venues` starts clean/empty)
+
+To roll back the entire RHYVIA schema cleanly in a dev/staging environment, run `supabase/rollback.sql`.
+
+### 4. Configure OAuth Providers (Optional)
+
+In Supabase Dashboard → **Authentication → Providers**:
+- Enable **Email** (password auth)
+- Enable **Discord** and/or **Google** OAuth
+- Add `<YOUR_SITE_URL>/auth/callback` to **Authentication → URL Configuration → Redirect URLs**
+
+### 5. Promote Your First Admin
+
+After signing up with your own account, promote it in the Supabase SQL Editor:
+
+```sql
+update public.profiles set role = 'admin' where username = 'your_username';
+```
+
+### 6. Run Dev Server & Tests
+
+```bash
+npm run dev
+npm test
+npm run typecheck
+npm run lint
+npm run build
+```
 
 ---
 
-## 📄 License
+## Song Database Bulk JSON Import
 
-[MIT](LICENSE) — feel free to fork and adapt for your own arcade community.
+Moderators and admins can bulk-import songs under `/mod?tab=songs` with a dry-run preview before writing. The importer accepts both `arcade-songs.zetaraku.dev` (DPData) payloads and RHYVIA native JSON:
+
+```json
+{
+  "songs": [
+    {
+      "songId": "maimai-001",
+      "category": "ORIGINAL",
+      "title": "PANDORA PARADOXXX",
+      "artist": "削除",
+      "bpm": 150,
+      "version": "maimai FiNALE",
+      "releaseDate": "2019-06-27",
+      "sheets": [
+        {
+          "type": "std",
+          "difficulty": "master",
+          "level": "14+",
+          "internalLevelValue": 14.9,
+          "noteDesigner": "某S氏"
+        }
+      ]
+    }
+  ]
+}
+```
 
 ---
 
-<div align="center">
-Made with ❤️ for the maimai DX community
-</div>
+## Deployment
+
+### Vercel (Primary Target)
+1. Import the repository into Vercel.
+2. Add `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `NEXT_PUBLIC_SITE_URL` in Project Settings → Environment Variables.
+3. Deploy — no native binary addons or local disk state required.
+
+### Cloudflare Workers (Portable)
+The codebase avoids filesystem persistence and native Node database drivers, keeping it compatible with `@opennextjs/cloudflare` if you choose Cloudflare Workers later.
+
+---
+
+## License
+
+[MIT](LICENSE)

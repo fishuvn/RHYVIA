@@ -213,10 +213,16 @@ export function MapExplorer({
 
   // Auto-trigger live GPS when arriving with ?nearby=1, and clean up watcher on unmount
   useEffect(() => {
+    let startTimer: ReturnType<typeof setTimeout> | null = null;
     if (initialFilters.autoNearby) {
-      startLiveGps();
+      startTimer = setTimeout(() => {
+        startLiveGps();
+      }, 0);
     }
     return () => {
+      if (startTimer !== null) {
+        clearTimeout(startTimer);
+      }
       if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchIdRef.current);
         watchIdRef.current = null;
@@ -281,15 +287,7 @@ export function MapExplorer({
   // Debounced geocode autocomplete via /api/geocode (only when dropdown is open)
   useEffect(() => {
     const trimmed = searchInput.trim();
-    if (trimmed.length < 2) {
-      setSuggestions([]);
-      setGeocodeError(null);
-      setGeocodingLoading(false);
-      return;
-    }
-
-    if (!suggestionsOpen) {
-      setGeocodingLoading(false);
+    if (trimmed.length < 2 || !suggestionsOpen) {
       return;
     }
 
@@ -373,13 +371,7 @@ export function MapExplorer({
 
   // Fetch venues (either nearby via PostGIS ST_DWithin or viewport bounds)
   useEffect(() => {
-    if (!supabaseConfigured) {
-      setVenues([]);
-      setVenuesLoading(false);
-      return;
-    }
-
-    if (!venuesEndpoint) {
+    if (!supabaseConfigured || !venuesEndpoint) {
       return;
     }
 
@@ -600,8 +592,16 @@ export function MapExplorer({
                 }
                 value={searchInput}
                 onChange={(e) => {
-                  setSearchInput(e.target.value);
-                  setSuggestionsOpen(true);
+                  const nextVal = e.target.value;
+                  setSearchInput(nextVal);
+                  if (nextVal.trim().length < 2) {
+                    setSuggestions([]);
+                    setGeocodeError(null);
+                    setGeocodingLoading(false);
+                    setSuggestionsOpen(false);
+                  } else {
+                    setSuggestionsOpen(true);
+                  }
                 }}
                 onFocus={() => {
                   if (searchInput.trim().length >= 2) {
