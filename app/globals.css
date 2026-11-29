@@ -1,0 +1,136 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+
+:root {
+  --bg-ground: #f6f4ef;
+  --bg-surface: #ffffff;
+  --bg-subtle: #ede9e0;
+  --border-default: #d9d4c8;
+  --border-strong: #b8b0a0;
+  --ink-primary: #12151c;
+  --ink-secondary: #464c59;
+  --ink-muted: #636978;
+  --accent-primary: #d9361f;
+  --accent-primary-hover: #b82b17;
+  --accent-map: #1756d6;
+  --accent-map-soft: #e8f0fe;
+  --status-working: #0c7a4d;
+  --status-working-bg: #e6f6ee;
+  --status-minor: #9a5b00;
+  --status-minor-bg: #fef3dc;
+  --status-broken: #c12232;
+  --status-broken-bg: #fde8e8;
+}
+
+@theme inline {
+  --color-ground: var(--bg-ground);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-line: var(--border-default);
+  --color-line-strong: var(--border-strong);
+  --color-ink: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-vermilion: var(--accent-primary);
+  --color-vermilion-hover: var(--accent-primary-hover);
+  --color-cobalt: var(--accent-map);
+  --color-cobalt-soft: var(--accent-map-soft);
+  --color-working: var(--status-working);
+  --color-working-bg: var(--status-working-bg);
+  --color-minor: var(--status-minor);
+  --color-minor-bg: var(--status-minor-bg);
+  --color-broken: var(--status-broken);
+  --color-broken-bg: var(--status-broken-bg);
+  --font-display: var(--font-bricolage), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-public-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+html {
+  background-color: var(--bg-ground);
+  color: var(--ink-primary);
+  color-scheme: light;
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--bg-ground);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  caret-color: var(--accent-primary);
+}
+
+::selection {
+  background-color: rgba(217, 54, 31, 0.16);
+  color: var(--ink-primary);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--font-display);
+  text-wrap: balance;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-map);
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom MapLibre popup polish aligned with architectural card surface */
+.maplibregl-popup-content {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 12px 14px;
+  box-shadow: 0 10px 28px rgba(18, 21, 28, 0.12);
+  font-family: var(--font-sans);
+}
+
+.maplibregl-popup-close-button {
+  color: var(--ink-secondary);
+  font-size: 18px;
+  padding: 2px 6px;
+}
+
+@keyframes gps-pulse {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+.rhyvia-gps-ring {
+  animation: gps-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .rhyvia-gps-ring {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

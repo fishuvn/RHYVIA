@@ -1,0 +1,72 @@
+import type { Metadata } from 'next';
+import { Bricolage_Grotesque, JetBrains_Mono, Public_Sans } from 'next/font/google';
+import './globals.css';
+import { isSupabaseConfigured } from '@/lib/env';
+import { getCurrentUserWithProfile } from '@/lib/supabase/server';
+import { Navbar } from '@/components/layout/Navbar';
+import { Footer } from '@/components/layout/Footer';
+import { SystemBanners } from '@/components/layout/SystemBanners';
+
+const bricolage = Bricolage_Grotesque({
+  subsets: ['latin'],
+  weight: ['600', '700', '800'],
+  variable: '--font-bricolage',
+  display: 'swap',
+});
+
+const publicSans = Public_Sans({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-public-sans',
+  display: 'swap',
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ['latin'],
+  weight: ['400', '500', '600'],
+  variable: '--font-jetbrains-mono',
+  display: 'swap',
+});
+
+export const metadata: Metadata = {
+  title: {
+    default: 'RHYVIA — One rhythm. Many worlds.',
+    template: '%s · RHYVIA',
+  },
+  description:
+    'The community platform for rhythm-game enthusiasts worldwide. Find arcades nearby, check live cabinet status, browse song charts, and join the community forum.',
+};
+
+export default async function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  const supabaseReady = isSupabaseConfigured();
+  const { profile } = supabaseReady ? await getCurrentUserWithProfile() : { profile: null };
+
+  return (
+    <html
+      lang="en"
+      className={`${bricolage.variable} ${publicSans.variable} ${jetbrainsMono.variable}`}
+    >
+      <body className="min-h-screen flex flex-col bg-ground text-ink antialiased">
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-cobalt focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white"
+        >
+          Skip to main content
+        </a>
+        <SystemBanners
+          supabaseConfigured={supabaseReady}
+          isBanned={Boolean(profile?.is_banned)}
+        />
+        <Navbar profile={profile} />
+        <main id="main-content" className="flex-1">
+          {children}
+        </main>
+        <Footer />
+      </body>
+    </html>
+  );
+}
