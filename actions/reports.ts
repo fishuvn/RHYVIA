@@ -1,0 +1,141 @@
+'use server';
+
+import { revalidatePath } from 'next/cache';
+import { z } from 'zod';
+import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
+import { checkWritePermission, fail, ok, type ActionResult } from '@/lib/errors';
+import { problemReportSchema } from '@/lib/validation/schemas';
+
+const uuidSchema = z.string().uuid();
+const resolveOwnNoteSchema = z.string().trim().min(3, 'Add a brief resolution note.').max(1000);
+
+export async function submitProblemReportAction(input: {
+  venueId: string;
+  venueSlug: string;
+  cabinetId?: string | null;
+  category: string;
+  severity: string;
+  title: string;
+  description: string;
+}): Promise<ActionResult<{ id: string }>> {
+  const { profile } = await getCurrentUserWithProfile();
+  const guard = checkWritePermission(profile);
+  if (!guard.ok) return guard;
+
+  const parsed = problemReportSchema.safeParse({
+    venueId: input.venueId,
+    cabinetId: input.cabinetId || null,
+    category: input.category,
+    severity: input.severity,
+    title: input.title,
+    description: input.description,
+  });
+
+  if (!parsed.success) {
+    return fail(
+      'VALIDATION_ERROR',
+      'Check the report details.',
+      parsed.error.flatten().fieldErrors
+    );
+  }
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return fail('UNCONFIGURED', 'Supabase is not configured.');
+  }
+
+  const { data, error } = await supabase
+    .from('problem_reports')
+    .insert({
+      venue_id: parsed.data.venueId,
+      cabinet_id: parsed.data.cabinetId ?? null,
+      reporter_id: guard.data.id,
+      category: parsed.data.category,
+      severity: parsed.data.severity,
+      title: parsed.data.title,
+      description: parsed.data.description,
+    })
+    .select('id')
+    .single();
+
+  if (error || !data) {
+    return fail('INTERNAL_ERROR', error?.message ?? 'Could not submit problem report.');
+  }
+
+  revalidatePath(`/venues/${input.venueSlug}`);
+  revalidatePath('/map');
+  revalidatePath('/');
+  return ok({ id: data.id });
+}
+
+export async function resolveOwnProblemReportAction(
+  reportId: string,
+  venueSlug: string,
+  resolutionNote: string
+): Promise<ActionResult<{ resolved: boolean }>> {
+  const { profile } = await getCurrentUserWithProfile();
+  const guard = checkWritePermission(profile);
+  if (!guard.ok) return guard;
+
+  if (!uuidSchema.safeParse(reportId).success) {
+    return fail('VALIDATION_ERROR', 'Invalid report ID.');
+  }
+
+  const parsedNote = resolveOwnNoteSchema.safeParse(resolutionNote);
+  if (!parsedNote.success) {
+    return fail('VALIDATION_ERROR', parsedNote.error.issues[0]?.message ?? 'Invalid note.');
+  }
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) return fail('UNCONFIGURED', 'Supabase is not configured.');
+
+  const { error } = await supabase
+    .from('problem_reports')
+    .update({
+      status: 'resolved',
+      resolved_by: guard.data.id,
+      resolution_note: parsedNote.data,
+    })
+    .eq('id', reportId)
+    .eq('reporter_id', guard.data.id);
+
+  if (error) {
+    return fail('INTERNAL_ERROR', error.message);
+  }
+
+  revalidatePath(`/venues/${venueSlug}`);
+  return ok({ resolved: true });
+}
+
+export async function confirmCabinetWorkingAction(
+  cabinetId: string,
+  venueSlug: string
+): Promise<ActionResult<{ lastConfirmedAt: string }>> {
+  const { profile } = await getCurrentUserWithProfile();
+  const guard = checkWritePermission(profile);
+  if (!guard.ok) return guard;
+
+  if (!uuidSchema.safeParse(cabinetId).success) {
+    return fail('VALIDATION_ERROR', 'Invalid cabinet ID.');
+  }
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) return fail('UNCONFIGURED', 'Supabase is not configured.');
+
+  const { data, error } = await supabase.rpc('confirm_cabinet_working', {
+    p_cabinet_id: cabinetId,
+  });
+
+  if (error) {
+    if (error.message.includes('COOLDOWN_ACTIVE')) {
+      return fail(
+        'RATE_LIMITED',
+        'You already confirmed this cabinet recently. Please wait 15 minutes before confirming again.'
+      );
+    }
+    return fail('INTERNAL_ERROR', error.message);
+  }
+
+  revalidatePath(`/venues/${venueSlug}`);
+  return ok({ lastConfirmedAt: String(data ?? new Date().toISOString()) });
+}
