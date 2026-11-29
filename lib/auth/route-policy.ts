@@ -20,7 +20,8 @@ function matchesPrefix(pathname: string, prefix: string): boolean {
 
 export function evaluateRouteAccess(
   pathname: string,
-  session: RouteSessionState | null
+  session: RouteSessionState | null,
+  search = ''
 ): RouteAccessDecision {
   const isModRoute = matchesPrefix(pathname, '/mod');
   const isNewVenueRoute = matchesPrefix(pathname, '/venues/new');
@@ -31,9 +32,10 @@ export function evaluateRouteAccess(
   }
 
   if (!session || !session.authenticated) {
+    const fullTarget = search ? `${pathname}${search}` : pathname;
     return {
       allow: false,
-      redirectTo: `/auth/login?next=${encodeURIComponent(pathname)}`,
+      redirectTo: `/auth/login?next=${encodeURIComponent(fullTarget)}`,
       reason: 'unauthenticated',
     };
   }

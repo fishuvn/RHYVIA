@@ -19,9 +19,9 @@ describe('evaluateRouteAccess', () => {
       redirectTo: '/auth/login?next=%2Fprofile',
       reason: 'unauthenticated',
     });
-    expect(evaluateRouteAccess('/mod', null)).toEqual({
+    expect(evaluateRouteAccess('/mod', null, '?tab=songs')).toEqual({
       allow: false,
-      redirectTo: '/auth/login?next=%2Fmod',
+      redirectTo: '/auth/login?next=%2Fmod%3Ftab%3Dsongs',
       reason: 'unauthenticated',
     });
   });

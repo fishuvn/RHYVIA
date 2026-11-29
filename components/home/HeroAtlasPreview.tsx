@@ -178,9 +178,9 @@ export function HeroAtlasPreview({
               </Link>
             </div>
             <div className="flex items-center gap-2">
-              {featuredSong.top_levels.map((chart) => (
+              {featuredSong.top_levels.map((chart, idx) => (
                 <Badge
-                  key={`${chart.difficulty}-${chart.level_display}`}
+                  key={`${chart.difficulty}-${chart.level_display}-${idx}`}
                   variant={difficultyToBadgeVariant(chart.difficulty)}
                   className="font-mono tabular-nums"
                 >

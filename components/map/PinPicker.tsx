@@ -90,12 +90,15 @@ export function PinPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const safeLat = Number.isFinite(lat) && lat >= -90 && lat <= 90 ? lat : 0;
+  const safeLng = Number.isFinite(lng) && lng >= -180 && lng <= 180 ? lng : 0;
+
   useEffect(() => {
     if (markerRef.current && mapRef.current) {
-      markerRef.current.setLngLat([lng, lat]);
-      mapRef.current.easeTo({ center: [lng, lat], duration: 350 });
+      markerRef.current.setLngLat([safeLng, safeLat]);
+      mapRef.current.easeTo({ center: [safeLng, safeLat], duration: 350 });
     }
-  }, [lat, lng]);
+  }, [safeLat, safeLng]);
 
   return (
     <div className="space-y-2">
@@ -109,7 +112,7 @@ export function PinPicker({
       </div>
       <p className="flex items-center gap-1.5 text-xs text-ink-secondary font-mono tabular-nums">
         <MapPin className="h-3.5 w-3.5 text-vermilion" aria-hidden="true" />
-        Pin: {lat.toFixed(6)}, {lng.toFixed(6)} (click map or drag pin to refine)
+        Pin: {safeLat.toFixed(6)}, {safeLng.toFixed(6)} (click map or drag pin to refine)
       </p>
     </div>
   );

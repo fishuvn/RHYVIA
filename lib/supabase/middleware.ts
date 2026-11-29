@@ -8,7 +8,11 @@ export async function updateSessionAndGuard(request: NextRequest): Promise<NextR
   const { supabaseUrl, supabaseAnonKey } = getPublicEnv();
 
   if (!supabaseUrl || !supabaseAnonKey) {
-    const decision = evaluateRouteAccess(request.nextUrl.pathname, null);
+    const decision = evaluateRouteAccess(
+      request.nextUrl.pathname,
+      null,
+      request.nextUrl.search
+    );
     if (!decision.allow) {
       return NextResponse.redirect(new URL(decision.redirectTo, request.url));
     }
@@ -50,9 +54,17 @@ export async function updateSessionAndGuard(request: NextRequest): Promise<NextR
     };
   }
 
-  const decision = evaluateRouteAccess(request.nextUrl.pathname, sessionState);
+  const decision = evaluateRouteAccess(
+    request.nextUrl.pathname,
+    sessionState,
+    request.nextUrl.search
+  );
   if (!decision.allow) {
-    return NextResponse.redirect(new URL(decision.redirectTo, request.url));
+    const redirectResponse = NextResponse.redirect(new URL(decision.redirectTo, request.url));
+    response.cookies.getAll().forEach((cookie) => {
+      redirectResponse.cookies.set(cookie);
+    });
+    return redirectResponse;
   }
 
   return response;

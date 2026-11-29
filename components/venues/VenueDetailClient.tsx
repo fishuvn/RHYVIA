@@ -67,6 +67,7 @@ export function VenueDetailClient({
   const [reportSeverity, setReportSeverity] = useState('medium');
   const [reportTitle, setReportTitle] = useState('');
   const [reportDescription, setReportDescription] = useState('');
+  const [reportError, setReportError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [isPending, startTransition] = useTransition();
 
@@ -115,6 +116,7 @@ export function VenueDetailClient({
   const handleSubmitReport = (event: React.FormEvent) => {
     event.preventDefault();
     setFeedback(null);
+    setReportError(null);
     startTransition(async () => {
       const res = await submitProblemReportAction({
         venueId: venue.id,
@@ -130,10 +132,11 @@ export function VenueDetailClient({
         setReportTitle('');
         setReportDescription('');
         setReportCabinetId('');
+        setReportError(null);
         setActiveTab('reports');
         setFeedback({ type: 'ok', text: 'Problem report published immediately.' });
       } else {
-        setFeedback({ type: 'err', text: res.message });
+        setReportError(res.message);
       }
     });
   };
@@ -505,7 +508,7 @@ export function VenueDetailClient({
 
                   {canWrite &&
                   currentUserId === rep.reporter_id &&
-                  (rep.status === 'open' || rep.status === 'acknowledged') ? (
+                  rep.status === 'open' ? (
                     <Button
                       size="sm"
                       variant="secondary"
@@ -948,11 +951,19 @@ export function VenueDetailClient({
       {/* INSTANT PROBLEM REPORT MODAL */}
       <Modal
         open={reportModalOpen}
-        onClose={() => setReportModalOpen(false)}
+        onClose={() => {
+          setReportError(null);
+          setReportModalOpen(false);
+        }}
         title="Report a Problem"
         description="Reports publish immediately so other players know before making a trip."
       >
         <form onSubmit={handleSubmitReport} className="space-y-4">
+          {reportError ? (
+            <div role="alert" className="rounded-lg border border-broken/30 bg-broken-bg px-3.5 py-2.5 text-sm text-broken">
+              {reportError}
+            </div>
+          ) : null}
           <div>
             <FieldLabel htmlFor="rep-cab">Affected Cabinet (optional)</FieldLabel>
             <Select

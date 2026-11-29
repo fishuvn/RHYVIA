@@ -1,6 +1,6 @@
 'use client';
 
-import { useActionState, useTransition } from 'react';
+import { useActionState, useState, useTransition } from 'react';
 import Link from 'next/link';
 import { Button } from '@/components/ui/Button';
 import { FieldLabel, Input } from '@/components/ui/Input';
@@ -12,31 +12,43 @@ import {
 
 function OAuthButtons({ nextPath }: { nextPath?: string }) {
   const [pending, startTransition] = useTransition();
+  const [oauthError, setOauthError] = useState<string | null>(null);
 
   const handleOAuth = (provider: 'discord' | 'google') => {
+    setOauthError(null);
     startTransition(async () => {
-      await startOAuthSignInAction(provider, nextPath);
+      const res = await startOAuthSignInAction(provider, nextPath);
+      if (res && !res.ok) {
+        setOauthError(res.message);
+      }
     });
   };
 
   return (
-    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-      <Button
-        variant="secondary"
-        disabled={pending}
-        onClick={() => handleOAuth('discord')}
-        className="w-full"
-      >
-        Continue with Discord
-      </Button>
-      <Button
-        variant="secondary"
-        disabled={pending}
-        onClick={() => handleOAuth('google')}
-        className="w-full"
-      >
-        Continue with Google
-      </Button>
+    <div className="space-y-2.5">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <Button
+          variant="secondary"
+          disabled={pending}
+          onClick={() => handleOAuth('discord')}
+          className="w-full"
+        >
+          Continue with Discord
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={pending}
+          onClick={() => handleOAuth('google')}
+          className="w-full"
+        >
+          Continue with Google
+        </Button>
+      </div>
+      {oauthError ? (
+        <div role="alert" className="rounded-lg border border-broken/30 bg-broken-bg px-3.5 py-2 text-xs text-broken">
+          {oauthError}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -145,7 +157,7 @@ export function RegisterForm({ nextPath }: { nextPath?: string }) {
             required
             minLength={3}
             maxLength={32}
-            pattern="^[a-zA-Z0-9_]+$"
+            pattern="^[a-zA-Z0-9_-]+$"
             placeholder="rhythm_traveler"
           />
           {state && !state.ok && state.fieldErrors?.username ? (

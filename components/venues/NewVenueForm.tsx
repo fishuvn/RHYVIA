@@ -215,8 +215,17 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
               id="new-lat"
               type="number"
               step="any"
-              value={lat}
-              onChange={(e) => setLat(Number(e.target.value))}
+              min={-90}
+              max={90}
+              value={Number.isFinite(lat) ? lat : ''}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                if (!raw) return;
+                const parsed = Number(raw);
+                if (Number.isFinite(parsed) && parsed >= -90 && parsed <= 90) {
+                  setLat(parsed);
+                }
+              }}
               className="font-mono"
               required
             />
@@ -227,8 +236,17 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
               id="new-lng"
               type="number"
               step="any"
-              value={lng}
-              onChange={(e) => setLng(Number(e.target.value))}
+              min={-180}
+              max={180}
+              value={Number.isFinite(lng) ? lng : ''}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                if (!raw) return;
+                const parsed = Number(raw);
+                if (Number.isFinite(parsed) && parsed >= -180 && parsed <= 180) {
+                  setLng(parsed);
+                }
+              }}
               className="font-mono"
               required
             />

@@ -24,6 +24,7 @@ interface ForumPageProps {
     q?: string;
     sort?: string;
     page?: string;
+    compose?: string;
   }>;
 }
 
@@ -32,6 +33,7 @@ export default async function ForumPage({ searchParams }: ForumPageProps) {
   const categorySlug = sp.category?.trim() || null;
   const gameSlug = sp.game?.trim() || null;
   const venueId = sp.venue?.trim() || null;
+  const autoCompose = sp.compose === '1' || sp.compose === 'true';
   const q = (sp.q?.trim() || '').slice(0, MAX_FORUM_SEARCH_LENGTH);
   const sort: ForumSortOption = sp.sort === 'helpful' ? 'helpful' : 'latest';
   const parsedPage = Number.parseInt(sp.page ?? '1', 10);
@@ -84,6 +86,7 @@ export default async function ForumPage({ searchParams }: ForumPageProps) {
             initialCategorySlug={categorySlug}
             initialGameSlug={gameSlug}
             initialVenueId={venueId}
+            initialOpen={autoCompose && disabledReason === null}
             canPost={disabledReason === null}
             disabledReason={disabledReason}
           />

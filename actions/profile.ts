@@ -2,7 +2,7 @@
 
 import { revalidatePath } from 'next/cache';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
-import { checkWritePermission, fail, ok, type ActionResult } from '@/lib/errors';
+import { checkWritePermission, fail, mapSupabaseActionError, ok, type ActionResult } from '@/lib/errors';
 import { profileUpdateSchema } from '@/lib/validation/schemas';
 
 export async function updateProfileAction(
@@ -53,7 +53,7 @@ export async function updateProfileAction(
         username: ['Choose a different username.'],
       });
     }
-    return fail('INTERNAL_ERROR', error.message);
+    return mapSupabaseActionError('updateProfileAction', error, 'Could not update profile.');
   }
 
   revalidatePath('/profile');

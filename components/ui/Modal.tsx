@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useId, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -21,6 +21,8 @@ export function Modal({
   children,
   className,
 }: ModalProps) {
+  const titleId = useId();
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -39,7 +41,7 @@ export function Modal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-4"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="rhyvia-modal-title"
+      aria-labelledby={titleId}
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -54,7 +56,7 @@ export function Modal({
       >
         <div className="flex items-start justify-between gap-4 border-b border-line pb-4">
           <div>
-            <h2 id="rhyvia-modal-title" className="text-lg font-bold text-ink">
+            <h2 id={titleId} className="text-lg font-bold text-ink">
               {title}
             </h2>
             {description ? (

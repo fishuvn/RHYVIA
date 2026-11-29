@@ -19,6 +19,7 @@ interface ThreadComposerProps {
   initialCategorySlug?: string | null;
   initialGameSlug?: string | null;
   initialVenueId?: string | null;
+  initialOpen?: boolean;
   canPost: boolean;
   disabledReason: 'unauthenticated' | 'suspended' | 'unconfigured' | null;
 }
@@ -30,11 +31,12 @@ export function ThreadComposer({
   initialCategorySlug,
   initialGameSlug,
   initialVenueId,
+  initialOpen = false,
   canPost,
   disabledReason,
 }: ThreadComposerProps) {
   const router = useRouter();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(initialOpen && canPost));
   const [mode, setMode] = useState<'write' | 'preview'>('write');
 
   const defaultCategoryId =

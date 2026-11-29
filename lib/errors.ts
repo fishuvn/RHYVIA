@@ -60,3 +60,54 @@ export function checkWritePermission(
   }
   return ok(profile);
 }
+
+interface SupabaseLikeError {
+  code?: string | null;
+  message?: string | null;
+}
+
+export function mapSupabaseActionError(
+  context: string,
+  error: SupabaseLikeError | null | undefined,
+  fallbackMessage: string
+): ActionResult<never> {
+  const code = error?.code ?? '';
+  const msg = error?.message ?? '';
+
+  if (code === 'PGRST116' || msg.includes('NOT_FOUND') || msg.includes('CABINET_NOT_FOUND')) {
+    return fail('NOT_FOUND', 'The requested item could not be found.');
+  }
+  if (msg.includes('STALE_REVISION')) {
+    return fail(
+      'CONFLICT',
+      'This venue was modified since this request was submitted. Review the latest state or confirm Force Apply.'
+    );
+  }
+  if (msg.includes('ALREADY_REVIEWED')) {
+    return fail('CONFLICT', 'This request has already been reviewed.');
+  }
+  if (msg.includes('COOLDOWN_ACTIVE')) {
+    return fail(
+      'RATE_LIMITED',
+      'You already confirmed this cabinet recently. Please wait 15 minutes before confirming again.'
+    );
+  }
+  if (msg.includes('CANNOT_BAN_SELF')) {
+    return fail('FORBIDDEN', 'Admins cannot ban or demote their own account.');
+  }
+  if (msg.includes('CABINET_VENUE_MISMATCH')) {
+    return fail('VALIDATION_ERROR', 'Selected cabinet does not belong to this venue.');
+  }
+  if (msg.includes('REVIEW_NOTE_REQUIRED')) {
+    return fail('VALIDATION_ERROR', 'Provide a review note of at least 3 characters.');
+  }
+  if (msg.includes('FORBIDDEN') || code === '42501') {
+    return fail('FORBIDDEN', 'You do not have permission to perform this action.');
+  }
+  if (code === '23505') {
+    return fail('CONFLICT', 'A matching record already exists.');
+  }
+
+  console.error(`[${context}] Supabase error:`, { code, message: msg });
+  return fail('INTERNAL_ERROR', fallbackMessage);
+}

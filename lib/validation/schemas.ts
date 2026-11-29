@@ -164,7 +164,7 @@ export const createVenueRequestSchema = z.object({
 // -----------------------------------------------------------------------------
 export const updateVenueRequestSchema = z.object({
   venueId: UUID_SCHEMA,
-  baseRevisionId: UUID_SCHEMA,
+  baseRevisionId: UUID_SCHEMA.nullable(),
   reason: z.string().trim().min(3).max(1000),
   payload: z
     .object({
@@ -200,7 +200,7 @@ export const updateVenueRequestSchema = z.object({
 // -----------------------------------------------------------------------------
 export const cabinetChangeRequestSchema = z.object({
   venueId: UUID_SCHEMA,
-  baseRevisionId: UUID_SCHEMA,
+  baseRevisionId: UUID_SCHEMA.nullable(),
   reason: z.string().trim().min(3).max(1000),
   payload: z
     .object({

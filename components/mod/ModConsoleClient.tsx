@@ -83,6 +83,7 @@ export function ModConsoleClient({
   const [importGameId, setImportGameId] = useState(bundle.games[0]?.id ?? '');
   const [importJsonText, setImportJsonText] = useState('');
   const [importPreview, setImportPreview] = useState<SongImportResult | null>(null);
+  const [importRunErrors, setImportRunErrors] = useState<Array<{ index: number; message: string }>>([]);
 
   // Admin game upsert state
   const [gameSlug, setGameSlug] = useState('');
@@ -113,8 +114,8 @@ export function ModConsoleClient({
 
   const handleReject = (requestId: string) => {
     const note = (reviewNotes[requestId] ?? '').trim();
-    if (note.length < 2) {
-      setFeedback({ type: 'err', text: 'Enter a review note explaining the rejection first.' });
+    if (note.length < 3) {
+      setFeedback({ type: 'err', text: 'Enter a review note of at least 3 characters explaining the rejection first.' });
       return;
     }
     setFeedback(null);
@@ -146,6 +147,7 @@ export function ModConsoleClient({
 
   const handleRunImport = () => {
     setFeedback(null);
+    setImportRunErrors([]);
     startTransition(async () => {
       const res = await bulkImportSongsAction({
         gameId: importGameId,
@@ -153,11 +155,14 @@ export function ModConsoleClient({
       });
       if (res.ok) {
         setFeedback({
-          type: 'ok',
+          type: res.data.errorCount > 0 ? 'err' : 'ok',
           text: `Imported ${res.data.importedCount} songs (${res.data.duplicateCount} duplicates deduplicated, ${res.data.errorCount} row errors).`,
         });
-        setImportJsonText('');
-        setImportPreview(null);
+        setImportRunErrors(res.data.sampleErrors);
+        if (res.data.errorCount === 0) {
+          setImportJsonText('');
+          setImportPreview(null);
+        }
       } else {
         setFeedback({ type: 'err', text: res.message });
       }
@@ -489,8 +494,7 @@ export function ModConsoleClient({
                           status: 'resolved',
                           resolutionNote: 'Resolved by moderator.',
                           cabinetId: rep.cabinet_id,
-                          cabinetCondition: rep.cabinet_id ? 'working' : undefined,
-                          cabinetConditionNote: null,
+                          autoRestoreCabinetIfClear: Boolean(rep.cabinet_id),
                         });
                         setFeedback(
                           res.ok
@@ -562,8 +566,6 @@ export function ModConsoleClient({
                           flagId: flag.id,
                           status: 'resolved',
                           hideTarget: true,
-                          targetType: flag.target_type,
-                          targetId: flag.target_id,
                         });
                         setFeedback(
                           res.ok
@@ -585,8 +587,6 @@ export function ModConsoleClient({
                           flagId: flag.id,
                           status: 'dismissed',
                           hideTarget: false,
-                          targetType: flag.target_type,
-                          targetId: flag.target_id,
                         });
                         setFeedback(
                           res.ok
@@ -651,6 +651,17 @@ export function ModConsoleClient({
                   {importPreview.errors.length} row errors
                 </p>
                 {importPreview.errors.slice(0, 5).map((err, i) => (
+                  <p key={i} className="text-broken font-mono">
+                    Row #{err.index}: {err.message}
+                  </p>
+                ))}
+              </div>
+            ) : null}
+
+            {importRunErrors.length > 0 ? (
+              <div role="alert" className="rounded-lg border border-broken/30 bg-broken-bg p-3.5 text-xs space-y-1">
+                <p className="font-semibold text-broken">Import errors (showing up to 15):</p>
+                {importRunErrors.map((err, i) => (
                   <p key={i} className="text-broken font-mono">
                     Row #{err.index}: {err.message}
                   </p>

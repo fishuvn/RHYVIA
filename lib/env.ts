@@ -14,16 +14,30 @@ function cleanString(value: string | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-export function getPublicEnv(source: Record<string, string | undefined> = process.env): PublicEnv {
+/**
+ * Literal process.env.NEXT_PUBLIC_* accesses ensure Next.js statically
+ * inlines public variables into browser client bundles.
+ */
+function defaultPublicEnvSource(): Record<string, string | undefined> {
   return {
-    supabaseUrl: cleanString(source.NEXT_PUBLIC_SUPABASE_URL),
-    supabaseAnonKey: cleanString(source.NEXT_PUBLIC_SUPABASE_ANON_KEY),
-    mapStyleUrl: cleanString(source.NEXT_PUBLIC_MAP_STYLE_URL) ?? DEFAULT_MAP_STYLE_URL,
-    siteUrl: cleanString(source.NEXT_PUBLIC_SITE_URL) ?? DEFAULT_SITE_URL,
+    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+    NEXT_PUBLIC_MAP_STYLE_URL: process.env.NEXT_PUBLIC_MAP_STYLE_URL,
+    NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,
   };
 }
 
-export function isSupabaseConfigured(source: Record<string, string | undefined> = process.env): boolean {
+export function getPublicEnv(source?: Record<string, string | undefined>): PublicEnv {
+  const env = source ?? defaultPublicEnvSource();
+  return {
+    supabaseUrl: cleanString(env.NEXT_PUBLIC_SUPABASE_URL),
+    supabaseAnonKey: cleanString(env.NEXT_PUBLIC_SUPABASE_ANON_KEY),
+    mapStyleUrl: cleanString(env.NEXT_PUBLIC_MAP_STYLE_URL) ?? DEFAULT_MAP_STYLE_URL,
+    siteUrl: cleanString(env.NEXT_PUBLIC_SITE_URL) ?? DEFAULT_SITE_URL,
+  };
+}
+
+export function isSupabaseConfigured(source?: Record<string, string | undefined>): boolean {
   const env = getPublicEnv(source);
   return env.supabaseUrl !== null && env.supabaseAnonKey !== null;
 }

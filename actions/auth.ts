@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { sanitizeNextPath } from '@/lib/auth/safe-next';
 import { fail, ok, type ActionResult } from '@/lib/errors';
-import { getPublicEnv } from '@/lib/env';
+import { DEFAULT_SITE_URL, getPublicEnv } from '@/lib/env';
 
 const emailAuthSchema = z.object({
   email: z.string().trim().email('Enter a valid email address.'),
@@ -20,17 +20,40 @@ const registerSchema = emailAuthSchema.extend({
     .trim()
     .min(3, 'Username must be at least 3 characters.')
     .max(32, 'Username must be at most 32 characters.')
-    .regex(/^[a-zA-Z0-9_]+$/, 'Use letters, numbers, and underscores only.'),
+    .regex(/^[a-zA-Z0-9_-]+$/, 'Use letters, numbers, underscores, and hyphens only.'),
 });
 
+const SAFE_HOST_RE = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
+
 async function resolveOrigin(): Promise<string> {
-  const headerList = await headers();
-  const host = headerList.get('x-forwarded-host') ?? headerList.get('host');
-  const proto = headerList.get('x-forwarded-proto') ?? 'http';
-  if (host) {
-    return `${proto}://${host}`;
+  const { siteUrl } = getPublicEnv();
+  const configuredSiteUrl =
+    process.env.NEXT_PUBLIC_SITE_URL && process.env.NEXT_PUBLIC_SITE_URL.trim().length > 0;
+
+  // Prefer explicitly configured canonical NEXT_PUBLIC_SITE_URL to prevent host-header poisoning
+  if (configuredSiteUrl || process.env.NODE_ENV === 'production') {
+    try {
+      const parsed = new URL(siteUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to default below
+    }
+    return DEFAULT_SITE_URL;
   }
-  return getPublicEnv().siteUrl;
+
+  // Local dev fallback only, with strict protocol and host validation
+  const headerList = await headers();
+  const rawHost = headerList.get('host')?.trim() ?? '';
+  const rawProto = headerList.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  const proto = rawProto === 'https' ? 'https' : 'http';
+
+  if (rawHost && SAFE_HOST_RE.test(rawHost) && !rawHost.includes('..')) {
+    return `${proto}://${rawHost}`;
+  }
+
+  return siteUrl;
 }
 
 export async function signInWithEmailAction(
@@ -62,7 +85,7 @@ export async function signInWithEmailAction(
   });
 
   if (error) {
-    return fail('UNAUTHENTICATED', error.message);
+    return fail('UNAUTHENTICATED', 'Invalid email or password.');
   }
 
   const redirectTo = sanitizeNextPath(parsed.data.next, '/map');
@@ -101,7 +124,10 @@ export async function signUpWithEmailAction(
     password: parsed.data.password,
     options: {
       emailRedirectTo: `${origin}/auth/callback?next=${encodeURIComponent(nextPath)}`,
+      // Match handle_new_user() metadata lookup order (preferred_username, full_name)
       data: {
+        preferred_username: parsed.data.username,
+        full_name: parsed.data.username,
         username: parsed.data.username,
         display_name: parsed.data.username,
       },
@@ -109,7 +135,8 @@ export async function signUpWithEmailAction(
   });
 
   if (error) {
-    return fail('VALIDATION_ERROR', error.message);
+    console.error('[signUpWithEmailAction] signup error:', error.message);
+    return fail('VALIDATION_ERROR', 'Could not create account with those credentials.');
   }
 
   if (data.session) {
@@ -141,7 +168,8 @@ export async function startOAuthSignInAction(
   });
 
   if (error || !data.url) {
-    return fail('INTERNAL_ERROR', error?.message ?? 'Could not start OAuth sign-in.');
+    console.error('[startOAuthSignInAction] oauth error:', error?.message);
+    return fail('INTERNAL_ERROR', 'Could not start OAuth sign-in. Verify provider settings.');
   }
 
   redirect(data.url);

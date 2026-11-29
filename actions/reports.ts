@@ -3,7 +3,13 @@
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
-import { checkWritePermission, fail, ok, type ActionResult } from '@/lib/errors';
+import {
+  checkWritePermission,
+  fail,
+  mapSupabaseActionError,
+  ok,
+  type ActionResult,
+} from '@/lib/errors';
 import { problemReportSchema } from '@/lib/validation/schemas';
 
 const uuidSchema = z.string().uuid();
@@ -59,7 +65,11 @@ export async function submitProblemReportAction(input: {
     .single();
 
   if (error || !data) {
-    return fail('INTERNAL_ERROR', error?.message ?? 'Could not submit problem report.');
+    return mapSupabaseActionError(
+      'submitProblemReportAction',
+      error,
+      'Could not submit problem report.'
+    );
   }
 
   revalidatePath(`/venues/${input.venueSlug}`);
@@ -89,7 +99,7 @@ export async function resolveOwnProblemReportAction(
   const supabase = await createServerSupabaseClient();
   if (!supabase) return fail('UNCONFIGURED', 'Supabase is not configured.');
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('problem_reports')
     .update({
       status: 'resolved',
@@ -97,13 +107,29 @@ export async function resolveOwnProblemReportAction(
       resolution_note: parsedNote.data,
     })
     .eq('id', reportId)
-    .eq('reporter_id', guard.data.id);
+    .eq('reporter_id', guard.data.id)
+    .eq('status', 'open')
+    .select('id')
+    .maybeSingle<{ id: string }>();
 
   if (error) {
-    return fail('INTERNAL_ERROR', error.message);
+    return mapSupabaseActionError(
+      'resolveOwnProblemReportAction',
+      error,
+      'Could not resolve this report.'
+    );
+  }
+
+  if (!data) {
+    return fail(
+      'CONFLICT',
+      'This report can no longer be self-resolved (it may already be acknowledged or resolved).'
+    );
   }
 
   revalidatePath(`/venues/${venueSlug}`);
+  revalidatePath('/map');
+  revalidatePath('/');
   return ok({ resolved: true });
 }
 
@@ -127,13 +153,11 @@ export async function confirmCabinetWorkingAction(
   });
 
   if (error) {
-    if (error.message.includes('COOLDOWN_ACTIVE')) {
-      return fail(
-        'RATE_LIMITED',
-        'You already confirmed this cabinet recently. Please wait 15 minutes before confirming again.'
-      );
-    }
-    return fail('INTERNAL_ERROR', error.message);
+    return mapSupabaseActionError(
+      'confirmCabinetWorkingAction',
+      error,
+      'Could not confirm cabinet status.'
+    );
   }
 
   revalidatePath(`/venues/${venueSlug}`);

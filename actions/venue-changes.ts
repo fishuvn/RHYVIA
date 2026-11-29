@@ -2,7 +2,13 @@
 
 import { revalidatePath } from 'next/cache';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
-import { checkWritePermission, fail, ok, type ActionResult } from '@/lib/errors';
+import {
+  checkWritePermission,
+  fail,
+  mapSupabaseActionError,
+  ok,
+  type ActionResult,
+} from '@/lib/errors';
 import {
   cabinetChangeRequestSchema,
   createVenueRequestSchema,
@@ -46,7 +52,11 @@ export async function submitNewVenueRequestAction(input: unknown): Promise<Actio
     .single();
 
   if (error || !data) {
-    return fail('INTERNAL_ERROR', error?.message ?? 'Failed to submit arcade proposal.');
+    return mapSupabaseActionError(
+      'submitNewVenueRequestAction',
+      error,
+      'Failed to submit arcade proposal.'
+    );
   }
 
   revalidatePath('/profile');
@@ -91,7 +101,11 @@ export async function submitVenueUpdateRequestAction(
     .single();
 
   if (error || !data) {
-    return fail('INTERNAL_ERROR', error?.message ?? 'Failed to submit venue edit.');
+    return mapSupabaseActionError(
+      'submitVenueUpdateRequestAction',
+      error,
+      'Failed to submit venue edit.'
+    );
   }
 
   revalidatePath(`/venues/${venueSlug}`);
@@ -137,7 +151,11 @@ export async function submitCabinetChangeRequestAction(
     .single();
 
   if (error || !data) {
-    return fail('INTERNAL_ERROR', error?.message ?? 'Failed to submit cabinet lineup update.');
+    return mapSupabaseActionError(
+      'submitCabinetChangeRequestAction',
+      error,
+      'Failed to submit cabinet lineup update.'
+    );
   }
 
   revalidatePath(`/venues/${venueSlug}`);
