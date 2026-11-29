@@ -3,11 +3,7 @@ node_modules/
 
 # Next.js build output
 .next/
-
-# Database files
-maimap.db
-maimap.db-shm
-maimap.db-wal
+out/
 
 # Environment variables
 .env
@@ -15,27 +11,25 @@ maimap.db-wal
 .env.*.local
 .env.production
 
-# Next.js type generation (auto-regenerated)
+# Next.js type generation
 next-env.d.ts
 
-# OS files
+# Impeccable runtime artifacts (keep config.json, design.json, surfaces/, critique/ignore.md committed)
+.impeccable/config.local.json
+.impeccable/questions/
+.impeccable/mocks/
+.impeccable/review/
+
+# Testing & coverage
+coverage/
+playwright-report/
+test-results/
+
+# OS & Editor
 .DS_Store
 Thumbs.db
-
-# Editor directories
 .vscode/
 .idea/
-
-# Logs
 *.log
 npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# Build artifacts
-dist/
-out/
-build/
-
-# TypeScript cache
 *.tsbuildinfo
