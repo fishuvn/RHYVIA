@@ -364,14 +364,32 @@ export function RhyviaMap({
 
     let cancelled = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let initialBoundsTimer: ReturnType<typeof setTimeout> | null = null;
+    let emittedInitialBounds = false;
     let mapInstance: MapLibreMap | null = null;
     let resizeObserver: ResizeObserver | null = null;
+
+    const emitBounds = (nextBounds: ViewportBounds) => {
+      emittedInitialBounds = true;
+      if (initialBoundsTimer) {
+        clearTimeout(initialBoundsTimer);
+        initialBoundsTimer = null;
+      }
+      onBoundsChangeRef.current?.(nextBounds);
+    };
+
+    // Never leave the venue list stuck at 0 if vector style/tiles take >2s on mobile networks
+    initialBoundsTimer = setTimeout(() => {
+      if (!cancelled && !emittedInitialBounds) {
+        emitBounds(FALLBACK_WORLD_BOUNDS);
+      }
+    }, 2000);
 
     async function initMap() {
       if (!hasWebGLSupport()) {
         if (!cancelled) {
           setWebglUnavailable(true);
-          onBoundsChangeRef.current?.(FALLBACK_WORLD_BOUNDS);
+          emitBounds(FALLBACK_WORLD_BOUNDS);
         }
         return;
       }
@@ -596,7 +614,7 @@ export function RhyviaMap({
           mapInstance.resize();
 
           // Emit initial normalized viewport bounds immediately
-          onBoundsChangeRef.current?.(normalizeMapBounds(mapInstance));
+          emitBounds(normalizeMapBounds(mapInstance));
         });
 
         mapInstance.on('moveend', () => {
@@ -604,14 +622,14 @@ export function RhyviaMap({
           if (debounceTimer) clearTimeout(debounceTimer);
           debounceTimer = setTimeout(() => {
             if (!cancelled && mapInstance) {
-              onBoundsChangeRef.current?.(normalizeMapBounds(mapInstance));
+              emitBounds(normalizeMapBounds(mapInstance));
             }
           }, MOVEEND_DEBOUNCE_MS);
         });
       } catch {
         if (!cancelled) {
           setWebglUnavailable(true);
-          onBoundsChangeRef.current?.(FALLBACK_WORLD_BOUNDS);
+          emitBounds(FALLBACK_WORLD_BOUNDS);
         }
       }
     }
@@ -622,6 +640,7 @@ export function RhyviaMap({
       cancelled = true;
       resizeObserver?.disconnect();
       resizeObserver = null;
+      if (initialBoundsTimer) clearTimeout(initialBoundsTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
       if (popupRef.current) {
         if (popupCloseHandlerRef.current) {
@@ -796,7 +815,8 @@ export function RhyviaMap({
     <div className={cn('relative h-full w-full bg-subtle', className)}>
       <div
         ref={containerRef}
-        className="absolute inset-0"
+        className="h-full w-full"
+        style={{ width: '100%', height: '100%' }}
         role="region"
         aria-label="Interactive global rhythm-game arcade map"
       />

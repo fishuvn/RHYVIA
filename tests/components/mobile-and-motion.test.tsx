@@ -167,7 +167,9 @@ describe('Mobile stability & compositor motion contracts', () => {
     expect(MAP_EXPLORER_TSX).toContain('h-[calc(100dvh-4rem)]');
     expect(MAP_EXPLORER_TSX).toContain('absolute inset-0');
     expect(MAP_EXPLORER_TSX).toContain('window.isSecureContext === false');
-    expect(RHYVIA_MAP_TSX).toContain('className="absolute inset-0"');
+    // containerRef must use explicit 100% height (NOT absolute inset-0) because unlayered
+    // .maplibregl-map { position: relative; overflow: hidden } overrides @layer utilities .absolute
+    expect(RHYVIA_MAP_TSX).toContain("style={{ width: '100%', height: '100%' }}");
     expect(RHYVIA_MAP_TSX).toContain('ResizeObserver');
     expect(RHYVIA_MAP_TSX).toContain('mapInstance.resize()');
   });
