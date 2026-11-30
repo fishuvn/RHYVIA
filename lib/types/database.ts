@@ -14,6 +14,8 @@ export type ReportCategory =
   | 'other';
 export type ReportSeverity = 'low' | 'medium' | 'high';
 export type ReportStatus = 'open' | 'acknowledged' | 'resolved' | 'dismissed';
+export type ReportMediaType = 'image' | 'video';
+export type VenuePhotoType = 'cabinet' | 'atmosphere' | 'entrance' | 'other';
 export type ChangeRequestType = 'create_venue' | 'update_venue' | 'cabinet_change';
 export type ChangeRequestStatus = 'pending' | 'approved' | 'rejected';
 export type VenueRevisionAction = 'created' | 'updated' | 'cabinets_updated' | 'reverted';
@@ -103,6 +105,24 @@ export type CabinetConfirmation = {
   last_confirmed_at: string;
 };
 
+export type VenuePhoto = {
+  id: string;
+  venue_id: string;
+  cabinet_id: string | null;
+  uploaded_by: string;
+  media_url: string;
+  caption: string | null;
+  photo_type: VenuePhotoType;
+  is_cover: boolean;
+  created_at: string;
+};
+
+export type VenuePhotoProposalPayload = {
+  media_url: string;
+  caption?: string | null;
+  photo_type: VenuePhotoType;
+};
+
 export type ProblemReport = {
   id: string;
   venue_id: string;
@@ -112,6 +132,8 @@ export type ProblemReport = {
   severity: ReportSeverity;
   title: string;
   description: string;
+  media_url: string | null;
+  media_type: ReportMediaType | null;
   status: ReportStatus;
   resolved_by: string | null;
   resolved_at: string | null;
@@ -158,6 +180,7 @@ export type CreateVenuePayload = {
   notes?: string | null;
   status?: VenueStatus;
   cabinets?: CabinetAddPayload[];
+  photos?: VenuePhotoProposalPayload[];
 };
 
 export type UpdateVenuePayload = {

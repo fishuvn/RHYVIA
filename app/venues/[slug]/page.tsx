@@ -44,6 +44,9 @@ export default async function VenueDetailPage({
 
   const { venue } = bundle;
   const canWrite = Boolean(profile && !profile.is_banned);
+  const canModerate = Boolean(
+    profile && !profile.is_banned && (profile.role === 'moderator' || profile.role === 'admin')
+  );
   const osmDirectionsUrl = `https://www.openstreetmap.org/?mlat=${venue.lat}&mlon=${venue.lng}#map=17/${venue.lat}/${venue.lng}`;
 
   return (
@@ -136,6 +139,7 @@ export default async function VenueDetailPage({
         bundle={bundle}
         currentUserId={profile?.id ?? null}
         canWrite={canWrite}
+        canModerate={canModerate}
       />
     </div>
   );

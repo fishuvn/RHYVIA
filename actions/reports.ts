@@ -23,6 +23,8 @@ export async function submitProblemReportAction(input: {
   severity: string;
   title: string;
   description: string;
+  mediaUrl?: string | null;
+  mediaType?: 'image' | 'video' | null;
 }): Promise<ActionResult<{ id: string }>> {
   const { profile } = await getCurrentUserWithProfile();
   const guard = checkWritePermission(profile);
@@ -35,6 +37,8 @@ export async function submitProblemReportAction(input: {
     severity: input.severity,
     title: input.title,
     description: input.description,
+    mediaUrl: input.mediaUrl || null,
+    mediaType: input.mediaType || null,
   });
 
   if (!parsed.success) {
@@ -60,6 +64,8 @@ export async function submitProblemReportAction(input: {
       severity: parsed.data.severity,
       title: parsed.data.title,
       description: parsed.data.description,
+      media_url: parsed.data.mediaUrl ?? null,
+      media_type: parsed.data.mediaType ?? null,
     })
     .select('id')
     .single();

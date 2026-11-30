@@ -29,6 +29,7 @@ import {
   upsertSongAction,
 } from '@/actions/moderation';
 import { computeVenueFieldDiffs } from '@/lib/mod/diff';
+import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
 import { parseArcadeSongsJson, type SongImportResult } from '@/lib/songs/importer';
 import type { ModConsoleBundle } from '@/lib/data/moderation';
 import type { CabinetCondition } from '@/lib/types/database';
@@ -301,6 +302,29 @@ export function ModConsoleClient({
           <div className="space-y-4">
             {bundle.changeRequests.map((req) => {
               const payload = (req.payload ?? {}) as Record<string, unknown>;
+              const proposedPhotos = Array.isArray(payload.photos)
+                ? payload.photos
+                    .map((raw) => {
+                      if (!raw || typeof raw !== 'object') return null;
+                      const item = raw as Record<string, unknown>;
+                      const url =
+                        typeof item.media_url === 'string'
+                          ? item.media_url
+                          : typeof item.mediaUrl === 'string'
+                            ? item.mediaUrl
+                            : '';
+                      if (!isSafeMediaHttpsUrl(url)) return null;
+                      const type =
+                        typeof item.photo_type === 'string'
+                          ? item.photo_type
+                          : typeof item.photoType === 'string'
+                            ? item.photoType
+                            : 'cabinet';
+                      const caption = typeof item.caption === 'string' ? item.caption : null;
+                      return { url, type, caption };
+                    })
+                    .filter((item): item is { url: string; type: string; caption: string | null } => item !== null)
+                : [];
               const diffs =
                 req.request_type === 'update_venue' && req.venue
                   ? computeVenueFieldDiffs(req.venue as unknown as Record<string, unknown>, payload)
@@ -360,6 +384,44 @@ export function ModConsoleClient({
                       {JSON.stringify(payload, null, 2)}
                     </pre>
                   )}
+
+                  {proposedPhotos.length > 0 ? (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-ink-secondary">
+                        Proposed Venue Photos ({proposedPhotos.length})
+                      </p>
+                      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                        {proposedPhotos.map((photo, idx) => (
+                          <a
+                            key={`${photo.url}-${idx}`}
+                            href={photo.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="group overflow-hidden rounded-lg border border-line bg-ground"
+                          >
+                            <div className="aspect-[16/10] bg-subtle overflow-hidden">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={photo.url}
+                                alt={photo.caption || `Proposed venue photo ${idx + 1}`}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                className="h-full w-full object-cover transition-transform group-hover:scale-105"
+                              />
+                            </div>
+                            <div className="px-2 py-1.5 space-y-0.5">
+                              <span className="inline-block text-[10px] font-semibold uppercase tracking-wide text-ink-muted">
+                                {photo.type}
+                              </span>
+                              {photo.caption ? (
+                                <p className="truncate text-xs text-ink-secondary">{photo.caption}</p>
+                              ) : null}
+                            </div>
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
 
                   <div className="flex flex-wrap items-center gap-3 pt-1">
                     <Input
@@ -458,6 +520,32 @@ export function ModConsoleClient({
                   </div>
                 </div>
                 <p className="text-sm text-ink-secondary">{rep.description}</p>
+                {rep.media_url && isSafeMediaHttpsUrl(rep.media_url) ? (
+                  rep.media_type === 'video' ? (
+                    <video
+                      controls
+                      preload="metadata"
+                      src={rep.media_url}
+                      className="max-h-72 w-full rounded-lg border border-line bg-subtle"
+                    />
+                  ) : (
+                    <a
+                      href={rep.media_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-block max-w-full overflow-hidden rounded-lg border border-line bg-subtle"
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={rep.media_url}
+                        alt={rep.title}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="max-h-72 w-auto object-contain"
+                      />
+                    </a>
+                  )
+                ) : null}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {rep.cabinet_id ? (
                     <Button

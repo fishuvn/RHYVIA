@@ -9,9 +9,12 @@ import {
   ExternalLink,
   History,
   MessageSquare,
+  Paperclip,
   Plus,
   Trash2,
+  Upload,
   Wrench,
+  X,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button, buttonLinkClasses } from '@/components/ui/Button';
@@ -19,6 +22,7 @@ import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select, Textarea } from '@/components/ui/Input';
 import { Modal } from '@/components/ui/Modal';
 import { PinPicker } from '@/components/map/PinPicker';
+import { VenuePhotoGallery } from '@/components/venues/VenuePhotoGallery';
 import {
   confirmCabinetWorkingAction,
   resolveOwnProblemReportAction,
@@ -28,9 +32,11 @@ import {
   submitCabinetChangeRequestAction,
   submitVenueUpdateRequestAction,
 } from '@/actions/venue-changes';
+import { uploadReportMediaFile } from '@/lib/media/upload';
+import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
 import { buildCabinetDiffPayload, type DraftCabinetInput } from '@/lib/venues/cabinet-diff';
 import type { VenueDetailBundle } from '@/lib/data/venue-detail';
-import type { CabinetCondition, PaymentType } from '@/lib/types/database';
+import type { CabinetCondition, PaymentType, ReportMediaType } from '@/lib/types/database';
 import { cn, formatRelativeTime } from '@/lib/utils';
 
 type TabKey = 'cabinets' | 'reports' | 'updates' | 'forum';
@@ -39,6 +45,7 @@ export interface VenueDetailClientProps {
   bundle: VenueDetailBundle;
   currentUserId: string | null;
   canWrite: boolean;
+  canModerate: boolean;
 }
 
 function conditionMeta(condition: CabinetCondition) {
@@ -58,8 +65,9 @@ export function VenueDetailClient({
   bundle,
   currentUserId,
   canWrite,
+  canModerate,
 }: VenueDetailClientProps) {
-  const { venue, cabinets, reports, revisions, latestRevisionId, threads, allGames } = bundle;
+  const { venue, cabinets, photos, reports, revisions, latestRevisionId, threads, allGames } = bundle;
   const [activeTab, setActiveTab] = useState<TabKey>('cabinets');
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [reportCabinetId, setReportCabinetId] = useState<string>('');
@@ -67,6 +75,9 @@ export function VenueDetailClient({
   const [reportSeverity, setReportSeverity] = useState('medium');
   const [reportTitle, setReportTitle] = useState('');
   const [reportDescription, setReportDescription] = useState('');
+  const [reportMediaUrl, setReportMediaUrl] = useState<string | null>(null);
+  const [reportMediaType, setReportMediaType] = useState<ReportMediaType | null>(null);
+  const [reportMediaUploading, setReportMediaUploading] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [isPending, startTransition] = useTransition();
@@ -113,8 +124,37 @@ export function VenueDetailClient({
     });
   };
 
+  const handleReportMediaChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setReportError(null);
+    setReportMediaUploading(true);
+    try {
+      const res = await uploadReportMediaFile(file);
+      if (res.ok) {
+        setReportMediaUrl(res.url);
+        setReportMediaType(res.mediaType);
+      } else {
+        setReportError(res.message);
+      }
+    } finally {
+      setReportMediaUploading(false);
+      event.target.value = '';
+    }
+  };
+
+  const resetReportForm = () => {
+    setReportTitle('');
+    setReportDescription('');
+    setReportCabinetId('');
+    setReportMediaUrl(null);
+    setReportMediaType(null);
+    setReportError(null);
+  };
+
   const handleSubmitReport = (event: React.FormEvent) => {
     event.preventDefault();
+    if (reportMediaUploading) return;
     setFeedback(null);
     setReportError(null);
     startTransition(async () => {
@@ -126,13 +166,12 @@ export function VenueDetailClient({
         severity: reportSeverity,
         title: reportTitle,
         description: reportDescription,
+        mediaUrl: reportMediaUrl,
+        mediaType: reportMediaType,
       });
       if (res.ok) {
         setReportModalOpen(false);
-        setReportTitle('');
-        setReportDescription('');
-        setReportCabinetId('');
-        setReportError(null);
+        resetReportForm();
         setActiveTab('reports');
         setFeedback({ type: 'ok', text: 'Problem report published immediately.' });
       } else {
@@ -288,6 +327,17 @@ export function VenueDetailClient({
           {feedback.text}
         </div>
       ) : null}
+
+      <VenuePhotoGallery
+        venueId={venue.id}
+        venueSlug={venue.slug}
+        venueName={venue.name}
+        photos={photos}
+        cabinets={cabinets}
+        currentUserId={currentUserId}
+        canWrite={canWrite}
+        canModerate={canModerate}
+      />
 
       {/* Top quick actions + tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
@@ -524,6 +574,32 @@ export function VenueDetailClient({
                 <p className="mt-3 text-sm leading-relaxed text-ink-secondary whitespace-pre-wrap">
                   {rep.description}
                 </p>
+                {rep.media_url && isSafeMediaHttpsUrl(rep.media_url) ? (
+                  rep.media_type === 'video' ? (
+                    <video
+                      controls
+                      preload="metadata"
+                      src={rep.media_url}
+                      className="mt-3 max-h-72 w-full rounded-lg border border-line bg-subtle"
+                    />
+                  ) : (
+                    <a
+                      href={rep.media_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-3 inline-block max-w-full overflow-hidden rounded-lg border border-line bg-subtle"
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={rep.media_url}
+                        alt={rep.title}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="max-h-72 w-auto object-contain"
+                      />
+                    </a>
+                  )
+                ) : null}
                 {rep.resolution_note ? (
                   <p className="mt-3 rounded-lg border border-working/25 bg-working-bg px-3 py-2 text-xs text-working">
                     <strong>Resolution:</strong> {rep.resolution_note}
@@ -954,7 +1030,7 @@ export function VenueDetailClient({
       <Modal
         open={reportModalOpen}
         onClose={() => {
-          setReportError(null);
+          resetReportForm();
           setReportModalOpen(false);
         }}
         title="Report a Problem"
@@ -1038,11 +1114,81 @@ export function VenueDetailClient({
             />
           </div>
 
+          <div>
+            <FieldLabel htmlFor="rep-media">Photo or Video Evidence (optional)</FieldLabel>
+            {reportMediaUrl && reportMediaType ? (
+              <div className="rounded-lg border border-line bg-ground p-3 space-y-2.5">
+                {reportMediaType === 'video' ? (
+                  <video
+                    controls
+                    preload="metadata"
+                    src={reportMediaUrl}
+                    className="max-h-52 w-full rounded-md bg-subtle"
+                  />
+                ) : (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img
+                    src={reportMediaUrl}
+                    alt="Problem report attachment preview"
+                    referrerPolicy="no-referrer"
+                    className="max-h-52 w-full rounded-md object-contain bg-subtle"
+                  />
+                )}
+                <div className="flex items-center justify-between gap-2 text-xs text-ink-secondary">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+                    Attached {reportMediaType}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setReportMediaUrl(null);
+                      setReportMediaType(null);
+                    }}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    Remove
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <label
+                htmlFor="rep-media"
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-dashed border-line-strong bg-ground px-3.5 py-3 text-xs text-ink-secondary hover:bg-subtle transition-colors"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Upload className="h-4 w-4 text-ink-muted shrink-0" aria-hidden="true" />
+                  <span>
+                    {reportMediaUploading
+                      ? 'Uploading attachment...'
+                      : 'Attach photo (<= 8 MB) or short video (MP4/WebM/MOV <= 25 MB)'}
+                  </span>
+                </span>
+                <input
+                  id="rep-media"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/avif,video/mp4,video/webm,video/quicktime"
+                  disabled={reportMediaUploading || isPending}
+                  onChange={handleReportMediaChange}
+                  className="sr-only"
+                />
+              </label>
+            )}
+          </div>
+
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setReportModalOpen(false)}>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                resetReportForm();
+                setReportModalOpen(false);
+              }}
+            >
               Cancel
             </Button>
-            <Button type="submit" disabled={isPending}>
+            <Button type="submit" disabled={isPending || reportMediaUploading}>
               {isPending ? 'Submitting...' : 'Publish Report'}
             </Button>
           </div>

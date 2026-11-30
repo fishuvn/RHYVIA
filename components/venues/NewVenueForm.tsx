@@ -2,13 +2,14 @@
 
 import { useState, useTransition } from 'react';
 import Link from 'next/link';
-import { Plus, Search, Trash2 } from 'lucide-react';
+import { Camera, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { Button, buttonLinkClasses } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select, Textarea } from '@/components/ui/Input';
 import { PinPicker } from '@/components/map/PinPicker';
 import { submitNewVenueRequestAction } from '@/actions/venue-changes';
-import type { PaymentType } from '@/lib/types/database';
+import { uploadVenuePhotoFile } from '@/lib/media/upload';
+import type { PaymentType, VenuePhotoType } from '@/lib/types/database';
 
 interface GameOption {
   id: string;
@@ -22,6 +23,12 @@ interface NewCabinetRow {
   paymentType: PaymentType;
   priceAmount: string;
   priceCurrency: string;
+}
+
+interface NewVenuePhotoRow {
+  mediaUrl: string;
+  photoType: VenuePhotoType;
+  caption: string;
 }
 
 interface GeocodeSuggestion {
@@ -64,9 +71,45 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
       : []
   );
 
+  const [photos, setPhotos] = useState<NewVenuePhotoRow[]>([]);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+
   const [submittedId, setSubmittedId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
+
+  const handlePhotoUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? []);
+    if (selected.length === 0) return;
+
+    const remaining = Math.max(0, 8 - photos.length);
+    if (remaining === 0) {
+      setErrorMessage('You can attach up to 8 venue photos per submission.');
+      event.target.value = '';
+      return;
+    }
+
+    setErrorMessage(null);
+    setUploadingPhoto(true);
+    try {
+      const added: NewVenuePhotoRow[] = [];
+      for (const file of selected.slice(0, remaining)) {
+        const res = await uploadVenuePhotoFile(file);
+        if (res.ok) {
+          added.push({ mediaUrl: res.url, photoType: 'cabinet', caption: '' });
+        } else {
+          setErrorMessage(res.message);
+          break;
+        }
+      }
+      if (added.length > 0) {
+        setPhotos((prev) => [...prev, ...added]);
+      }
+    } finally {
+      setUploadingPhoto(false);
+      event.target.value = '';
+    }
+  };
 
   const handleGeocodeSearch = async () => {
     if (searchQuery.trim().length < 2) return;
@@ -126,6 +169,11 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
               priceAmount: c.priceAmount === '' ? null : Number(c.priceAmount),
               priceCurrency: c.priceCurrency.trim() || null,
             })),
+          photos: photos.map((p) => ({
+            mediaUrl: p.mediaUrl,
+            photoType: p.photoType,
+            caption: p.caption.trim() || null,
+          })),
         },
       });
 
@@ -486,6 +534,109 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
       </Card>
 
       <Card className="p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="flex items-center gap-2 text-lg font-bold text-ink">
+              <Camera className="h-4 w-4 text-cobalt" aria-hidden="true" />
+              Machine &amp; Atmosphere Photos (optional)
+            </h2>
+            <p className="text-xs text-ink-secondary">
+              Add real photos of the rhythm cabinets, play area, or arcade entrance (up to 8 images, JPG/PNG/WebP/AVIF &le; 8 MB).
+            </p>
+          </div>
+          {photos.length < 8 ? (
+            <label
+              htmlFor="new-venue-photos"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-subtle transition-colors"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              {uploadingPhoto ? 'Uploading...' : `Upload Photo (${photos.length}/8)`}
+              <input
+                id="new-venue-photos"
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/avif"
+                multiple
+                disabled={uploadingPhoto || isPending}
+                onChange={handlePhotoUpload}
+                className="sr-only"
+              />
+            </label>
+          ) : null}
+        </div>
+
+        {photos.length === 0 ? (
+          <p className="rounded-lg border border-dashed border-line bg-ground px-4 py-4 text-xs text-ink-muted">
+            No photos attached yet. Real machine and floor shots help moderators verify new arcades faster.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {photos.map((photo, idx) => (
+              <div
+                key={`${photo.mediaUrl}-${idx}`}
+                className="rounded-lg border border-line bg-ground p-3 space-y-2.5"
+              >
+                <div className="relative overflow-hidden rounded-md border border-line bg-subtle aspect-[16/10]">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={photo.mediaUrl}
+                    alt={photo.caption || `Proposed venue photo ${idx + 1}`}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-cover"
+                  />
+                  {idx === 0 ? (
+                    <span className="absolute left-2 top-2 rounded-full bg-ink/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-ink-inverse">
+                      Cover
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-2">
+                  <Select
+                    aria-label={`Photo ${idx + 1} category`}
+                    value={photo.photoType}
+                    onChange={(e) =>
+                      setPhotos((prev) =>
+                        prev.map((item, i) =>
+                          i === idx
+                            ? { ...item, photoType: e.target.value as VenuePhotoType }
+                            : item
+                        )
+                      )
+                    }
+                  >
+                    <option value="cabinet">Machine / Cabinet</option>
+                    <option value="atmosphere">Arcade Atmosphere</option>
+                    <option value="entrance">Entrance / Floor</option>
+                    <option value="other">Other</option>
+                  </Select>
+                  <button
+                    type="button"
+                    aria-label={`Remove photo ${idx + 1}`}
+                    onClick={() => setPhotos((prev) => prev.filter((_, i) => i !== idx))}
+                    className="rounded-lg p-2 text-ink-muted hover:bg-broken-bg hover:text-broken cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+                <Input
+                  aria-label={`Photo ${idx + 1} caption`}
+                  value={photo.caption}
+                  maxLength={200}
+                  onChange={(e) =>
+                    setPhotos((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, caption: e.target.value } : item
+                      )
+                    )
+                  }
+                  placeholder="Caption (e.g., 2x maimai DX near 3F escalator, bright lighting)"
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      <Card className="p-6 space-y-4">
         <div>
           <FieldLabel htmlFor="new-reason">Verification Note for Moderators</FieldLabel>
           <Input
@@ -498,7 +649,7 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
           />
         </div>
 
-        <Button type="submit" size="lg" disabled={isPending}>
+        <Button type="submit" size="lg" disabled={isPending || uploadingPhoto}>
           {isPending ? 'Submitting...' : 'Submit Arcade for Verification'}
         </Button>
       </Card>

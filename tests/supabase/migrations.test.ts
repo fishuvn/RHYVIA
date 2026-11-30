@@ -222,6 +222,9 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       'guard_profile_update',
       'guard_venue_cabinet_update',
       'guard_problem_report_update',
+      'guard_problem_report_media_update',
+      'validate_venue_photo_cabinet',
+      'sync_approved_venue_photos',
       'guard_forum_thread_update',
       'guard_forum_post_update',
     ]) {
@@ -229,11 +232,13 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
         new RegExp(`DROP FUNCTION IF EXISTS\\s+(?:public\\.)?${helper}\\b`, 'i')
       );
     }
+    expect(rollback).toMatch(/DROP TABLE IF EXISTS\s+(?:public\.)?venue_photos\b/i);
     const files = fs.readdirSync(MIGRATIONS_DIR).sort();
     expect(files).toEqual([
       '202611290001_extensions_and_core.sql',
       '202611290002_forum_and_songs.sql',
       '202611290003_rls_and_rpcs.sql',
+      '202611300001_media_attachments.sql',
     ]);
   });
 });

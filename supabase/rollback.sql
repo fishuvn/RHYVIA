@@ -65,6 +65,7 @@ DROP TABLE IF EXISTS public.venue_change_requests;
 DROP TABLE IF EXISTS public.problem_reports;
 
 -- Venues & cabinets
+DROP TABLE IF EXISTS public.venue_photos;
 DROP TABLE IF EXISTS public.cabinet_confirmations;
 DROP TABLE IF EXISTS public.venue_cabinets;
 DROP TABLE IF EXISTS public.venues;
@@ -81,6 +82,9 @@ DROP FUNCTION IF EXISTS public.is_mod_or_admin();
 DROP FUNCTION IF EXISTS public.is_not_banned();
 DROP FUNCTION IF EXISTS public.current_user_role();
 
+DROP FUNCTION IF EXISTS public.sync_approved_venue_photos();
+DROP FUNCTION IF EXISTS public.guard_problem_report_media_update();
+DROP FUNCTION IF EXISTS public.validate_venue_photo_cabinet();
 DROP FUNCTION IF EXISTS public.guard_forum_post_update();
 DROP FUNCTION IF EXISTS public.guard_forum_thread_update();
 DROP FUNCTION IF EXISTS public.guard_problem_report_update();

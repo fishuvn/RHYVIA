@@ -93,18 +93,58 @@ export const reportCategorySchema = z.enum([
   'other',
 ]);
 export const reportSeveritySchema = z.enum(['low', 'medium', 'high']);
+export const reportMediaTypeSchema = z.enum(['image', 'video']);
+export const venuePhotoTypeSchema = z.enum(['cabinet', 'atmosphere', 'entrance', 'other']);
+
+export const venuePhotoProposalSchema = z
+  .object({
+    mediaUrl: z
+      .string()
+      .trim()
+      .max(500)
+      .refine((value) => isSafeHttpUrl(value, true), {
+        message: 'Photo URL must use https:// without embedded credentials.',
+      }),
+    caption: z.string().trim().max(240).nullable().optional(),
+    photoType: venuePhotoTypeSchema.default('atmosphere'),
+  })
+  .strict();
+
+export const venuePhotoUploadSchema = z.object({
+  venueId: UUID_SCHEMA,
+  cabinetId: UUID_SCHEMA.nullable().optional(),
+  mediaUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .refine((value) => isSafeHttpUrl(value, true), {
+      message: 'Photo URL must use https:// without embedded credentials.',
+    }),
+  caption: z.string().trim().max(240).nullable().optional(),
+  photoType: venuePhotoTypeSchema.default('atmosphere'),
+});
 
 // -----------------------------------------------------------------------------
 // 1. Problem Report Schema
 // -----------------------------------------------------------------------------
-export const problemReportSchema = z.object({
-  venueId: UUID_SCHEMA,
-  cabinetId: UUID_SCHEMA.nullable().optional(),
-  category: reportCategorySchema,
-  severity: reportSeveritySchema.default('medium'),
-  title: z.string().trim().min(3).max(160),
-  description: z.string().trim().min(5).max(2000),
-});
+export const problemReportSchema = z
+  .object({
+    venueId: UUID_SCHEMA,
+    cabinetId: UUID_SCHEMA.nullable().optional(),
+    category: reportCategorySchema,
+    severity: reportSeveritySchema.default('medium'),
+    title: z.string().trim().min(3).max(160),
+    description: z.string().trim().min(5).max(2000),
+    mediaUrl: optionalSafeHttpsUrl,
+    mediaType: reportMediaTypeSchema.nullable().optional(),
+  })
+  .refine(
+    (data) => Boolean(data.mediaUrl) === Boolean(data.mediaType),
+    {
+      message: 'Attachment URL and media type must be provided together.',
+      path: ['mediaUrl'],
+    }
+  );
 
 // -----------------------------------------------------------------------------
 // 2. Cabinet Sub-Schemas (never allow condition/lastConfirmedAt overrides)
@@ -155,6 +195,7 @@ export const createVenueRequestSchema = z.object({
       notes: z.string().trim().max(2000).nullable().optional(),
       status: venueStatusSchema.default('active'),
       cabinets: z.array(cabinetAddItemSchema).max(100).optional(),
+      photos: z.array(venuePhotoProposalSchema).max(8).optional(),
     })
     .strict(),
 });
@@ -374,6 +415,13 @@ export function toCreateVenuePayload(
   if (input.websiteUrl !== undefined) out.website_url = input.websiteUrl;
   if (input.notes !== undefined) out.notes = input.notes;
   if (input.cabinets !== undefined) out.cabinets = input.cabinets.map(toCabinetAddPayload);
+  if (input.photos !== undefined && input.photos.length > 0) {
+    out.photos = input.photos.map((p) => ({
+      media_url: p.mediaUrl,
+      caption: p.caption ?? null,
+      photo_type: p.photoType,
+    }));
+  }
   return out;
 }
 

@@ -3,9 +3,15 @@ import type {
   Game,
   ProblemReport,
   VenueCabinet,
+  VenuePhoto,
   VenueRevision,
   Venue,
 } from '@/lib/types/database';
+
+export interface VenuePhotoWithAuthor extends VenuePhoto {
+  uploader_username: string | null;
+  cabinet_label: string | null;
+}
 
 export interface VenueCabinetWithGame extends VenueCabinet {
   game: Pick<Game, 'id' | 'slug' | 'name' | 'short_name' | 'publisher'> | null;
@@ -36,6 +42,7 @@ export interface VenueForumThreadItem {
 
 export interface VenueDetailBundle {
   venue: Venue;
+  photos: VenuePhotoWithAuthor[];
   cabinets: VenueCabinetWithGame[];
   reports: VenueProblemReportWithAuthor[];
   revisions: VenueRevisionWithUsers[];
@@ -58,7 +65,14 @@ export async function getVenueDetailBySlug(slug: string): Promise<VenueDetailBun
     return null;
   }
 
-  const [cabinetsRes, reportsRes, revisionsRes, threadsRes, gamesRes] = await Promise.all([
+  const [photosRes, cabinetsRes, reportsRes, revisionsRes, threadsRes, gamesRes] = await Promise.all([
+    supabase
+      .from('venue_photos')
+      .select('*, profiles!venue_photos_uploaded_by_fkey(username), venue_cabinets(label)')
+      .eq('venue_id', venue.id)
+      .order('is_cover', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(24),
     supabase
       .from('venue_cabinets')
       .select('*, games(id, slug, name, short_name, publisher)')
@@ -156,8 +170,19 @@ export async function getVenueDetailBySlug(slug: string): Promise<VenueDetailBun
     };
   });
 
+  const photos: VenuePhotoWithAuthor[] = (photosRes.data ?? []).map((row) => {
+    const author = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+    const cab = Array.isArray(row.venue_cabinets) ? row.venue_cabinets[0] : row.venue_cabinets;
+    return {
+      ...row,
+      uploader_username: author?.username ?? null,
+      cabinet_label: cab?.label ?? null,
+    };
+  });
+
   return {
     venue,
+    photos,
     cabinets,
     reports,
     revisions,
