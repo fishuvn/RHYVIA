@@ -47,7 +47,7 @@ export default async function VenueDetailPage({
   const canModerate = Boolean(
     profile && !profile.is_banned && (profile.role === 'moderator' || profile.role === 'admin')
   );
-  const osmDirectionsUrl = `https://www.openstreetmap.org/?mlat=${venue.lat}&mlon=${venue.lng}#map=17/${venue.lat}/${venue.lng}`;
+  const googleMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${venue.lat},${venue.lng}`)}`;
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8 space-y-8">
@@ -118,12 +118,12 @@ export default async function VenueDetailPage({
           </div>
 
           <a
-            href={osmDirectionsUrl}
+            href={googleMapsUrl}
             target="_blank"
             rel="noopener noreferrer"
             className={buttonLinkClasses('secondary', 'sm')}
           >
-            Open in OpenStreetMap
+            Open in Google Maps
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </a>
         </div>
