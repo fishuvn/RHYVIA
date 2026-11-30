@@ -30,6 +30,7 @@ import {
 } from '@/actions/moderation';
 import { computeVenueFieldDiffs } from '@/lib/mod/diff';
 import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
+import { formatSampleImportJson, getGameSongPreset } from '@/lib/songs/game-presets';
 import { parseArcadeSongsJson, type SongImportResult } from '@/lib/songs/importer';
 import type { ModConsoleBundle } from '@/lib/data/moderation';
 import type { CabinetCondition } from '@/lib/types/database';
@@ -68,6 +69,7 @@ export function ModConsoleClient({
   const [isPending, startTransition] = useTransition();
 
   // Song quick-add & bulk import state
+  const initialSongPreset = getGameSongPreset(bundle.games[0]?.slug);
   const [songGameId, setSongGameId] = useState(bundle.games[0]?.id ?? '');
   const [songTitle, setSongTitle] = useState('');
   const [songArtist, setSongArtist] = useState('');
@@ -76,15 +78,54 @@ export function ModConsoleClient({
   const [songVersion, setSongVersion] = useState('');
   const [songReleaseDate, setSongReleaseDate] = useState('');
   const [songYoutube, setSongYoutube] = useState('');
-  const [chartType, setChartType] = useState('DX');
-  const [chartDifficulty, setChartDifficulty] = useState('MASTER');
-  const [chartLevelDisplay, setChartLevelDisplay] = useState('13+');
-  const [chartLevelValue, setChartLevelValue] = useState('13.7');
+  const [chartType, setChartType] = useState(initialSongPreset.defaultChart.chartType);
+  const [chartDifficulty, setChartDifficulty] = useState(initialSongPreset.defaultChart.difficulty);
+  const [chartLevelDisplay, setChartLevelDisplay] = useState(
+    initialSongPreset.defaultChart.levelDisplay
+  );
+  const [chartLevelValue, setChartLevelValue] = useState(initialSongPreset.defaultChart.levelValue);
 
   const [importGameId, setImportGameId] = useState(bundle.games[0]?.id ?? '');
   const [importJsonText, setImportJsonText] = useState('');
   const [importPreview, setImportPreview] = useState<SongImportResult | null>(null);
   const [importRunErrors, setImportRunErrors] = useState<Array<{ index: number; message: string }>>([]);
+
+  const selectedSongGame = bundle.games.find((g) => g.id === songGameId) ?? bundle.games[0] ?? null;
+  const songPreset = getGameSongPreset(selectedSongGame?.slug);
+  const selectedImportGame =
+    bundle.games.find((g) => g.id === importGameId) ?? bundle.games[0] ?? null;
+  const importPreset = getGameSongPreset(selectedImportGame?.slug);
+
+  const handleSongGameChange = (nextGameId: string) => {
+    setSongGameId(nextGameId);
+    const nextGame = bundle.games.find((g) => g.id === nextGameId);
+    const nextPreset = getGameSongPreset(nextGame?.slug);
+    setChartType(nextPreset.defaultChart.chartType);
+    setChartDifficulty(nextPreset.defaultChart.difficulty);
+    setChartLevelDisplay(nextPreset.defaultChart.levelDisplay);
+    setChartLevelValue(nextPreset.defaultChart.levelValue);
+  };
+
+  const handleFillSingleSongExample = () => {
+    const sample = songPreset.sampleSong;
+    const primarySheet = sample.sheets[sample.sheets.length - 1] ?? sample.sheets[0];
+    setSongTitle(sample.title);
+    setSongArtist(sample.artist);
+    setSongGenre(sample.category);
+    setSongBpm(sample.bpm);
+    setSongVersion(sample.version);
+    setSongReleaseDate(sample.releaseDate);
+    if (primarySheet) {
+      setChartType(primarySheet.type.toUpperCase());
+      setChartDifficulty(primarySheet.difficulty.toUpperCase());
+      setChartLevelDisplay(primarySheet.level);
+      setChartLevelValue(
+        primarySheet.internalLevelValue !== undefined
+          ? String(primarySheet.internalLevelValue)
+          : ''
+      );
+    }
+  };
 
   // Admin game upsert state
   const [gameSlug, setGameSlug] = useState('');
@@ -185,9 +226,9 @@ export function ModConsoleClient({
         youtubeUrl: songYoutube.trim() || null,
         charts: [
           {
-            chartType: chartType.trim() || 'STD',
-            difficulty: chartDifficulty.trim() || 'MASTER',
-            levelDisplay: chartLevelDisplay.trim(),
+            chartType: chartType.trim() || songPreset.defaultChart.chartType,
+            difficulty: chartDifficulty.trim() || songPreset.defaultChart.difficulty,
+            levelDisplay: chartLevelDisplay.trim() || songPreset.defaultChart.levelDisplay,
             levelValue: chartLevelValue.trim() ? Number(chartLevelValue) : null,
           },
         ],
@@ -713,7 +754,11 @@ export function ModConsoleClient({
               <Select
                 id="imp-game"
                 value={importGameId}
-                onChange={(e) => setImportGameId(e.target.value)}
+                onChange={(e) => {
+                  setImportGameId(e.target.value);
+                  setImportPreview(null);
+                  setImportRunErrors([]);
+                }}
               >
                 {bundle.games.map((g) => (
                   <option key={g.id} value={g.id}>
@@ -721,15 +766,35 @@ export function ModConsoleClient({
                   </option>
                 ))}
               </Select>
+              <p className="mt-1.5 text-[11px] text-ink-muted font-mono">
+                Types: {importPreset.chartTypes.join(', ')} &middot; Difficulties:{' '}
+                {importPreset.difficulties.join(' / ')} &middot; Scale: {importPreset.levelScale}
+              </p>
             </div>
             <div>
-              <FieldLabel htmlFor="imp-json">Songs JSON Payload</FieldLabel>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <FieldLabel htmlFor="imp-json" className="mb-0">
+                  Songs JSON Payload
+                </FieldLabel>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setImportJsonText(formatSampleImportJson(importPreset, true));
+                    setImportPreview(null);
+                    setImportRunErrors([]);
+                  }}
+                >
+                  Load {selectedImportGame?.short_name ?? 'Game'} Example
+                </Button>
+              </div>
               <Textarea
                 id="imp-json"
                 value={importJsonText}
                 onChange={(e) => setImportJsonText(e.target.value)}
                 className="min-h-48 font-mono text-xs"
-                placeholder='{"songs":[{"songId":"example-1","title":"Altale","artist":"Sakuzyo","category":"VARIETY","version":"maimai DX","releaseDate":"2019-07-11","sheets":[{"type":"dx","difficulty":"master","level":"13+","internalLevelValue":13.7}]}]}'
+                placeholder={formatSampleImportJson(importPreset, false)}
               />
             </div>
 
@@ -773,14 +838,24 @@ export function ModConsoleClient({
           </Card>
 
           <Card className="p-6 space-y-4 lg:col-span-5">
-            <h2 className="text-lg font-bold text-ink">Add Single Song</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-bold text-ink">Add Single Song</h2>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={handleFillSingleSongExample}
+              >
+                Fill {selectedSongGame?.short_name ?? 'Game'} Example
+              </Button>
+            </div>
             <form onSubmit={handleAddSingleSong} className="space-y-3">
               <div>
                 <FieldLabel htmlFor="s-game">Game</FieldLabel>
                 <Select
                   id="s-game"
                   value={songGameId}
-                  onChange={(e) => setSongGameId(e.target.value)}
+                  onChange={(e) => handleSongGameChange(e.target.value)}
                 >
                   {bundle.games.map((g) => (
                     <option key={g.id} value={g.id}>
@@ -796,6 +871,7 @@ export function ModConsoleClient({
                     id="s-title"
                     value={songTitle}
                     onChange={(e) => setSongTitle(e.target.value)}
+                    placeholder={songPreset.sampleSong.title}
                     required
                   />
                 </div>
@@ -805,6 +881,7 @@ export function ModConsoleClient({
                     id="s-artist"
                     value={songArtist}
                     onChange={(e) => setSongArtist(e.target.value)}
+                    placeholder={songPreset.sampleSong.artist}
                     required
                   />
                 </div>
@@ -816,7 +893,7 @@ export function ModConsoleClient({
                     id="s-genre"
                     value={songGenre}
                     onChange={(e) => setSongGenre(e.target.value)}
-                    placeholder="ORIGINAL, POPS & ANIME..."
+                    placeholder={songPreset.genrePlaceholder}
                     required
                   />
                 </div>
@@ -837,7 +914,7 @@ export function ModConsoleClient({
                     id="s-ver"
                     value={songVersion}
                     onChange={(e) => setSongVersion(e.target.value)}
-                    placeholder="PRiSM, VERSE..."
+                    placeholder={songPreset.versionPlaceholder}
                   />
                 </div>
                 <div>
@@ -846,45 +923,68 @@ export function ModConsoleClient({
                     id="s-bpm"
                     value={songBpm}
                     onChange={(e) => setSongBpm(e.target.value)}
-                    placeholder="185"
+                    placeholder={songPreset.sampleSong.bpm}
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-4 gap-2">
-                <div>
-                  <FieldLabel htmlFor="c-type">Type</FieldLabel>
-                  <Input
-                    id="c-type"
-                    value={chartType}
-                    onChange={(e) => setChartType(e.target.value)}
-                  />
+              <div>
+                <div className="grid grid-cols-4 gap-2">
+                  <div>
+                    <FieldLabel htmlFor="c-type">Type</FieldLabel>
+                    <Input
+                      id="c-type"
+                      list="song-chart-types"
+                      value={chartType}
+                      placeholder={songPreset.defaultChart.chartType}
+                      onChange={(e) => setChartType(e.target.value)}
+                    />
+                    <datalist id="song-chart-types">
+                      {songPreset.chartTypes.map((t) => (
+                        <option key={t} value={t} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div>
+                    <FieldLabel htmlFor="c-diff">Difficulty</FieldLabel>
+                    <Input
+                      id="c-diff"
+                      list="song-chart-difficulties"
+                      value={chartDifficulty}
+                      placeholder={songPreset.defaultChart.difficulty}
+                      onChange={(e) => setChartDifficulty(e.target.value)}
+                    />
+                    <datalist id="song-chart-difficulties">
+                      {songPreset.difficulties.map((d) => (
+                        <option key={d} value={d} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div>
+                    <FieldLabel htmlFor="c-lvl">Level</FieldLabel>
+                    <Input
+                      id="c-lvl"
+                      value={chartLevelDisplay}
+                      placeholder={songPreset.defaultChart.levelDisplay}
+                      onChange={(e) => setChartLevelDisplay(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel htmlFor="c-val">
+                      {songPreset.usesConstant ? 'Const' : 'Num'}
+                    </FieldLabel>
+                    <Input
+                      id="c-val"
+                      type="number"
+                      step={songPreset.usesConstant ? '0.1' : '1'}
+                      value={chartLevelValue}
+                      placeholder={songPreset.defaultChart.levelValue}
+                      onChange={(e) => setChartLevelValue(e.target.value)}
+                    />
+                  </div>
                 </div>
-                <div>
-                  <FieldLabel htmlFor="c-diff">Difficulty</FieldLabel>
-                  <Input
-                    id="c-diff"
-                    value={chartDifficulty}
-                    onChange={(e) => setChartDifficulty(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <FieldLabel htmlFor="c-lvl">Level</FieldLabel>
-                  <Input
-                    id="c-lvl"
-                    value={chartLevelDisplay}
-                    onChange={(e) => setChartLevelDisplay(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <FieldLabel htmlFor="c-val">Const</FieldLabel>
-                  <Input
-                    id="c-val"
-                    type="number"
-                    step="0.1"
-                    value={chartLevelValue}
-                    onChange={(e) => setChartLevelValue(e.target.value)}
-                  />
-                </div>
+                <p className="mt-1.5 text-[11px] text-ink-muted font-mono">
+                  Scale: {songPreset.levelScale} &middot; Types: {songPreset.chartTypes.join(', ')}
+                </p>
               </div>
               <div>
                 <FieldLabel htmlFor="s-yt">Curated YouTube URL (optional)</FieldLabel>
