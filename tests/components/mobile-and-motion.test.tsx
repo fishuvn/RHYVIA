@@ -19,6 +19,14 @@ vi.mock('@/actions/auth', () => ({
 const GLOBALS_CSS = fs.readFileSync(path.resolve(process.cwd(), 'app/globals.css'), 'utf8');
 const LAYOUT_TSX = fs.readFileSync(path.resolve(process.cwd(), 'app/layout.tsx'), 'utf8');
 const BUTTON_TSX = fs.readFileSync(path.resolve(process.cwd(), 'components/ui/Button.tsx'), 'utf8');
+const MAP_EXPLORER_TSX = fs.readFileSync(
+  path.resolve(process.cwd(), 'components/map/MapExplorer.tsx'),
+  'utf8'
+);
+const RHYVIA_MAP_TSX = fs.readFileSync(
+  path.resolve(process.cwd(), 'components/map/RhyviaMap.tsx'),
+  'utf8'
+);
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();
@@ -152,5 +160,15 @@ describe('Mobile stability & compositor motion contracts', () => {
 
     fireEvent.click(toggle); // light -> dark
     expect(getThemeMeta()?.content).toBe('#0e1117');
+  });
+
+  it('prevents iOS Safari 0px MapLibre collapse, defaults mobile to map view, and handles insecure LAN GPS', () => {
+    expect(MAP_EXPLORER_TSX).toContain('useState(false)');
+    expect(MAP_EXPLORER_TSX).toContain('h-[calc(100dvh-4rem)]');
+    expect(MAP_EXPLORER_TSX).toContain('absolute inset-0');
+    expect(MAP_EXPLORER_TSX).toContain('window.isSecureContext === false');
+    expect(RHYVIA_MAP_TSX).toContain('className="absolute inset-0"');
+    expect(RHYVIA_MAP_TSX).toContain('ResizeObserver');
+    expect(RHYVIA_MAP_TSX).toContain('mapInstance.resize()');
   });
 });

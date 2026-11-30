@@ -117,8 +117,8 @@ export function MapExplorer({
   const [selectedVenueId, setSelectedVenueId] = useState<string | null>(null);
   const [flyToTarget, setFlyToTarget] = useState<MapFlyToTarget | null>(null);
 
-  // Responsive drawer & game chip expansion
-  const [mobilePanelOpen, setMobilePanelOpen] = useState(true);
+  // Responsive drawer & game chip expansion (show map first on mobile)
+  const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
   const [showAllGames, setShowAllGames] = useState(false);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
@@ -149,12 +149,25 @@ export function MapExplorer({
 
   // Start live GPS via navigator.geolocation.watchPosition
   const startLiveGps = useCallback(() => {
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      setUserLocation(null);
+      setNearbyQueryOrigin(null);
+      hasCenteredOnFirstGpsFixRef.current = false;
+      setGpsStatus('error');
+      setGpsError(
+        'Live GPS requires HTTPS (or localhost). Search by city above while testing on a local network.'
+      );
+      setMobilePanelOpen(true);
+      return;
+    }
+
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       setUserLocation(null);
       setNearbyQueryOrigin(null);
       hasCenteredOnFirstGpsFixRef.current = false;
       setGpsStatus('error');
       setGpsError('Geolocation is not supported in this browser. Search by city instead.');
+      setMobilePanelOpen(true);
       return;
     }
 
@@ -499,10 +512,10 @@ export function MapExplorer({
   return (
     <section
       aria-label="Global arcade map explorer"
-      className="relative flex min-h-[calc(100dvh-4rem)] flex-col lg:flex-row lg:h-[calc(100dvh-4rem)] w-full overflow-hidden bg-ground"
+      className="relative flex h-[calc(100dvh-4rem)] flex-col lg:flex-row w-full overflow-hidden bg-ground"
     >
       {/* Mobile Map / Directory switcher bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-line bg-surface px-4 py-2.5 lg:hidden">
+      <div className="relative z-30 flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface px-4 py-2.5 lg:hidden">
         <div className="flex items-center gap-2 min-w-0">
           <h1 className="font-display text-base font-bold tracking-tight text-ink truncate">
             Arcade Map
@@ -547,14 +560,14 @@ export function MapExplorer({
         </div>
       </div>
 
-      {/* Left Side Drawer (Desktop) / Collapsible Panel (Mobile) */}
+      {/* Left Side Drawer (Desktop) / Overlay Sheet (Mobile) */}
       <aside
         id="map-explorer-drawer"
         aria-label="Arcade search and filters"
         className={cn(
-          'z-20 flex flex-col border-r border-line bg-surface lg:w-[420px] xl:w-[440px] lg:shrink-0 lg:h-full',
+          'flex flex-col border-r border-line bg-surface lg:static lg:z-20 lg:w-[420px] xl:w-[440px] lg:shrink-0 lg:h-full',
           mobilePanelOpen
-            ? 'rhyvia-panel-enter max-h-[72dvh] border-b lg:animate-none lg:max-h-none lg:border-b-0'
+            ? 'rhyvia-panel-enter absolute inset-x-0 top-[53px] bottom-0 z-30 pb-[env(safe-area-inset-bottom)] lg:animate-none lg:pb-0'
             : 'hidden lg:flex'
         )}
       >
@@ -1099,16 +1112,18 @@ export function MapExplorer({
         </div>
       </aside>
 
-      {/* Main MapLibre GL Viewport */}
-      <div className="relative flex-1 min-h-[60dvh] lg:min-h-0 h-full">
-        <RhyviaMap
-          venues={sortedVenues}
-          selectedVenueId={selectedVenueId}
-          onSelectVenue={setSelectedVenueId}
-          onBoundsChange={setBounds}
-          userLocation={userLocation}
-          flyToTarget={flyToTarget}
-        />
+      {/* Main MapLibre GL Viewport — absolute inset-0 prevents iOS Safari 0px flex collapse */}
+      <div className="relative flex-1 min-h-0 w-full">
+        <div className="absolute inset-0">
+          <RhyviaMap
+            venues={sortedVenues}
+            selectedVenueId={selectedVenueId}
+            onSelectVenue={setSelectedVenueId}
+            onBoundsChange={setBounds}
+            userLocation={userLocation}
+            flyToTarget={flyToTarget}
+          />
+        </div>
       </div>
     </section>
   );

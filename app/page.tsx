@@ -15,7 +15,7 @@ export default async function HomePage() {
       {/* Comp-matched asymmetrical first viewport */}
       <section className="grid grid-cols-1 items-center gap-10 py-10 sm:py-12 lg:grid-cols-12 lg:gap-12 lg:py-16">
         <div className="lg:col-span-6 space-y-6">
-          <h1 className="rhyvia-rise font-display text-4xl font-extrabold leading-[1.04] tracking-[-0.035em] text-ink sm:text-6xl">
+          <h1 className="font-display text-4xl font-extrabold leading-[1.04] tracking-[-0.035em] text-ink sm:text-6xl">
             One rhythm.
             <br />
             Many worlds.

@@ -78,6 +78,10 @@ function normalizeMapBounds(map: MapLibreMap): ViewportBounds {
   const rawMinLng = b.getWest();
   const rawMaxLng = b.getEast();
 
+  if (Math.abs(maxLat - minLat) < 0.0001 || Math.abs(rawMaxLng - rawMinLng) < 0.0001) {
+    return FALLBACK_WORLD_BOUNDS;
+  }
+
   if (rawMaxLng - rawMinLng >= 360) {
     return { minLat, minLng: -180, maxLat, maxLng: 180 };
   }
@@ -361,6 +365,7 @@ export function RhyviaMap({
     let cancelled = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let mapInstance: MapLibreMap | null = null;
+    let resizeObserver: ResizeObserver | null = null;
 
     async function initMap() {
       if (!hasWebGLSupport()) {
@@ -390,6 +395,15 @@ export function RhyviaMap({
         });
 
         mapRef.current = mapInstance;
+
+        if (typeof ResizeObserver !== 'undefined') {
+          resizeObserver = new ResizeObserver(() => {
+            if (!cancelled && mapInstance) {
+              mapInstance.resize();
+            }
+          });
+          resizeObserver.observe(container);
+        }
 
         mapInstance.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'top-right');
         mapInstance.addControl(
@@ -579,6 +593,7 @@ export function RhyviaMap({
           }
 
           setMapReady(true);
+          mapInstance.resize();
 
           // Emit initial normalized viewport bounds immediately
           onBoundsChangeRef.current?.(normalizeMapBounds(mapInstance));
@@ -605,6 +620,8 @@ export function RhyviaMap({
 
     return () => {
       cancelled = true;
+      resizeObserver?.disconnect();
+      resizeObserver = null;
       if (debounceTimer) clearTimeout(debounceTimer);
       if (popupRef.current) {
         if (popupCloseHandlerRef.current) {
@@ -779,7 +796,7 @@ export function RhyviaMap({
     <div className={cn('relative h-full w-full bg-subtle', className)}>
       <div
         ref={containerRef}
-        className="h-full w-full"
+        className="absolute inset-0"
         role="region"
         aria-label="Interactive global rhythm-game arcade map"
       />
