@@ -71,7 +71,7 @@ describe('native light/night theme', () => {
     ).toBe('https://tiles.example/custom.json');
   });
 
-  it('switches document data-theme, colorScheme, and localStorage via ThemeToggle', () => {
+  it('cycles sequentially System -> Light -> Night -> System via single button', () => {
     mockMatchMedia(true);
 
     render(
@@ -83,18 +83,26 @@ describe('native light/night theme', () => {
     // Defaults to system -> dark when OS prefers dark
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(document.documentElement.style.colorScheme).toBe('dark');
-    expect(screen.getByRole('radio', { name: 'System theme' })).toHaveAttribute('aria-checked', 'true');
+    const btn = screen.getByRole('button', { name: /Theme: System/i });
 
-    // Switch to Light theme
-    fireEvent.click(screen.getByRole('radio', { name: 'Light theme' }));
+    // Tap 1: System -> Light
+    fireEvent.click(btn);
     expect(document.documentElement.dataset.theme).toBe('light');
     expect(document.documentElement.style.colorScheme).toBe('light');
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light');
+    expect(btn).toHaveAccessibleName(/Theme: Light/i);
 
-    // Switch to Night theme
-    fireEvent.click(screen.getByRole('radio', { name: 'Night theme' }));
+    // Tap 2: Light -> Night
+    fireEvent.click(btn);
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(document.documentElement.style.colorScheme).toBe('dark');
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
+    expect(btn).toHaveAccessibleName(/Theme: Night/i);
+
+    // Tap 3: Night -> System (resolves back to OS dark)
+    fireEvent.click(btn);
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('system');
+    expect(btn).toHaveAccessibleName(/Theme: System/i);
   });
 });

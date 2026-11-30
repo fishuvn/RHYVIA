@@ -5,51 +5,40 @@ import { useTheme } from '@/components/theme/ThemeProvider';
 import type { ThemePreference } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
-const OPTIONS: Array<{
-  value: ThemePreference;
-  label: string;
-  icon: typeof Sun;
-}> = [
-  { value: 'light', label: 'Light theme', icon: Sun },
-  { value: 'system', label: 'System theme', icon: Monitor },
-  { value: 'dark', label: 'Night theme', icon: Moon },
-];
+const CYCLE_ORDER: ThemePreference[] = ['system', 'light', 'dark'];
+
+const META: Record<
+  ThemePreference,
+  { label: string; nextLabel: string; icon: typeof Sun }
+> = {
+  system: { label: 'System', nextLabel: 'Light', icon: Monitor },
+  light: { label: 'Light', nextLabel: 'Night', icon: Sun },
+  dark: { label: 'Night', nextLabel: 'System', icon: Moon },
+};
 
 export function ThemeToggle({ className }: { className?: string }) {
   const { preference, setPreference } = useTheme();
+  const current = META[preference];
+  const Icon = current.icon;
+
+  const handleCycle = () => {
+    const idx = CYCLE_ORDER.indexOf(preference);
+    const next = CYCLE_ORDER[(idx + 1) % CYCLE_ORDER.length];
+    setPreference(next);
+  };
 
   return (
-    <div
-      role="radiogroup"
-      aria-label="Color theme"
+    <button
+      type="button"
+      onClick={handleCycle}
+      aria-label={`Theme: ${current.label}. Switch to ${current.nextLabel}`}
+      title={`Theme: ${current.label} (tap for ${current.nextLabel})`}
       className={cn(
-        'inline-flex items-center rounded-lg border border-line bg-subtle p-0.5',
+        'inline-flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-ink-secondary transition-all duration-150 ease-out hover:border-line-strong hover:bg-subtle hover:text-ink active:scale-[0.96] cursor-pointer',
         className
       )}
     >
-      {OPTIONS.map((opt) => {
-        const Icon = opt.icon;
-        const active = preference === opt.value;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            aria-label={opt.label}
-            title={opt.label}
-            onClick={() => setPreference(opt.value)}
-            className={cn(
-              'inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer',
-              active
-                ? 'bg-surface text-ink shadow-2xs border border-line'
-                : 'text-ink-muted hover:text-ink border border-transparent'
-            )}
-          >
-            <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        );
-      })}
-    </div>
+      <Icon className="h-4 w-4" aria-hidden="true" />
+    </button>
   );
 }
