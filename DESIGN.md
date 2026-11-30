@@ -45,4 +45,5 @@ Supports native OS `prefers-color-scheme` by default (`System`) with instant man
 - WCAG 2.2 AA minimum contrast (>= 4.5:1 body, >= 3:1 large text & UI controls).
 - Never convey cabinet status or difficulty by color alone — always include clear text labels and/or icons.
 - Zero eyebrows/kickers above headings, zero gradient text, zero nested cards, zero emoji used as icons (Lucide icons + RHYVIA geometric SVG mark only).
-- Consistent 180ms `cubic-bezier(0.22, 1, 0.36, 1)` interactive transitions, `active:scale-[0.98]` button press feedback, and full `prefers-reduced-motion` support.
+- Consistent compositor-only motion: `150ms cubic-bezier(0.23, 1, 0.32, 1)` (`--ease-out-quart`) interactive transitions, `active:scale-[0.97]` press feedback, `180ms cubic-bezier(0.32, 0.72, 0, 1)` (`--ease-drawer`) mobile panels, `210ms` modal entrance, mouse-only hover lift (`@media (hover: hover) and (pointer: fine)`), and fade-only `prefers-reduced-motion` fallback.
+- Mobile-native platform floor: `viewport-fit=cover`, `interactive-widget=resizes-content`, dynamic light/dark `theme-color`, `16px` inputs on `(pointer: coarse)` to prevent iOS Safari auto-zoom, `-webkit-tap-highlight-color: transparent`, `touch-action: manipulation`, safe-area insets, and `dvh` layout heights.
