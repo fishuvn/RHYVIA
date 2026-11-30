@@ -1,52 +1,30 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getPublicEnv, isSupabaseConfigured } from '@/lib/env';
 import { CANONICAL_RHYTHM_GAMES, type CanonicalGameItem } from '@/lib/data/games-catalog';
+import {
+  ALLOWED_SONG_SORTS,
+  DEFAULT_SONGS_LIMIT,
+  MAX_LEVEL_FILTER,
+  MAX_SONGS_LIMIT,
+  type ParseSongSearchParamsResult,
+  type SongFacets,
+  type SongSearchParams,
+  type SongSearchResult,
+} from '@/lib/songs/search-types';
 import type { SearchSongRow, SongChartAggregate, SongSortOption } from '@/lib/types/database';
 
-export const ALLOWED_SONG_SORTS: readonly SongSortOption[] = [
-  'release_date_desc',
-  'level_desc',
-  'level_asc',
-  'title_asc',
-] as const;
-
-export const DEFAULT_SONGS_LIMIT = 24;
-export const MAX_SONGS_LIMIT = 100;
-export const MAX_LEVEL_FILTER = 50;
+export {
+  ALLOWED_SONG_SORTS,
+  DEFAULT_SONGS_LIMIT,
+  MAX_LEVEL_FILTER,
+  MAX_SONGS_LIMIT,
+  type ParseSongSearchParamsResult,
+  type SongFacets,
+  type SongSearchParams,
+  type SongSearchResult,
+};
 
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-
-export interface SongSearchParams {
-  game: string | null;
-  q: string | null;
-  genre: string | null;
-  difficulty: string | null;
-  minLevel: number | null;
-  maxLevel: number | null;
-  version: string | null;
-  sort: SongSortOption;
-  page: number;
-  limit: number;
-}
-
-export type ParseSongSearchParamsResult =
-  | { ok: true; data: SongSearchParams }
-  | { ok: false; error: string };
-
-export interface SongSearchResult {
-  songs: SearchSongRow[];
-  totalCount: number;
-  page: number;
-  limit: number;
-  totalPages: number;
-  configured: boolean;
-  error?: string;
-}
-
-export interface SongFacets {
-  genres: string[];
-  versions: string[];
-}
 
 /**
  * Cookie-less anonymous Supabase client for public read-only catalog queries

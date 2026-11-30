@@ -49,6 +49,18 @@ export type Profile = {
   updated_at: string;
 };
 
+export interface ProfileSummary {
+  id: string;
+  username: string;
+  display_name: string | null;
+  avatar_url: string | null;
+  bio: string | null;
+  home_country: string | null;
+  role: UserRole;
+  is_banned: boolean;
+  created_at: string;
+}
+
 export type Game = {
   id: string;
   slug: string;

@@ -2,9 +2,9 @@
 
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
-import { headers } from 'next/headers';
 import { z } from 'zod';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
+import { resolveRequestOrigin } from '@/lib/auth/origin';
 import {
   checkWritePermission,
   fail,
@@ -12,7 +12,6 @@ import {
   ok,
   type ActionResult,
 } from '@/lib/errors';
-import { DEFAULT_SITE_URL, getPublicEnv } from '@/lib/env';
 import { profileUpdateSchema } from '@/lib/validation/schemas';
 
 const passwordUpdateSchema = z
@@ -24,37 +23,6 @@ const passwordUpdateSchema = z
     message: 'Passwords do not match.',
     path: ['confirmPassword'],
   });
-
-const SAFE_HOST_RE = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
-
-async function resolveProfileOrigin(): Promise<string> {
-  const { siteUrl } = getPublicEnv();
-  const configuredSiteUrl =
-    process.env.NEXT_PUBLIC_SITE_URL && process.env.NEXT_PUBLIC_SITE_URL.trim().length > 0;
-
-  if (configuredSiteUrl || process.env.NODE_ENV === 'production') {
-    try {
-      const parsed = new URL(siteUrl);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.origin;
-      }
-    } catch {
-      // Fall back below
-    }
-    return DEFAULT_SITE_URL;
-  }
-
-  const headerList = await headers();
-  const rawHost = headerList.get('host')?.trim() ?? '';
-  const rawProto = headerList.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
-  const proto = rawProto === 'https' ? 'https' : 'http';
-
-  if (rawHost && SAFE_HOST_RE.test(rawHost) && !rawHost.includes('..')) {
-    return `${proto}://${rawHost}`;
-  }
-
-  return siteUrl;
-}
 
 export async function updateProfileAction(
   _prev: ActionResult<{ updated: boolean }> | null,
@@ -172,7 +140,7 @@ export async function linkOAuthIdentityAction(
     return fail('UNCONFIGURED', 'Supabase is not configured.');
   }
 
-  const origin = await resolveProfileOrigin();
+  const origin = await resolveRequestOrigin();
   const { data, error } = await supabase.auth.linkIdentity({
     provider,
     options: {

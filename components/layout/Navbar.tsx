@@ -18,7 +18,7 @@ import { BrandMark } from '@/components/ui/BrandMark';
 import { buttonLinkClasses } from '@/components/ui/Button';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { cn } from '@/lib/utils';
-import type { ProfileSummary } from '@/lib/supabase/server';
+import type { ProfileSummary } from '@/lib/types/database';
 import { signOutAction } from '@/actions/auth';
 
 export interface NavbarProps {

@@ -21,7 +21,7 @@ import {
   type SongFacets,
   type SongSearchParams,
   type SongSearchResult,
-} from '@/lib/data/songs';
+} from '@/lib/songs/search-types';
 import type { SongSortOption } from '@/lib/types/database';
 import { cn } from '@/lib/utils';
 

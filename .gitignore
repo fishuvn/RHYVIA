@@ -33,3 +33,11 @@ Thumbs.db
 *.log
 npm-debug.log*
 *.tsbuildinfo
+
+# Agent Harness local system of record
+/AGENTS.md
+/docs/ARCHITECTURE.md
+/docs/PLANS.md
+/docs/QUALITY_SCORE.md
+/docs/exec-plans/
+/.agents/

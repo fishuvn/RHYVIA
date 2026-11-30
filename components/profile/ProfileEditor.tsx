@@ -4,7 +4,7 @@ import { useActionState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { FieldLabel, Input, Textarea } from '@/components/ui/Input';
 import { updateProfileAction } from '@/actions/profile';
-import type { ProfileSummary } from '@/lib/supabase/server';
+import type { ProfileSummary } from '@/lib/types/database';
 
 export function ProfileEditor({ profile }: { profile: ProfileSummary }) {
   const [state, formAction, isPending] = useActionState(updateProfileAction, null);

@@ -29,7 +29,7 @@ import {
   unlinkIdentityAction,
   updatePasswordAction,
 } from '@/actions/profile';
-import type { ProfileSummary } from '@/lib/supabase/server';
+import type { ProfileSummary } from '@/lib/types/database';
 import { cn, countryCodeToName, formatCalendarDate, formatRelativeTime } from '@/lib/utils';
 
 export type ProfileTab = 'info' | 'security' | 'linked' | 'content';

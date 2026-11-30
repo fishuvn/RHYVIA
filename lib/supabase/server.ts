@@ -2,19 +2,9 @@ import { createServerClient, type CookieOptions } from '@supabase/ssr';
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 import { getPublicEnv } from '@/lib/env';
-import type { UserRole } from '@/lib/auth/route-policy';
+import type { ProfileSummary } from '@/lib/types/database';
 
-export interface ProfileSummary {
-  id: string;
-  username: string;
-  display_name: string | null;
-  avatar_url: string | null;
-  bio: string | null;
-  home_country: string | null;
-  role: UserRole;
-  is_banned: boolean;
-  created_at: string;
-}
+export type { ProfileSummary };
 
 export async function createServerSupabaseClient(): Promise<SupabaseClient | null> {
   const { supabaseUrl, supabaseAnonKey } = getPublicEnv();

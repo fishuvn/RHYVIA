@@ -9,7 +9,7 @@ The community platform for rhythm-game enthusiasts worldwide — find arcades wi
 ## Features
 
 - **Worldwide Arcade Map & Live GPS (`/map`)** — MapLibre GL JS over free OpenFreeMap / OpenStreetMap vector tiles (no Google Maps API key lock-in), browser live geolocation (`watchPosition`), PostGIS radius & viewport search, multi-game filtering, verified & working-only toggles, and address/city search via `/api/geocode`.
-- **Venue Detail, Cabinets & Audited Updates (`/venues/[slug]`, `/venues/new`)** — Per-cabinet tracking (edition, payment method, credit/coin cost, working status, 1-tap player "Confirm working"), instant problem reports for logged-in users, moderated venue additions/edits with `base_revision_id` optimistic concurrency, granular cabinet diffs, and immutable public revision history (`venue_revisions`).
+- **Venue Detail, Cabinets & Audited Updates (`/venues/[slug]`, `/venues/new`)** — Per-cabinet tracking (edition, payment method, credit/coin cost, working status, 1-tap player "Confirm working"), categorized venue machine/atmosphere photo galleries, instant problem reports with optional photo/video evidence for logged-in users, moderated venue additions/edits with `base_revision_id` optimistic concurrency, granular cabinet diffs, and immutable public revision history (`venue_revisions`).
 - **Song & Chart Database (`/songs`)** — Inspired by `arcade-songs.zetaraku.dev`. Searchable per-game song & chart database with title, artist, genre, BPM, version, date added to the game, per-chart difficulty badges & numeric level range filters, one-click YouTube gameplay video search links (plus optional curated links), and bulk JSON import.
 - **Integrated Community Forum (`/forum`, `/forum/[id]`)** — Global categories plus venue-linked and game-tagged threads, nested replies, upvotes, content flags, and XSS-safe Markdown rendering (zero `dangerouslySetInnerHTML`).
 - **Moderation & Admin Console (`/mod`)** — Side-by-side venue diff queue, problem reports queue, forum flag moderation, song database manager & bulk JSON importer (dry-run preview + error reporting), extensible rhythm-game catalog, and role/ban management with admin self-protection.
@@ -22,7 +22,7 @@ The community platform for rhythm-game enthusiasts worldwide — find arcades wi
 | Layer | Technology |
 |---|---|
 | Framework | Next.js 16 (App Router) + React 19 + TypeScript 5 |
-| Styling | Tailwind CSS v4 (Daylight Editorial Cartography tokens in `DESIGN.md`) |
+| Styling | Tailwind CSS v4 (Daylight & Night Editorial Cartography tokens in `DESIGN.md`) |
 | Database & Auth | Supabase (PostgreSQL + PostGIS + `pg_trgm` + Row-Level Security + Email / Discord / Google OAuth) |
 | Maps & Geocoding | MapLibre GL JS + OpenFreeMap vector tiles + server-side Photon proxy (`/api/geocode`) |
 | Validation & Testing | Zod, Vitest, Testing Library |
@@ -62,7 +62,8 @@ Run the migrations in order against your Supabase Postgres database (via Supabas
 1. `supabase/migrations/202611290001_extensions_and_core.sql`
 2. `supabase/migrations/202611290002_forum_and_songs.sql`
 3. `supabase/migrations/202611290003_rls_and_rpcs.sql`
-4. `supabase/seed.sql` (seeds the 14 canonical rhythm games and 5 forum categories; `venues` starts clean/empty)
+4. `supabase/migrations/202611300001_media_attachments.sql` (creates `venue-media` / `report-media` Storage buckets, `venue_photos`, and problem report media columns)
+5. `supabase/seed.sql` (seeds the 14 canonical rhythm games and 5 forum categories; `venues` starts clean/empty)
 
 To roll back the entire RHYVIA schema cleanly in a dev/staging environment, run `supabase/rollback.sql`.
 
