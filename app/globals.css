@@ -2,45 +2,191 @@
 @import "maplibre-gl/dist/maplibre-gl.css";
 
 :root {
+  color-scheme: light;
   --bg-ground: #f6f4ef;
   --bg-surface: #ffffff;
   --bg-subtle: #ede9e0;
+  --bg-backdrop: rgba(18, 21, 28, 0.45);
   --border-default: #d9d4c8;
   --border-strong: #b8b0a0;
   --ink-primary: #12151c;
   --ink-secondary: #464c59;
   --ink-muted: #636978;
+  --ink-inverse: #ffffff;
   --accent-primary: #d9361f;
   --accent-primary-hover: #b82b17;
+  --accent-primary-soft: #fdebe8;
+  --accent-primary-ink: #b42814;
   --accent-map: #1756d6;
+  --accent-map-hover: #1347b2;
   --accent-map-soft: #e8f0fe;
   --status-working: #0c7a4d;
   --status-working-bg: #e6f6ee;
   --status-minor: #9a5b00;
   --status-minor-bg: #fef3dc;
   --status-broken: #c12232;
+  --status-broken-hover: #9e1a27;
   --status-broken-bg: #fde8e8;
+
+  /* Song difficulty badge pairs (WCAG AA light) */
+  --diff-basic-bg: #e6f6ee;
+  --diff-basic-ink: #0b6b43;
+  --diff-advanced-bg: #fef3dc;
+  --diff-advanced-ink: #8f5100;
+  --diff-expert-bg: #fde8e8;
+  --diff-expert-ink: #b4202f;
+  --diff-master-bg: #efe9fe;
+  --diff-master-ink: #5b21b6;
+  --diff-remaster-bg: #fce7f3;
+  --diff-remaster-ink: #9d174d;
+
+  /* Landing architectural atlas preview (Daylight) */
+  --atlas-ground: #ece7dc;
+  --atlas-park: #dce5d5;
+  --atlas-water: #d5e3ee;
+  --atlas-road: #ffffff;
+  --atlas-arterial: #c7c0b0;
+  --atlas-arterial-alt: #d6cfc0;
+  --atlas-pin: #12151c;
+  --atlas-pin-ink: #ffffff;
+  --atlas-beacon-stroke: #ffffff;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-ground: #0e1117;
+  --bg-surface: #161b24;
+  --bg-subtle: #1f2633;
+  --bg-backdrop: rgba(4, 6, 10, 0.72);
+  --border-default: #2b3445;
+  --border-strong: #3f4c63;
+  --ink-primary: #f1efea;
+  --ink-secondary: #bcc4d3;
+  --ink-muted: #8f9aae;
+  --ink-inverse: #0e1117;
+  --accent-primary: #e0462e;
+  --accent-primary-hover: #c93922;
+  --accent-primary-soft: rgba(240, 77, 54, 0.16);
+  --accent-primary-ink: #ff8e7d;
+  --accent-map: #4d88ff;
+  --accent-map-hover: #3574f2;
+  --accent-map-soft: rgba(77, 136, 255, 0.16);
+  --status-working: #34d399;
+  --status-working-bg: rgba(16, 185, 129, 0.16);
+  --status-minor: #fbbf24;
+  --status-minor-bg: rgba(245, 158, 11, 0.16);
+  --status-broken: #f87171;
+  --status-broken-hover: #dc2626;
+  --status-broken-bg: rgba(239, 68, 68, 0.16);
+
+  /* Song difficulty badge pairs (WCAG AA night) */
+  --diff-basic-bg: rgba(16, 185, 129, 0.16);
+  --diff-basic-ink: #6ee7b7;
+  --diff-advanced-bg: rgba(245, 158, 11, 0.16);
+  --diff-advanced-ink: #fcd34d;
+  --diff-expert-bg: rgba(239, 68, 68, 0.18);
+  --diff-expert-ink: #fca5a5;
+  --diff-master-bg: rgba(139, 92, 246, 0.22);
+  --diff-master-ink: #c4b5fd;
+  --diff-remaster-bg: rgba(236, 72, 153, 0.2);
+  --diff-remaster-ink: #f9a8d4;
+
+  /* Landing architectural atlas preview (Night) */
+  --atlas-ground: #131822;
+  --atlas-park: #192924;
+  --atlas-water: #152438;
+  --atlas-road: #252f40;
+  --atlas-arterial: #38465e;
+  --atlas-arterial-alt: #2e3a4f;
+  --atlas-pin: #f1efea;
+  --atlas-pin-ink: #0e1117;
+  --atlas-beacon-stroke: #0e1117;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-ground: #0e1117;
+    --bg-surface: #161b24;
+    --bg-subtle: #1f2633;
+    --bg-backdrop: rgba(4, 6, 10, 0.72);
+    --border-default: #2b3445;
+    --border-strong: #3f4c63;
+    --ink-primary: #f1efea;
+    --ink-secondary: #bcc4d3;
+    --ink-muted: #8f9aae;
+    --ink-inverse: #0e1117;
+    --accent-primary: #e0462e;
+    --accent-primary-hover: #c93922;
+    --accent-primary-soft: rgba(240, 77, 54, 0.16);
+    --accent-primary-ink: #ff8e7d;
+    --accent-map: #4d88ff;
+    --accent-map-hover: #3574f2;
+    --accent-map-soft: rgba(77, 136, 255, 0.16);
+    --status-working: #34d399;
+    --status-working-bg: rgba(16, 185, 129, 0.16);
+    --status-minor: #fbbf24;
+    --status-minor-bg: rgba(245, 158, 11, 0.16);
+    --status-broken: #f87171;
+    --status-broken-hover: #dc2626;
+    --status-broken-bg: rgba(239, 68, 68, 0.16);
+    --diff-basic-bg: rgba(16, 185, 129, 0.16);
+    --diff-basic-ink: #6ee7b7;
+    --diff-advanced-bg: rgba(245, 158, 11, 0.16);
+    --diff-advanced-ink: #fcd34d;
+    --diff-expert-bg: rgba(239, 68, 68, 0.18);
+    --diff-expert-ink: #fca5a5;
+    --diff-master-bg: rgba(139, 92, 246, 0.22);
+    --diff-master-ink: #c4b5fd;
+    --diff-remaster-bg: rgba(236, 72, 153, 0.2);
+    --diff-remaster-ink: #f9a8d4;
+    --atlas-ground: #131822;
+    --atlas-park: #192924;
+    --atlas-water: #152438;
+    --atlas-road: #252f40;
+    --atlas-arterial: #38465e;
+    --atlas-arterial-alt: #2e3a4f;
+    --atlas-pin: #f1efea;
+    --atlas-pin-ink: #0e1117;
+    --atlas-beacon-stroke: #0e1117;
+  }
 }
 
 @theme inline {
   --color-ground: var(--bg-ground);
   --color-surface: var(--bg-surface);
   --color-subtle: var(--bg-subtle);
+  --color-backdrop: var(--bg-backdrop);
   --color-line: var(--border-default);
   --color-line-strong: var(--border-strong);
   --color-ink: var(--ink-primary);
   --color-ink-secondary: var(--ink-secondary);
   --color-ink-muted: var(--ink-muted);
+  --color-ink-inverse: var(--ink-inverse);
   --color-vermilion: var(--accent-primary);
   --color-vermilion-hover: var(--accent-primary-hover);
+  --color-vermilion-soft: var(--accent-primary-soft);
+  --color-vermilion-ink: var(--accent-primary-ink);
   --color-cobalt: var(--accent-map);
+  --color-cobalt-hover: var(--accent-map-hover);
   --color-cobalt-soft: var(--accent-map-soft);
   --color-working: var(--status-working);
   --color-working-bg: var(--status-working-bg);
   --color-minor: var(--status-minor);
   --color-minor-bg: var(--status-minor-bg);
   --color-broken: var(--status-broken);
+  --color-broken-hover: var(--status-broken-hover);
   --color-broken-bg: var(--status-broken-bg);
+  --color-diff-basic-bg: var(--diff-basic-bg);
+  --color-diff-basic-ink: var(--diff-basic-ink);
+  --color-diff-advanced-bg: var(--diff-advanced-bg);
+  --color-diff-advanced-ink: var(--diff-advanced-ink);
+  --color-diff-expert-bg: var(--diff-expert-bg);
+  --color-diff-expert-ink: var(--diff-expert-ink);
+  --color-diff-master-bg: var(--diff-master-bg);
+  --color-diff-master-ink: var(--diff-master-ink);
+  --color-diff-remaster-bg: var(--diff-remaster-bg);
+  --color-diff-remaster-ink: var(--diff-remaster-ink);
   --font-display: var(--font-bricolage), ui-sans-serif, system-ui, sans-serif;
   --font-sans: var(--font-public-sans), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
@@ -49,7 +195,6 @@
 html {
   background-color: var(--bg-ground);
   color: var(--ink-primary);
-  color-scheme: light;
   scroll-behavior: smooth;
 }
 
@@ -60,10 +205,11 @@ body {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   caret-color: var(--accent-primary);
+  transition: background-color 180ms ease-out, color 180ms ease-out;
 }
 
 ::selection {
-  background-color: rgba(217, 54, 31, 0.16);
+  background-color: rgba(224, 70, 46, 0.22);
   color: var(--ink-primary);
 }
 
@@ -84,21 +230,56 @@ h4 {
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom MapLibre popup polish aligned with architectural card surface */
+/* Custom MapLibre popup & controls aligned with light/night architectural surfaces */
 .maplibregl-popup-content {
   background: var(--bg-surface);
   color: var(--ink-primary);
   border: 1px solid var(--border-default);
   border-radius: 10px;
   padding: 12px 14px;
-  box-shadow: 0 10px 28px rgba(18, 21, 28, 0.12);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
   font-family: var(--font-sans);
+}
+
+.maplibregl-popup-anchor-bottom .maplibregl-popup-tip {
+  border-top-color: var(--bg-surface);
+}
+.maplibregl-popup-anchor-top .maplibregl-popup-tip {
+  border-bottom-color: var(--bg-surface);
+}
+.maplibregl-popup-anchor-left .maplibregl-popup-tip {
+  border-right-color: var(--bg-surface);
+}
+.maplibregl-popup-anchor-right .maplibregl-popup-tip {
+  border-left-color: var(--bg-surface);
 }
 
 .maplibregl-popup-close-button {
   color: var(--ink-secondary);
   font-size: 18px;
   padding: 2px 6px;
+}
+
+:root[data-theme="dark"] .maplibregl-ctrl-group {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+:root[data-theme="dark"] .maplibregl-ctrl-group button + button {
+  border-top-color: var(--border-default);
+}
+
+:root[data-theme="dark"] .maplibregl-ctrl-icon {
+  filter: invert(0.92);
+}
+
+:root[data-theme="dark"] .maplibregl-ctrl-attrib {
+  background: rgba(22, 27, 36, 0.85);
+  color: var(--ink-secondary);
+}
+
+:root[data-theme="dark"] .maplibregl-ctrl-attrib a {
+  color: var(--ink-primary);
 }
 
 @keyframes gps-pulse {

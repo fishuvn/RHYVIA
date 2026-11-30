@@ -3,6 +3,8 @@ import { Bricolage_Grotesque, JetBrains_Mono, Public_Sans } from 'next/font/goog
 import './globals.css';
 import { isSupabaseConfigured } from '@/lib/env';
 import { getCurrentUserWithProfile } from '@/lib/supabase/server';
+import { THEME_INIT_SCRIPT } from '@/lib/theme';
+import { ThemeProvider } from '@/components/theme/ThemeProvider';
 import { Navbar } from '@/components/layout/Navbar';
 import { Footer } from '@/components/layout/Footer';
 import { SystemBanners } from '@/components/layout/SystemBanners';
@@ -48,24 +50,30 @@ export default async function RootLayout({
   return (
     <html
       lang="en"
+      suppressHydrationWarning
       className={`${bricolage.variable} ${publicSans.variable} ${jetbrainsMono.variable}`}
     >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
       <body className="min-h-screen flex flex-col bg-ground text-ink antialiased">
-        <a
-          href="#main-content"
-          className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-cobalt focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white"
-        >
-          Skip to main content
-        </a>
-        <SystemBanners
-          supabaseConfigured={supabaseReady}
-          isBanned={Boolean(profile?.is_banned)}
-        />
-        <Navbar profile={profile} />
-        <main id="main-content" className="flex-1">
-          {children}
-        </main>
-        <Footer />
+        <ThemeProvider>
+          <a
+            href="#main-content"
+            className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-cobalt focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white"
+          >
+            Skip to main content
+          </a>
+          <SystemBanners
+            supabaseConfigured={supabaseReady}
+            isBanned={Boolean(profile?.is_banned)}
+          />
+          <Navbar profile={profile} />
+          <main id="main-content" className="flex-1">
+            {children}
+          </main>
+          <Footer />
+        </ThemeProvider>
       </body>
     </html>
   );

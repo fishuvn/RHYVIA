@@ -160,7 +160,7 @@ export function SongCard({
                   target="_blank"
                   rel="noopener noreferrer"
                   aria-label={`Watch video for ${song.title}`}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-vermilion/30 bg-[#FDEBE8] px-2.5 text-xs font-medium text-[#B42814] transition-colors hover:bg-vermilion hover:text-white"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-vermilion/30 bg-vermilion-soft px-2.5 text-xs font-medium text-vermilion-ink transition-colors hover:bg-vermilion hover:text-white"
                 >
                   <Play className="h-3.5 w-3.5" aria-hidden="true" />
                   Watch video
@@ -261,7 +261,7 @@ export function SongCard({
                               target="_blank"
                               rel="noopener noreferrer"
                               aria-label={`Watch video for ${song.title} ${chart.difficulty} ${chart.chart_type}`}
-                              className="inline-flex h-7 items-center gap-1 rounded-md border border-vermilion/30 bg-[#FDEBE8] px-2 text-xs font-medium text-[#B42814] transition-colors hover:bg-vermilion hover:text-white"
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-vermilion/30 bg-vermilion-soft px-2 text-xs font-medium text-vermilion-ink transition-colors hover:bg-vermilion hover:text-white"
                             >
                               <Play className="h-3 w-3" aria-hidden="true" />
                               Watch video

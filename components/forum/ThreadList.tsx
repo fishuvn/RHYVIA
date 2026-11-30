@@ -73,7 +73,7 @@ export function ThreadList({ categories, games, result, filters }: ThreadListPro
           aria-current={!filters.categorySlug ? 'page' : undefined}
           className={`inline-flex h-9 items-center rounded-full border px-3.5 text-sm font-medium transition-colors ${
             !filters.categorySlug
-              ? 'border-ink bg-ink text-white'
+              ? 'border-ink bg-ink text-ink-inverse'
               : 'border-line-strong bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
           }`}
         >
@@ -94,7 +94,7 @@ export function ThreadList({ categories, games, result, filters }: ThreadListPro
               aria-current={isActive ? 'page' : undefined}
               className={`inline-flex h-9 items-center rounded-full border px-3.5 text-sm font-medium transition-colors ${
                 isActive
-                  ? 'border-ink bg-ink text-white'
+                  ? 'border-ink bg-ink text-ink-inverse'
                   : 'border-line-strong bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
               }`}
             >

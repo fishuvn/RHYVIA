@@ -293,7 +293,7 @@ export function SongBrowser({
             className={cn(
               'inline-flex h-9 items-center rounded-full border px-3.5 text-xs font-semibold transition-colors cursor-pointer',
               filters.game === ''
-                ? 'border-ink bg-ink text-white'
+                ? 'border-ink bg-ink text-ink-inverse'
                 : 'border-line-strong bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
             )}
           >

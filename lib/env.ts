@@ -1,10 +1,12 @@
 export const DEFAULT_MAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+export const DEFAULT_DARK_MAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/dark';
 export const DEFAULT_SITE_URL = 'http://localhost:3000';
 
 export interface PublicEnv {
   supabaseUrl: string | null;
   supabaseAnonKey: string | null;
   mapStyleUrl: string;
+  customMapStyleUrl: string | null;
   siteUrl: string;
 }
 
@@ -29,12 +31,25 @@ function defaultPublicEnvSource(): Record<string, string | undefined> {
 
 export function getPublicEnv(source?: Record<string, string | undefined>): PublicEnv {
   const env = source ?? defaultPublicEnvSource();
+  const customMapStyleUrl = cleanString(env.NEXT_PUBLIC_MAP_STYLE_URL);
   return {
     supabaseUrl: cleanString(env.NEXT_PUBLIC_SUPABASE_URL),
     supabaseAnonKey: cleanString(env.NEXT_PUBLIC_SUPABASE_ANON_KEY),
-    mapStyleUrl: cleanString(env.NEXT_PUBLIC_MAP_STYLE_URL) ?? DEFAULT_MAP_STYLE_URL,
+    mapStyleUrl: customMapStyleUrl ?? DEFAULT_MAP_STYLE_URL,
+    customMapStyleUrl,
     siteUrl: cleanString(env.NEXT_PUBLIC_SITE_URL) ?? DEFAULT_SITE_URL,
   };
+}
+
+export function getMapStyleUrlForTheme(
+  theme: 'light' | 'dark',
+  source?: Record<string, string | undefined>
+): string {
+  const { customMapStyleUrl } = getPublicEnv(source);
+  if (customMapStyleUrl) {
+    return customMapStyleUrl;
+  }
+  return theme === 'dark' ? DEFAULT_DARK_MAP_STYLE_URL : DEFAULT_MAP_STYLE_URL;
 }
 
 export function isSupabaseConfigured(source?: Record<string, string | undefined>): boolean {

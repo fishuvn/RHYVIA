@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { MapPin } from 'lucide-react';
-import { getPublicEnv } from '@/lib/env';
+import { getMapStyleUrlForTheme } from '@/lib/env';
+import { useTheme } from '@/components/theme/ThemeProvider';
 
 export interface PinPickerProps {
   lat: number;
@@ -17,9 +18,11 @@ export function PinPicker({
   onChange,
   heightClassName = 'h-72',
 }: PinPickerProps) {
+  const { resolvedTheme } = useTheme();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<import('maplibre-gl').Map | null>(null);
   const markerRef = useRef<import('maplibre-gl').Marker | null>(null);
+  const currentStyleRef = useRef<string | null>(null);
   const [mapError, setMapError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -32,9 +35,12 @@ export function PinPicker({
         const maplibregl = (await import('maplibre-gl')).default;
         if (!active || !containerRef.current) return;
 
+        const initialStyle = getMapStyleUrlForTheme(resolvedTheme);
+        currentStyleRef.current = initialStyle;
+
         mapInstance = new maplibregl.Map({
           container: containerRef.current,
-          style: getPublicEnv().mapStyleUrl,
+          style: initialStyle,
           center: [lng, lat],
           zoom: 14,
         });
@@ -92,6 +98,16 @@ export function PinPicker({
 
   const safeLat = Number.isFinite(lat) && lat >= -90 && lat <= 90 ? lat : 0;
   const safeLng = Number.isFinite(lng) && lng >= -180 && lng <= 180 ? lng : 0;
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const nextStyle = getMapStyleUrlForTheme(resolvedTheme);
+    if (currentStyleRef.current !== nextStyle) {
+      currentStyleRef.current = nextStyle;
+      map.setStyle(nextStyle);
+    }
+  }, [resolvedTheme]);
 
   useEffect(() => {
     if (markerRef.current && mapRef.current) {

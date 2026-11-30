@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { BrandMark } from '@/components/ui/BrandMark';
 import { buttonLinkClasses } from '@/components/ui/Button';
+import { ThemeToggle } from '@/components/theme/ThemeToggle';
 import { cn } from '@/lib/utils';
 import type { ProfileSummary } from '@/lib/supabase/server';
 import { signOutAction } from '@/actions/auth';
@@ -93,7 +94,8 @@ export function Navbar({ profile }: NavbarProps) {
           </nav>
         </div>
 
-        <div className="hidden md:flex items-center gap-2">
+        <div className="hidden md:flex items-center gap-2.5">
+          <ThemeToggle />
           {profile ? (
             <>
               <Link
@@ -129,20 +131,23 @@ export function Navbar({ profile }: NavbarProps) {
           )}
         </div>
 
-        <button
-          type="button"
-          className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-surface text-ink md:hidden cursor-pointer"
-          aria-expanded={mobileOpen}
-          aria-controls="mobile-nav-menu"
-          aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-          onClick={() => setMobileOpen((prev) => !prev)}
-        >
-          {mobileOpen ? (
-            <X className="h-5 w-5" aria-hidden="true" />
-          ) : (
-            <Menu className="h-5 w-5" aria-hidden="true" />
-          )}
-        </button>
+        <div className="flex items-center gap-2 md:hidden">
+          <ThemeToggle />
+          <button
+            type="button"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-surface text-ink cursor-pointer"
+            aria-expanded={mobileOpen}
+            aria-controls="mobile-nav-menu"
+            aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            onClick={() => setMobileOpen((prev) => !prev)}
+          >
+            {mobileOpen ? (
+              <X className="h-5 w-5" aria-hidden="true" />
+            ) : (
+              <Menu className="h-5 w-5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
       </div>
 
       {mobileOpen ? (

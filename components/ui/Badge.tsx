@@ -22,12 +22,12 @@ const BADGE_CLASSES: Record<BadgeVariant, string> = {
   broken: 'bg-broken-bg text-broken border-broken/25',
   verified: 'bg-working-bg text-working border-working/30',
   cobalt: 'bg-cobalt-soft text-cobalt border-cobalt/25',
-  vermilion: 'bg-[#FDEBE8] text-[#B42814] border-vermilion/25',
-  diff_basic: 'bg-[#E6F6EE] text-[#0B6B43] border-[#0B6B43]/25',
-  diff_advanced: 'bg-[#FEF3DC] text-[#8F5100] border-[#8F5100]/25',
-  diff_expert: 'bg-[#FDE8E8] text-[#B4202F] border-[#B4202F]/25',
-  diff_master: 'bg-[#EFE9FE] text-[#5B21B6] border-[#5B21B6]/25',
-  diff_remaster: 'bg-[#FCE7F3] text-[#9D174D] border-[#9D174D]/25',
+  vermilion: 'bg-vermilion-soft text-vermilion-ink border-vermilion/25',
+  diff_basic: 'bg-diff-basic-bg text-diff-basic-ink border-diff-basic-ink/25',
+  diff_advanced: 'bg-diff-advanced-bg text-diff-advanced-ink border-diff-advanced-ink/25',
+  diff_expert: 'bg-diff-expert-bg text-diff-expert-ink border-diff-expert-ink/25',
+  diff_master: 'bg-diff-master-bg text-diff-master-ink border-diff-master-ink/25',
+  diff_remaster: 'bg-diff-remaster-bg text-diff-remaster-ink border-diff-remaster-ink/25',
 };
 
 export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {

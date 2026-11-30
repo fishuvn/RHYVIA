@@ -274,7 +274,7 @@ export function ThreadDetailClient({ detail }: ThreadDetailClientProps) {
               aria-pressed={voted}
               className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
                 voted
-                  ? 'border-vermilion/40 bg-[#FDEBE8] text-vermilion'
+                  ? 'border-vermilion/40 bg-vermilion-soft text-vermilion-ink'
                   : 'border-line-strong bg-surface text-ink hover:bg-subtle'
               }`}
             >

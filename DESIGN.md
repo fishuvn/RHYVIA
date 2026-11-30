@@ -1,29 +1,28 @@
 # RHYVIA Design System
 
-## Visual World: Daylight Editorial Cartography
+## Visual World: Daylight & Night Editorial Cartography
 
-**Physical Use Scene**: A rhythm-game player checking cabinet availability outdoors or inside a brightly lit station concourse or arcade mall on mobile, paired with desktop trip-planning, song-chart lookup, and community forum browsing.
+**Physical Use Scene**: A rhythm-game player checking cabinet availability outdoors or inside a brightly lit station concourse or dim evening arcade on mobile, paired with desktop trip-planning, song-chart lookup, and community forum browsing.
 
-Light architectural surfaces integrate seamlessly with OpenFreeMap vector cartography, maximize outdoor mobile contrast, and reject dark neon-purple arcade clichés.
+Supports native OS `prefers-color-scheme` by default (`System`) with instant manual `Light` / `System` / `Night` switching in the navbar, zero-FOUC `<head>` theme initialization, native `color-scheme` form controls, and live OpenFreeMap `liberty` (Daylight) / `dark` (Night) vector tile switching.
 
 ## Color Tokens
 
-| Role | Token | Hex | Usage |
-|---|---|---|---|
-| Ground | `--bg-ground` | `#F6F4EF` | Primary page canvas (warm architectural paper) |
-| Surface | `--bg-surface` | `#FFFFFF` | Elevated panels, form containers, drawers |
-| Surface Muted | `--bg-subtle` | `#EDE9E0` | Filter bars, table headers, subtle hover fills |
-| Border | `--border-default` | `#D9D4C8` | 1px structural hairlines |
-| Border Strong | `--border-strong` | `#B8B0A0` | Interactive control borders, active inputs |
-| Ink Primary | `--ink-primary` | `#12151C` | Headings, body copy (15.8:1 on `#F6F4EF`) |
-| Ink Secondary | `--ink-secondary` | `#464C59` | Metadata, helper text (7.9:1 on `#F6F4EF`) |
-| Ink Muted | `--ink-muted` | `#636978` | Timestamps, secondary labels (5.0:1 on `#F6F4EF`) |
-| Signal Vermilion | `--accent-primary` | `#D9361F` | Primary CTAs, active nav underline, brand pulse (5.0:1 with white text) |
-| Signal Vermilion Hover | `--accent-primary-hover` | `#B82B17` | Primary CTA hover state |
-| Cobalt Transit | `--accent-map` | `#1756D6` | Live GPS beacon, map pin accents, links (6.3:1 on light ground) |
-| Emerald Working | `--status-working` | `#0C7A4D` | Working cabinets, verified badges |
-| Amber Minor | `--status-minor` | `#9A5B00` | Minor issues, pending change requests |
-| Crimson Broken | `--status-broken` | `#C12232` | Out-of-order cabinets, high-severity reports, errors |
+| Role | Token | Light Hex | Night Hex | Usage |
+|---|---|---|---|---|
+| Ground | `--bg-ground` | `#F6F4EF` | `#0E1117` | Primary page canvas |
+| Surface | `--bg-surface` | `#FFFFFF` | `#161B24` | Elevated panels, cards, drawers |
+| Surface Muted | `--bg-subtle` | `#EDE9E0` | `#1F2633` | Filter bars, table headers, subtle fills |
+| Border | `--border-default` | `#D9D4C8` | `#2B3445` | 1px structural hairlines |
+| Border Strong | `--border-strong` | `#B8B0A0` | `#3F4C63` | Interactive control borders |
+| Ink Primary | `--ink-primary` | `#12151C` | `#F1EFEA` | Headings, body copy |
+| Ink Secondary | `--ink-secondary` | `#464C59` | `#BCC4D3` | Metadata, helper text |
+| Ink Muted | `--ink-muted` | `#636978` | `#8F9AAE` | Timestamps, secondary labels |
+| Signal Vermilion | `--accent-primary` | `#D9361F` | `#E0462E` | Primary CTAs, brand pulse |
+| Cobalt Transit | `--accent-map` | `#1756D6` | `#4D88FF` | Live GPS beacon, map pins, links |
+| Emerald Working | `--status-working` | `#0C7A4D` | `#34D399` | Working cabinets, verified badges |
+| Amber Minor | `--status-minor` | `#9A5B00` | `#FBBF24` | Minor issues, pending change requests |
+| Crimson Broken | `--status-broken` | `#C12232` | `#F87171` | Out-of-order cabinets, high-severity reports |
 
 ### Song Difficulty Badge Tokens
 

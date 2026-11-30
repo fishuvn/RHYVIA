@@ -4,9 +4,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type maplibregl from 'maplibre-gl';
 import type { GeoJSONSource, Map as MapLibreMap, Marker, Popup } from 'maplibre-gl';
 import { AlertTriangle, MapPinOff, X } from 'lucide-react';
-import { getPublicEnv } from '@/lib/env';
+import { getMapStyleUrlForTheme } from '@/lib/env';
 import { wrapLongitude, type ViewportBounds } from '@/lib/geo/bounds';
 import type { MapVenueItem } from '@/lib/data/venues';
+import { useTheme } from '@/components/theme/ThemeProvider';
 import { cn } from '@/lib/utils';
 
 export interface UserGpsLocation {
@@ -300,9 +301,13 @@ export function RhyviaMap({
   flyToTarget,
   className,
 }: RhyviaMapProps) {
+  const { resolvedTheme } = useTheme();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const maplibreModuleRef = useRef<typeof maplibregl | null>(null);
+  const currentStyleUrlRef = useRef<string | null>(null);
+  const resolvedThemeRef = useRef(resolvedTheme);
+  const userLocationRef = useRef<UserGpsLocation | null>(userLocation);
   const popupRef = useRef<Popup | null>(null);
   const popupCloseHandlerRef = useRef<(() => void) | null>(null);
   const gpsMarkerRef = useRef<Marker | null>(null);
@@ -331,6 +336,14 @@ export function RhyviaMap({
   useEffect(() => {
     selectedVenueIdRef.current = selectedVenueId;
   }, [selectedVenueId]);
+
+  useEffect(() => {
+    resolvedThemeRef.current = resolvedTheme;
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    userLocationRef.current = userLocation;
+  }, [userLocation]);
 
   useEffect(() => {
     const nextMap = new Map<string, MapVenueItem>();
@@ -363,11 +376,12 @@ export function RhyviaMap({
         if (cancelled || !container) return;
 
         maplibreModuleRef.current = maplibregl;
-        const { mapStyleUrl } = getPublicEnv();
+        const initialStyleUrl = getMapStyleUrlForTheme(resolvedThemeRef.current);
+        currentStyleUrlRef.current = initialStyleUrl;
 
         mapInstance = new maplibregl.Map({
           container,
-          style: mapStyleUrl,
+          style: initialStyleUrl,
           center: DEFAULT_CENTER,
           zoom: DEFAULT_ZOOM,
           minZoom: 1,
@@ -391,111 +405,133 @@ export function RhyviaMap({
           }
         });
 
+        const ensureSourcesAndLayers = () => {
+          if (cancelled || !mapInstance) return;
+          const isDark = resolvedThemeRef.current === 'dark';
+
+          if (!mapInstance.getSource(SOURCE_GPS_ACCURACY)) {
+            mapInstance.addSource(SOURCE_GPS_ACCURACY, {
+              type: 'geojson',
+              data: buildAccuracyCircleGeoJson(userLocationRef.current),
+            });
+          }
+
+          if (!mapInstance.getLayer(LAYER_GPS_ACCURACY_FILL)) {
+            mapInstance.addLayer({
+              id: LAYER_GPS_ACCURACY_FILL,
+              type: 'fill',
+              source: SOURCE_GPS_ACCURACY,
+              paint: {
+                'fill-color': isDark ? '#4D88FF' : '#1756D6',
+                'fill-opacity': isDark ? 0.16 : 0.12,
+              },
+            });
+          }
+
+          if (!mapInstance.getLayer(LAYER_GPS_ACCURACY_LINE)) {
+            mapInstance.addLayer({
+              id: LAYER_GPS_ACCURACY_LINE,
+              type: 'line',
+              source: SOURCE_GPS_ACCURACY,
+              paint: {
+                'line-color': isDark ? '#4D88FF' : '#1756D6',
+                'line-opacity': 0.5,
+                'line-width': 1.5,
+              },
+            });
+          }
+
+          if (!mapInstance.getSource(SOURCE_VENUES)) {
+            mapInstance.addSource(SOURCE_VENUES, {
+              type: 'geojson',
+              data: buildVenuesGeoJson(Array.from(venuesByIdRef.current.values())),
+              cluster: true,
+              clusterMaxZoom: 13,
+              clusterRadius: 50,
+            });
+          }
+
+          if (!mapInstance.getLayer(LAYER_CLUSTERS)) {
+            mapInstance.addLayer({
+              id: LAYER_CLUSTERS,
+              type: 'circle',
+              source: SOURCE_VENUES,
+              filter: ['has', 'point_count'],
+              paint: {
+                'circle-color': isDark ? '#F1EFEA' : '#12151C',
+                'circle-radius': ['step', ['get', 'point_count'], 16, 10, 21, 50, 27],
+                'circle-stroke-width': 2.5,
+                'circle-stroke-color': isDark ? '#0E1117' : '#FFFFFF',
+              },
+            });
+          }
+
+          if (!mapInstance.getLayer(LAYER_CLUSTER_COUNT)) {
+            mapInstance.addLayer({
+              id: LAYER_CLUSTER_COUNT,
+              type: 'symbol',
+              source: SOURCE_VENUES,
+              filter: ['has', 'point_count'],
+              layout: {
+                'text-field': ['get', 'point_count_abbreviated'],
+                'text-size': 12,
+              },
+              paint: {
+                'text-color': isDark ? '#0E1117' : '#FFFFFF',
+              },
+            });
+          }
+
+          if (!mapInstance.getLayer(LAYER_WARNING_RING)) {
+            mapInstance.addLayer({
+              id: LAYER_WARNING_RING,
+              type: 'circle',
+              source: SOURCE_VENUES,
+              filter: [
+                'all',
+                ['!', ['has', 'point_count']],
+                ['>', ['get', 'open_reports_count'], 0],
+              ],
+              paint: {
+                'circle-radius': 14,
+                'circle-color': isDark ? 'rgba(251, 191, 36, 0.2)' : 'rgba(154, 91, 0, 0.16)',
+                'circle-stroke-width': 2,
+                'circle-stroke-color': isDark ? '#FBBF24' : '#9A5B00',
+              },
+            });
+          }
+
+          if (!mapInstance.getLayer(LAYER_PINS)) {
+            mapInstance.addLayer({
+              id: LAYER_PINS,
+              type: 'circle',
+              source: SOURCE_VENUES,
+              filter: ['!', ['has', 'point_count']],
+              paint: {
+                'circle-color': [
+                  'case',
+                  ['==', ['get', 'id'], selectedVenueIdRef.current ?? ''],
+                  isDark ? '#4D88FF' : '#1756D6',
+                  isDark ? '#E0462E' : '#D9361F',
+                ],
+                'circle-radius': [
+                  'case',
+                  ['==', ['get', 'id'], selectedVenueIdRef.current ?? ''],
+                  10,
+                  8,
+                ],
+                'circle-stroke-width': 2.5,
+                'circle-stroke-color': isDark ? '#0E1117' : '#FFFFFF',
+              },
+            });
+          }
+        };
+
+        mapInstance.on('style.load', ensureSourcesAndLayers);
+
         mapInstance.on('load', () => {
           if (cancelled || !mapInstance) return;
-
-          // GPS accuracy polygon source & layers (rendered beneath pins)
-          mapInstance.addSource(SOURCE_GPS_ACCURACY, {
-            type: 'geojson',
-            data: buildAccuracyCircleGeoJson(null),
-          });
-
-          mapInstance.addLayer({
-            id: LAYER_GPS_ACCURACY_FILL,
-            type: 'fill',
-            source: SOURCE_GPS_ACCURACY,
-            paint: {
-              'fill-color': '#1756D6',
-              'fill-opacity': 0.12,
-            },
-          });
-
-          mapInstance.addLayer({
-            id: LAYER_GPS_ACCURACY_LINE,
-            type: 'line',
-            source: SOURCE_GPS_ACCURACY,
-            paint: {
-              'line-color': '#1756D6',
-              'line-opacity': 0.45,
-              'line-width': 1.5,
-            },
-          });
-
-          // Clustered venues GeoJSON source
-          mapInstance.addSource(SOURCE_VENUES, {
-            type: 'geojson',
-            data: buildVenuesGeoJson(Array.from(venuesByIdRef.current.values())),
-            cluster: true,
-            clusterMaxZoom: 13,
-            clusterRadius: 50,
-          });
-
-          mapInstance.addLayer({
-            id: LAYER_CLUSTERS,
-            type: 'circle',
-            source: SOURCE_VENUES,
-            filter: ['has', 'point_count'],
-            paint: {
-              'circle-color': '#12151C',
-              'circle-radius': ['step', ['get', 'point_count'], 16, 10, 21, 50, 27],
-              'circle-stroke-width': 2.5,
-              'circle-stroke-color': '#FFFFFF',
-            },
-          });
-
-          mapInstance.addLayer({
-            id: LAYER_CLUSTER_COUNT,
-            type: 'symbol',
-            source: SOURCE_VENUES,
-            filter: ['has', 'point_count'],
-            layout: {
-              'text-field': ['get', 'point_count_abbreviated'],
-              'text-size': 12,
-            },
-            paint: {
-              'text-color': '#FFFFFF',
-            },
-          });
-
-          mapInstance.addLayer({
-            id: LAYER_WARNING_RING,
-            type: 'circle',
-            source: SOURCE_VENUES,
-            filter: [
-              'all',
-              ['!', ['has', 'point_count']],
-              ['>', ['get', 'open_reports_count'], 0],
-            ],
-            paint: {
-              'circle-radius': 14,
-              'circle-color': 'rgba(154, 91, 0, 0.16)',
-              'circle-stroke-width': 2,
-              'circle-stroke-color': '#9A5B00',
-            },
-          });
-
-          mapInstance.addLayer({
-            id: LAYER_PINS,
-            type: 'circle',
-            source: SOURCE_VENUES,
-            filter: ['!', ['has', 'point_count']],
-            paint: {
-              'circle-color': [
-                'case',
-                ['==', ['get', 'id'], selectedVenueIdRef.current ?? ''],
-                '#1756D6',
-                '#D9361F',
-              ],
-              'circle-radius': [
-                'case',
-                ['==', ['get', 'id'], selectedVenueIdRef.current ?? ''],
-                10,
-                8,
-              ],
-              'circle-stroke-width': 2.5,
-              'circle-stroke-color': '#FFFFFF',
-            },
-          });
+          ensureSourcesAndLayers();
 
           // Cluster click: smoothly zoom into cluster
           mapInstance.on('click', LAYER_CLUSTERS, async (e) => {
@@ -586,6 +622,17 @@ export function RhyviaMap({
     };
   }, []);
 
+  // Live-switch MapLibre basemap between Daylight (liberty) and Night (dark) when theme changes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const nextStyleUrl = getMapStyleUrlForTheme(resolvedTheme);
+    if (currentStyleUrlRef.current !== nextStyleUrl) {
+      currentStyleUrlRef.current = nextStyleUrl;
+      map.setStyle(nextStyleUrl);
+    }
+  }, [mapReady, resolvedTheme]);
+
   // Sync venues GeoJSON source when venues list changes
   useEffect(() => {
     const map = mapRef.current;
@@ -602,11 +649,12 @@ export function RhyviaMap({
     if (!map || !mapReady || !map.getLayer(LAYER_PINS)) return;
 
     const activeId = selectedVenueId ?? '';
+    const isDark = resolvedTheme === 'dark';
     map.setPaintProperty(LAYER_PINS, 'circle-color', [
       'case',
       ['==', ['get', 'id'], activeId],
-      '#1756D6',
-      '#D9361F',
+      isDark ? '#4D88FF' : '#1756D6',
+      isDark ? '#E0462E' : '#D9361F',
     ]);
     map.setPaintProperty(LAYER_PINS, 'circle-radius', [
       'case',
@@ -614,7 +662,7 @@ export function RhyviaMap({
       10,
       8,
     ]);
-  }, [selectedVenueId, mapReady]);
+  }, [selectedVenueId, mapReady, resolvedTheme]);
 
   // Sync XSS-safe DOM popup with proper close-listener detachment so refetches never wipe selection
   useEffect(() => {

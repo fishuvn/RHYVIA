@@ -268,7 +268,7 @@ export function ModConsoleClient({
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer',
                 activeTab === tab.key
-                  ? 'bg-ink text-white'
+                  ? 'bg-ink text-ink-inverse'
                   : 'text-ink-secondary hover:bg-subtle hover:text-ink'
               )}
             >
@@ -278,7 +278,9 @@ export function ModConsoleClient({
                 <span
                   className={cn(
                     'rounded-full px-1.5 font-mono text-xs tabular-nums',
-                    activeTab === tab.key ? 'bg-white/20 text-white' : 'bg-subtle text-ink-secondary'
+                    activeTab === tab.key
+                      ? 'bg-ink-inverse/20 text-ink-inverse'
+                      : 'bg-subtle text-ink-secondary'
                   )}
                 >
                   {tab.count}

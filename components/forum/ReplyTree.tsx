@@ -183,7 +183,7 @@ function ReplyNodeItem({
             aria-pressed={voted}
             className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
               voted
-                ? 'border-vermilion/40 bg-[#FDEBE8] text-vermilion'
+                ? 'border-vermilion/40 bg-vermilion-soft text-vermilion-ink'
                 : 'border-line bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
             }`}
           >

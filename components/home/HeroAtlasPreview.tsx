@@ -17,22 +17,22 @@ export function HeroAtlasPreview({
 }: HeroAtlasPreviewProps) {
   return (
     <div className="space-y-3">
-      {/* Architectural cartographic viewport panel matching approved comp */}
-      <div className="relative overflow-hidden rounded-2xl border border-line-strong bg-[#EAE5D9] shadow-sm">
+      {/* Architectural cartographic viewport panel matching approved comp (adapts to daylight/night) */}
+      <div className="relative overflow-hidden rounded-2xl border border-line-strong bg-subtle shadow-sm">
         <svg
           viewBox="0 0 640 420"
           className="block h-auto w-full select-none"
           role="img"
           aria-label="Interactive arcade map preview with live GPS location beacon"
         >
-          <rect width="640" height="420" fill="#ECE7DC" />
+          <rect width="640" height="420" fill="var(--atlas-ground)" />
           {/* Park & water blocks */}
-          <rect x="28" y="24" width="110" height="72" rx="6" fill="#DCE5D5" />
-          <rect x="492" y="278" width="120" height="106" rx="6" fill="#DCE5D5" />
-          <path d="M295 0 L328 0 L282 420 L248 420 Z" fill="#D5E3EE" opacity="0.65" />
+          <rect x="28" y="24" width="110" height="72" rx="6" fill="var(--atlas-park)" />
+          <rect x="492" y="278" width="120" height="106" rx="6" fill="var(--atlas-park)" />
+          <path d="M295 0 L328 0 L282 420 L248 420 Z" fill="var(--atlas-water)" opacity="0.72" />
 
           {/* Urban street grid */}
-          <g stroke="#FFFFFF" strokeWidth="5" fill="none" strokeLinecap="round">
+          <g stroke="var(--atlas-road)" strokeWidth="5" fill="none" strokeLinecap="round">
             <path d="M0 95 L640 82" />
             <path d="M0 185 L640 165" />
             <path d="M0 288 L640 272" />
@@ -46,20 +46,20 @@ export function HeroAtlasPreview({
           {/* Major transit arterial */}
           <path
             d="M366 0 C350 130 330 250 302 420"
-            stroke="#C7C0B0"
+            stroke="var(--atlas-arterial)"
             strokeWidth="8"
             fill="none"
           />
           <path
             d="M366 0 C350 130 330 250 302 420"
-            stroke="#FFFFFF"
+            stroke="var(--atlas-road)"
             strokeWidth="3"
             strokeDasharray="10 8"
             fill="none"
           />
           <path
             d="M0 176 C140 120 260 156 368 188 C472 218 552 212 640 194"
-            stroke="#D6CFC0"
+            stroke="var(--atlas-arterial-alt)"
             strokeWidth="7"
             fill="none"
           />
@@ -68,13 +68,13 @@ export function HeroAtlasPreview({
           <g transform="translate(152 84)">
             <path
               d="M0 -24 C-11 -24 -20 -15 -20 -4 C-20 9 0 24 0 24 C0 24 20 9 20 -4 C20 -15 11 -24 0 -24 Z"
-              fill="#12151C"
+              fill="var(--atlas-pin)"
             />
             <text
               x="0"
               y="1"
               textAnchor="middle"
-              fill="#FFFFFF"
+              fill="var(--atlas-pin-ink)"
               fontSize="14"
               fontWeight="700"
               fontFamily="var(--font-jetbrains-mono), monospace"
@@ -87,13 +87,13 @@ export function HeroAtlasPreview({
           <g transform="translate(524 88)">
             <path
               d="M0 -24 C-11 -24 -20 -15 -20 -4 C-20 9 0 24 0 24 C0 24 20 9 20 -4 C20 -15 11 -24 0 -24 Z"
-              fill="#12151C"
+              fill="var(--atlas-pin)"
             />
             <text
               x="0"
               y="1"
               textAnchor="middle"
-              fill="#FFFFFF"
+              fill="var(--atlas-pin-ink)"
               fontSize="14"
               fontWeight="700"
               fontFamily="var(--font-jetbrains-mono), monospace"
@@ -104,9 +104,9 @@ export function HeroAtlasPreview({
 
           {/* Cobalt Blue live GPS dot */}
           <g transform="translate(332 198)">
-            <circle cx="0" cy="0" r="38" fill="#1756D6" opacity="0.16" />
-            <circle cx="0" cy="0" r="22" fill="#1756D6" opacity="0.22" />
-            <circle cx="0" cy="0" r="10" fill="#1756D6" stroke="#FFFFFF" strokeWidth="3.5" />
+            <circle cx="0" cy="0" r="38" fill="var(--accent-map)" opacity="0.16" />
+            <circle cx="0" cy="0" r="22" fill="var(--accent-map)" opacity="0.22" />
+            <circle cx="0" cy="0" r="10" fill="var(--accent-map)" stroke="var(--atlas-beacon-stroke)" strokeWidth="3.5" />
           </g>
         </svg>
 
