@@ -34,7 +34,7 @@ export function ThemeToggle({ className }: { className?: string }) {
       aria-label={`Theme: ${current.label}. Switch to ${current.nextLabel}`}
       title={`Theme: ${current.label} (tap for ${current.nextLabel})`}
       className={cn(
-        'inline-flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-ink-secondary transition-all duration-150 ease-out hover:border-line-strong hover:bg-subtle hover:text-ink active:scale-[0.96] cursor-pointer',
+        'inline-flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-ink-secondary transition-[transform,background-color,border-color,color] duration-150 ease-[var(--ease-out-quart)] hover:border-line-strong hover:bg-subtle hover:text-ink active:scale-[0.96] cursor-pointer',
         className
       )}
     >

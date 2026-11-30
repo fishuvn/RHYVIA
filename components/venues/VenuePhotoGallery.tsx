@@ -310,7 +310,7 @@ export function VenuePhotoGallery({
                 src={lightboxPhoto.media_url}
                 alt={lightboxPhoto.caption || venueName}
                 referrerPolicy="no-referrer"
-                className="max-h-[60vh] w-full object-contain"
+                className="max-h-[60dvh] w-full object-contain"
               />
             </div>
             {lightboxPhoto.caption ? (

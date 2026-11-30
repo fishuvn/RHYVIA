@@ -43,7 +43,7 @@ export function Navbar({ profile }: NavbarProps) {
     href === '/' ? pathname === '/' : pathname === href || pathname.startsWith(`${href}/`);
 
   return (
-    <header className="sticky top-0 z-40 border-b border-line bg-ground/95 backdrop-blur-xs">
+    <header className="sticky top-0 z-40 border-b border-line bg-ground/95 pt-[env(safe-area-inset-top)] backdrop-blur-xs">
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
         <div className="flex items-center gap-8">
           <Link
@@ -135,7 +135,7 @@ export function Navbar({ profile }: NavbarProps) {
           <ThemeToggle />
           <button
             type="button"
-            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-surface text-ink cursor-pointer"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-surface text-ink transition-[transform,background-color] duration-150 ease-[var(--ease-out-quart)] active:scale-[0.95] cursor-pointer"
             aria-expanded={mobileOpen}
             aria-controls="mobile-nav-menu"
             aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
@@ -153,7 +153,7 @@ export function Navbar({ profile }: NavbarProps) {
       {mobileOpen ? (
         <div
           id="mobile-nav-menu"
-          className="border-t border-line bg-surface px-4 py-4 md:hidden"
+          className="rhyvia-panel-enter max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-t border-line bg-surface px-4 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:hidden"
         >
           <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
             {PRIMARY_LINKS.map((item) => {

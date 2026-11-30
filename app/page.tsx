@@ -13,38 +13,38 @@ export default async function HomePage() {
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
       {/* Comp-matched asymmetrical first viewport */}
-      <section className="grid grid-cols-1 items-center gap-10 py-12 lg:grid-cols-12 lg:gap-12 lg:py-16">
+      <section className="grid grid-cols-1 items-center gap-10 py-10 sm:py-12 lg:grid-cols-12 lg:gap-12 lg:py-16">
         <div className="lg:col-span-6 space-y-6">
-          <h1 className="font-display text-5xl font-extrabold leading-[1.03] tracking-[-0.035em] text-ink sm:text-6xl">
+          <h1 className="rhyvia-rise font-display text-4xl font-extrabold leading-[1.04] tracking-[-0.035em] text-ink sm:text-6xl">
             One rhythm.
             <br />
             Many worlds.
           </h1>
 
-          <p className="max-w-xl text-lg leading-relaxed text-ink-secondary">
+          <p className="rhyvia-rise rhyvia-rise-1 max-w-xl text-base leading-relaxed text-ink-secondary sm:text-lg">
             Locate rhythm-game arcades worldwide with live cabinet status, browse verified song
             charts, and join local player threads.
           </p>
 
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <Link href="/map?nearby=1" className={buttonLinkClasses('primary', 'lg')}>
+          <div className="rhyvia-rise rhyvia-rise-2 flex flex-wrap items-center gap-3 pt-1">
+            <Link href="/map?nearby=1" className={buttonLinkClasses('primary', 'lg', 'w-full sm:w-auto')}>
               <Crosshair className="h-4 w-4" aria-hidden="true" />
               Find Arcades Nearby
             </Link>
-            <Link href="/songs" className={buttonLinkClasses('secondary', 'lg')}>
+            <Link href="/songs" className={buttonLinkClasses('secondary', 'lg', 'w-full sm:w-auto')}>
               <Music2 className="h-4 w-4" aria-hidden="true" />
               Browse Song Database
             </Link>
           </div>
 
-          <div className="pt-2">
+          <div className="rhyvia-rise rhyvia-rise-3 pt-2">
             <p className="sr-only">Filter map by rhythm game</p>
             <div className="flex flex-wrap gap-2">
               {data.games.slice(0, 10).map((game) => (
                 <Link
                   key={game.slug}
                   href={`/map?games=${encodeURIComponent(game.slug)}`}
-                  className="inline-flex items-center rounded-full border border-line-strong bg-surface px-3.5 py-1.5 text-sm font-medium text-ink transition-colors hover:border-ink hover:bg-subtle"
+                  className="rhyvia-hover-lift inline-flex items-center rounded-full border border-line-strong bg-surface px-3.5 py-1.5 text-sm font-medium text-ink transition-[transform,background-color,border-color] duration-150 ease-[var(--ease-out-quart)] hover:border-ink hover:bg-subtle active:scale-[0.97]"
                 >
                   {game.name}
                 </Link>
@@ -52,7 +52,7 @@ export default async function HomePage() {
               {data.games.length > 10 ? (
                 <Link
                   href="/map"
-                  className="inline-flex items-center rounded-full border border-dashed border-line-strong px-3.5 py-1.5 text-sm font-medium text-ink-secondary hover:border-ink hover:text-ink"
+                  className="rhyvia-hover-lift inline-flex items-center rounded-full border border-dashed border-line-strong px-3.5 py-1.5 text-sm font-medium text-ink-secondary transition-[transform,border-color,color] duration-150 ease-[var(--ease-out-quart)] hover:border-ink hover:text-ink active:scale-[0.97]"
                 >
                   +{data.games.length - 10} more games
                 </Link>
@@ -61,7 +61,7 @@ export default async function HomePage() {
           </div>
         </div>
 
-        <div className="lg:col-span-6">
+        <div className="rhyvia-rise rhyvia-rise-4 lg:col-span-6">
           <HeroAtlasPreview
             featuredVenue={data.featuredVenue}
             featuredSong={data.featuredSong}

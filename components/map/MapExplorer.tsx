@@ -499,7 +499,7 @@ export function MapExplorer({
   return (
     <section
       aria-label="Global arcade map explorer"
-      className="relative flex flex-col lg:flex-row lg:h-[calc(100dvh-4rem)] w-full overflow-hidden bg-ground"
+      className="relative flex min-h-[calc(100dvh-4rem)] flex-col lg:flex-row lg:h-[calc(100dvh-4rem)] w-full overflow-hidden bg-ground"
     >
       {/* Mobile Map / Directory switcher bar */}
       <div className="flex items-center justify-between gap-2 border-b border-line bg-surface px-4 py-2.5 lg:hidden">
@@ -554,7 +554,7 @@ export function MapExplorer({
         className={cn(
           'z-20 flex flex-col border-r border-line bg-surface lg:w-[420px] xl:w-[440px] lg:shrink-0 lg:h-full',
           mobilePanelOpen
-            ? 'max-h-[72dvh] border-b lg:max-h-none lg:border-b-0'
+            ? 'rhyvia-panel-enter max-h-[72dvh] border-b lg:animate-none lg:max-h-none lg:border-b-0'
             : 'hidden lg:flex'
         )}
       >
@@ -938,7 +938,7 @@ export function MapExplorer({
         </div>
 
         {/* Scrollable Venue List */}
-        <div className="flex-1 overflow-y-auto divide-y divide-line bg-surface">
+        <div className="flex-1 overflow-y-auto overscroll-contain divide-y divide-line bg-surface">
           {!supabaseConfigured ? (
             <div className="p-6 text-center space-y-3">
               <p className="font-display text-sm font-bold text-ink">
@@ -1100,7 +1100,7 @@ export function MapExplorer({
       </aside>
 
       {/* Main MapLibre GL Viewport */}
-      <div className="relative flex-1 min-h-[55dvh] lg:min-h-0 h-full">
+      <div className="relative flex-1 min-h-[60dvh] lg:min-h-0 h-full">
         <RhyviaMap
           venues={sortedVenues}
           selectedVenueId={selectedVenueId}

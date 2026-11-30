@@ -1,4 +1,4 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Bricolage_Grotesque, JetBrains_Mono, Public_Sans } from 'next/font/google';
 import './globals.css';
 import { isSupabaseConfigured } from '@/lib/env';
@@ -39,6 +39,17 @@ export const metadata: Metadata = {
     'The community platform for rhythm-game enthusiasts worldwide. Find arcades nearby, check live cabinet status, browse song charts, and join the community forum.',
 };
 
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+  interactiveWidget: 'resizes-content',
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#f6f4ef' },
+    { media: '(prefers-color-scheme: dark)', color: '#0e1117' },
+  ],
+};
+
 export default async function RootLayout({
   children,
 }: Readonly<{
@@ -56,7 +67,7 @@ export default async function RootLayout({
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
-      <body className="min-h-screen flex flex-col bg-ground text-ink antialiased">
+      <body className="min-h-dvh flex flex-col bg-ground text-ink antialiased overflow-x-clip">
         <ThemeProvider>
           <a
             href="#main-content"

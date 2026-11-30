@@ -46,11 +46,28 @@ function getSystemDarkServerSnapshot(): boolean {
   return false;
 }
 
+const THEME_CHROME_COLORS: Record<ResolvedTheme, string> = {
+  light: '#f6f4ef',
+  dark: '#0e1117',
+};
+
 function applyThemeToDocument(resolved: ResolvedTheme): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   root.dataset.theme = resolved;
   root.style.colorScheme = resolved;
+
+  const nextColor = THEME_CHROME_COLORS[resolved];
+  let dynamicMeta = document.querySelector<HTMLMetaElement>(
+    'meta[name="theme-color"][data-rhyvia-theme]'
+  );
+  if (!dynamicMeta) {
+    dynamicMeta = document.createElement('meta');
+    dynamicMeta.name = 'theme-color';
+    dynamicMeta.setAttribute('data-rhyvia-theme', 'true');
+    document.head.appendChild(dynamicMeta);
+  }
+  dynamicMeta.content = nextColor;
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {

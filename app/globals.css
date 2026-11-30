@@ -3,6 +3,8 @@
 
 :root {
   color-scheme: light;
+  --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --bg-ground: #f6f4ef;
   --bg-surface: #ffffff;
   --bg-subtle: #ede9e0;
@@ -196,6 +198,8 @@ html {
   background-color: var(--bg-ground);
   color: var(--ink-primary);
   scroll-behavior: smooth;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
@@ -205,7 +209,31 @@ body {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   caret-color: var(--accent-primary);
-  transition: background-color 180ms ease-out, color 180ms ease-out;
+  transition: background-color 180ms var(--ease-out-quart), color 180ms var(--ease-out-quart);
+}
+
+button,
+a,
+[role="button"],
+[role="tab"] {
+  touch-action: manipulation;
+}
+
+button,
+[role="button"],
+[role="tab"] {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Prevent iOS Safari input auto-zoom on touch screens without disabling user zoom */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
 }
 
 ::selection {
@@ -297,8 +325,91 @@ h4 {
   }
 }
 
+@keyframes rhyvia-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes rhyvia-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes rhyvia-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes rhyvia-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .rhyvia-gps-ring {
   animation: gps-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.rhyvia-backdrop-enter {
+  animation: rhyvia-backdrop-in 160ms var(--ease-out-quart) both;
+}
+
+.rhyvia-modal-enter {
+  animation: rhyvia-modal-in 210ms var(--ease-out-quart) both;
+}
+
+.rhyvia-panel-enter {
+  animation: rhyvia-panel-in 180ms var(--ease-drawer) both;
+}
+
+.rhyvia-rise {
+  animation: rhyvia-rise-in 260ms var(--ease-out-quart) both;
+}
+
+.rhyvia-rise-1 {
+  animation-delay: 45ms;
+}
+
+.rhyvia-rise-2 {
+  animation-delay: 85ms;
+}
+
+.rhyvia-rise-3 {
+  animation-delay: 120ms;
+}
+
+.rhyvia-rise-4 {
+  animation-delay: 150ms;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rhyvia-hover-lift {
+    transition: transform 180ms var(--ease-out-quart), border-color 180ms var(--ease-out-quart);
+  }
+  .rhyvia-hover-lift:hover {
+    transform: translateY(-1px);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -308,10 +419,15 @@ h4 {
   .rhyvia-gps-ring {
     animation: none;
   }
+  .rhyvia-modal-enter,
+  .rhyvia-panel-enter,
+  .rhyvia-rise {
+    animation: rhyvia-backdrop-in 140ms ease both;
+    animation-delay: 0ms;
+  }
   *,
   *::before,
   *::after {
     transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
   }
 }

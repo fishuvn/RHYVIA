@@ -25,20 +25,26 @@ export function Modal({
 
   useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-backdrop p-4"
+      className="rhyvia-backdrop-enter fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-backdrop p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
@@ -50,7 +56,7 @@ export function Modal({
     >
       <div
         className={cn(
-          'relative w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-xl border border-line bg-surface p-6 shadow-xl',
+          'rhyvia-modal-enter relative w-full max-w-lg max-h-[90dvh] overflow-y-auto overscroll-contain rounded-t-2xl sm:rounded-xl border border-line bg-surface p-5 sm:p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-xl',
           className
         )}
       >
@@ -67,7 +73,7 @@ export function Modal({
             type="button"
             onClick={onClose}
             aria-label="Close dialog"
-            className="rounded-lg p-1.5 text-ink-secondary hover:bg-subtle hover:text-ink cursor-pointer"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-ink-secondary transition-[transform,background-color,color] duration-150 ease-[var(--ease-out-quart)] hover:bg-subtle hover:text-ink active:scale-[0.95] cursor-pointer"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
