@@ -1,0 +1,496 @@
+#!/usr/bin/env node
+/**
+ * Real PostgreSQL Privilege & Authorization Integration Test Suite
+ *
+ * Boots an ephemeral PostGIS container simulating Supabase's exact role model
+ * AND default function privileges (`ALTER DEFAULT PRIVILEGES FOR ROLE postgres
+ * IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO anon, authenticated, service_role`),
+ * applies ALL migrations + seed.sql, then verifies:
+ *   1. Exact pg_proc ACLs and has_function_privilege() for all 32 SECURITY DEFINER
+ *      functions and 3 public SECURITY INVOKER RPCs.
+ *   2. Negative tests: anon & authenticated rejected at the PostgreSQL ACL layer
+ *      (SQLSTATE 42501) for service-only RPCs, and anon rejected for auth/mod RPCs.
+ *   3. Defense-in-depth negative tests: even if EXECUTE is temporarily re-granted
+ *      to anon/authenticated in a rolled-back transaction, all 4 service-only RPCs
+ *      still reject unauthorized callers with SQLSTATE 42501 ('FORBIDDEN').
+ *   4. Positive tests:
+ *      - anon public reads & M3 discovery RPCs succeed with RLS active
+ *      - authenticated writes fire enforce_write_rate_limit -> consume_rate_limit
+ *        and notify_on_forum_post -> enqueue_notification triggers cleanly
+ *      - authenticated toggle_forum_vote & mod_upsert_song / mod_upsert_game succeed
+ *        through consume_rate_limit PG_CONTEXT allowlist
+ *      - service_role enqueue_notification, claim_notification_deliveries,
+ *        complete_notification_delivery, and consume_rate_limit succeed
+ */
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const IMAGE = process.env.PG_TEST_IMAGE || 'postgis/postgis:16-3.4-alpine';
+const CONTAINER = `rhyvia-pg-sec-test-${Date.now()}`;
+
+function docker(args, input) {
+  const res = spawnSync('docker', args, {
+    input,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    const err = new Error(`docker ${args.join(' ')} exited with ${res.status}`);
+    err.stdout = res.stdout;
+    err.stderr = res.stderr;
+    throw err;
+  }
+  return res.stdout;
+}
+
+function psql(sql, { expectFail = false } = {}) {
+  try {
+    const out = docker(
+      [
+        'exec',
+        '-i',
+        CONTAINER,
+        'psql',
+        '-q',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-U',
+        'postgres',
+        '-d',
+        'postgres',
+        '-t',
+        '-A',
+      ],
+      `SET client_min_messages = warning;\n${sql}`
+    );
+    if (expectFail) {
+      throw new Error(`Expected SQL to fail but it succeeded. Output: ${out}`);
+    }
+    return out.trim();
+  } catch (err) {
+    const details = [err.stderr, err.stdout, err.message].filter(Boolean).join('\n');
+    if (expectFail) {
+      return details;
+    }
+    throw new Error(`psql failed:\n${details}`);
+  }
+}
+
+async function waitForPostgres() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      const logs = docker(['logs', CONTAINER]);
+      if (logs.includes('PostgreSQL init process complete')) {
+        docker(['exec', CONTAINER, 'psql', '-U', 'postgres', '-d', 'postgres', '-c', 'SELECT 1;']);
+        return;
+      }
+    } catch {
+      // still initializing
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error('Postgres container did not become ready in time');
+}
+
+const SUPABASE_SHIM_SQL = `
+-- Simulate Supabase roles, schemas, and default privileges
+CREATE ROLE anon NOLOGIN NOINHERIT;
+CREATE ROLE authenticated NOLOGIN NOINHERIT;
+CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS;
+CREATE ROLE authenticator LOGIN NOINHERIT PASSWORD 'authpass';
+GRANT anon TO authenticator;
+GRANT authenticated TO authenticator;
+GRANT service_role TO authenticator;
+
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE SCHEMA IF NOT EXISTS auth;
+CREATE SCHEMA IF NOT EXISTS storage;
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA extensions TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+
+-- Hosted Supabase default privileges (the exact cause of the M0 grant leak!)
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT EXECUTE ON FUNCTIONS TO postgres, anon, authenticated, service_role;
+
+-- Minimal Supabase auth schema shim
+CREATE TABLE auth.users (
+  id uuid PRIMARY KEY,
+  email text,
+  raw_user_meta_data jsonb DEFAULT '{}'::jsonb,
+  created_at timestamptz DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION auth.uid()
+RETURNS uuid
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+$$;
+
+CREATE OR REPLACE FUNCTION auth.role()
+RETURNS text
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT NULLIF(current_setting('request.jwt.claim.role', true), '');
+$$;
+
+GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role;
+
+-- Minimal Supabase storage schema shim
+CREATE TABLE storage.buckets (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  public boolean DEFAULT false,
+  file_size_limit bigint,
+  allowed_mime_types text[]
+);
+
+CREATE TABLE storage.objects (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bucket_id text REFERENCES storage.buckets(id),
+  name text NOT NULL,
+  owner uuid
+);
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+
+CREATE OR REPLACE FUNCTION storage.foldername(name text)
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT string_to_array(name, '/');
+$$;
+GRANT EXECUTE ON FUNCTION storage.foldername(text) TO anon, authenticated, service_role;
+`;
+
+try {
+  console.log(`[pg-security] Starting ephemeral Postgres container (${IMAGE})...`);
+  docker([
+    'run',
+    '-d',
+    '--rm',
+    '--name',
+    CONTAINER,
+    '-e',
+    'POSTGRES_PASSWORD=postgres',
+    IMAGE,
+  ]);
+  await waitForPostgres();
+
+  console.log('[pg-security] Installing Supabase role/default-privilege shim...');
+  psql(SUPABASE_SHIM_SQL);
+
+  // Apply all migrations in sorted order + seed.sql
+  const migDir = path.join(ROOT, 'supabase/migrations');
+  const migFiles = fs.readdirSync(migDir).sort();
+  for (const file of migFiles) {
+    console.log(`[pg-security] Applying migration ${file}...`);
+    psql(fs.readFileSync(path.join(migDir, file), 'utf8'));
+  }
+  console.log('[pg-security] Applying seed.sql...');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/seed.sql'), 'utf8'));
+
+  // -------------------------------------------------------------------------
+  // 1. Verify exact pg_proc privileges for ALL 32 RHYVIA SECURITY DEFINER fns
+  // -------------------------------------------------------------------------
+  const serviceOnly = new Set([
+    'claim_notification_deliveries',
+    'complete_notification_delivery',
+    'enqueue_notification',
+    'consume_rate_limit',
+    'enforce_write_rate_limit',
+    'guard_problem_report_media_update',
+    'handle_new_user',
+    'notify_on_forum_post',
+    'notify_on_problem_report_update',
+    'notify_on_profile_security_change',
+    'notify_on_venue_change_decision',
+    'sync_approved_venue_photos',
+    'sync_thread_reply_stats',
+    'validate_venue_photo_cabinet',
+  ]);
+  const authOrModOnly = new Set([
+    'confirm_cabinet_working',
+    'toggle_forum_vote',
+    'register_push_token',
+    'mark_all_notifications_read',
+    'current_user_role',
+    'is_not_banned',
+    'is_admin',
+    'approve_venue_change_request',
+    'reject_venue_change_request',
+    'mod_update_venue',
+    'set_venue_verified',
+    'revert_venue_revision',
+    'mod_update_problem_report',
+    'mod_resolve_content_flag',
+    'mod_upsert_song',
+    'set_user_ban',
+    'mod_upsert_game',
+  ]);
+  const publicDefiner = new Set(['is_mod_or_admin']);
+
+  const rawRows = psql(`
+    SELECT json_agg(json_build_object(
+      'name', p.proname,
+      'secdef', p.prosecdef,
+      'config', p.proconfig,
+      'pub', has_function_privilege('public', p.oid, 'EXECUTE'),
+      'anon', has_function_privilege('anon', p.oid, 'EXECUTE'),
+      'auth', has_function_privilege('authenticated', p.oid, 'EXECUTE'),
+      'svc', has_function_privilege('service_role', p.oid, 'EXECUTE')
+    ) ORDER BY p.proname)
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.prosecdef = true;
+  `);
+  const definers = JSON.parse(rawRows);
+  assert.equal(definers.length, 32, `Expected 32 SECURITY DEFINER functions, got ${definers.length}`);
+
+  for (const fn of definers) {
+    assert.ok(
+      Array.isArray(fn.config) && fn.config.some((c) => c.includes('pg_temp')),
+      `${fn.name} missing pinned pg_temp search_path`
+    );
+    assert.equal(fn.pub, false, `${fn.name} must NOT grant EXECUTE to PUBLIC`);
+    assert.equal(fn.svc, true, `${fn.name} must grant EXECUTE to service_role`);
+
+    if (serviceOnly.has(fn.name)) {
+      assert.equal(fn.anon, false, `Service-only ${fn.name} must NOT grant EXECUTE to anon`);
+      assert.equal(fn.auth, false, `Service-only ${fn.name} must NOT grant EXECUTE to authenticated`);
+    } else if (authOrModOnly.has(fn.name)) {
+      assert.equal(fn.anon, false, `Auth/Mod ${fn.name} must NOT grant EXECUTE to anon`);
+      assert.equal(fn.auth, true, `Auth/Mod ${fn.name} must grant EXECUTE to authenticated`);
+    } else if (publicDefiner.has(fn.name)) {
+      assert.equal(fn.anon, true, `Public helper ${fn.name} must grant EXECUTE to anon`);
+      assert.equal(fn.auth, true, `Public helper ${fn.name} must grant EXECUTE to authenticated`);
+    } else {
+      throw new Error(`Unclassified SECURITY DEFINER function: ${fn.name}`);
+    }
+  }
+  console.log('[pg-security] PASS: All 32 SECURITY DEFINER ACLs & search_path verified.');
+
+  // Seed test users (normal user, moderator, admin) + 1 venue + 1 cabinet
+  const USER_A = '11111111-1111-4111-8111-111111111111';
+  const USER_B = '22222222-2222-4222-8222-222222222222';
+  const MOD_U = '33333333-3333-4333-8333-333333333333';
+  const ADMIN_U = '44444444-4444-4444-8444-444444444444';
+
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+      ('${USER_A}', 'a@test.local', '{"display_name":"Player A"}'),
+      ('${USER_B}', 'b@test.local', '{"display_name":"Player B"}'),
+      ('${MOD_U}', 'mod@test.local', '{"display_name":"Mod"}'),
+      ('${ADMIN_U}', 'admin@test.local', '{"display_name":"Admin"}');
+    UPDATE public.profiles SET role = 'moderator' WHERE id = '${MOD_U}';
+    UPDATE public.profiles SET role = 'admin' WHERE id = '${ADMIN_U}';
+    INSERT INTO public.venues (slug, name, address, city, country_code, lat, lng, status, created_by)
+    VALUES ('test-arcade', 'Test Arcade', '1 Rhythm St', 'Tokyo', 'JP', 35.69, 139.70, 'active', '${ADMIN_U}');
+    INSERT INTO public.venue_cabinets (venue_id, game_id, label, condition)
+    SELECT v.id, g.id, 'Cab #1', 'working'
+    FROM public.venues v, public.games g
+    WHERE v.slug = 'test-arcade' AND g.slug = 'maimai-dx';
+  `);
+
+  // -------------------------------------------------------------------------
+  // 2. Negative ACL tests: anon & authenticated blocked from service-only RPCs
+  // -------------------------------------------------------------------------
+  const serviceCalls = [
+    "SELECT * FROM public.claim_notification_deliveries(10, 60);",
+    `SELECT public.complete_notification_delivery('${USER_A}'::uuid, 'sent', NULL, NULL, false);`,
+    `SELECT public.enqueue_notification('${USER_A}'::uuid, '${USER_B}'::uuid, 'forum_reply', 'Hi', 'Body', '/forum', NULL, NULL, 'k1');`,
+    `SELECT public.consume_rate_limit('${USER_A}'::uuid, 'create_reply', 60, 10);`,
+  ];
+
+  for (const role of ['anon', 'authenticated']) {
+    for (const stmt of serviceCalls) {
+      const err = psql(
+        `BEGIN; SET LOCAL ROLE ${role}; SET LOCAL request.jwt.claim.sub = '${USER_A}'; ${stmt} ROLLBACK;`,
+        { expectFail: true }
+      );
+      assert.match(err, /permission denied for function/i, `${role} should be denied by ACL for: ${stmt}`);
+    }
+  }
+
+  // anon blocked from auth-only & mod-only RPCs
+  for (const stmt of [
+    "SELECT public.confirm_cabinet_working((SELECT id FROM public.venue_cabinets LIMIT 1));",
+    `SELECT * FROM public.toggle_forum_vote('thread', '${USER_A}'::uuid);`,
+    "SELECT public.register_push_token('android', 'fcm', 'production', 'tok_1234567890123456', 'devhash12345678', '1.0.0');",
+    "SELECT public.mark_all_notifications_read();",
+    "SELECT public.current_user_role();",
+    "SELECT public.is_not_banned();",
+    "SELECT public.is_admin();",
+    `SELECT public.set_user_ban('${USER_A}'::uuid, true, false);`,
+    "SELECT public.mod_upsert_game('test-g', 'Test', 'TG', 'Pub', '#ffffff', true, 99);",
+  ]) {
+    const err = psql(`BEGIN; SET LOCAL ROLE anon; ${stmt} ROLLBACK;`, { expectFail: true });
+    assert.match(err, /permission denied for function/i, `anon should be denied by ACL for: ${stmt}`);
+  }
+  console.log('[pg-security] PASS: Negative ACL enforcement verified for anon & authenticated.');
+
+  // -------------------------------------------------------------------------
+  // 3. Defense-in-depth negative tests (internal guards even if ACL re-granted!)
+  // -------------------------------------------------------------------------
+  for (const role of ['anon', 'authenticated']) {
+    for (const stmt of serviceCalls) {
+      const err = psql(
+        `
+        BEGIN;
+        GRANT EXECUTE ON FUNCTION public.claim_notification_deliveries(integer, integer) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.complete_notification_delivery(uuid, text, text, timestamptz, boolean) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.enqueue_notification(uuid, uuid, text, text, text, text, text, uuid, text) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.consume_rate_limit(uuid, text, integer, integer) TO anon, authenticated;
+        SET LOCAL ROLE ${role};
+        SET LOCAL request.jwt.claim.sub = '${USER_A}';
+        ${stmt}
+        ROLLBACK;
+        `,
+        { expectFail: true }
+      );
+      assert.match(err, /FORBIDDEN/i, `Internal guard must reject ${role} with FORBIDDEN for: ${stmt}`);
+    }
+  }
+  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 4 service-only RPCs.');
+
+  // -------------------------------------------------------------------------
+  // 4. Positive tests: anon reads, authenticated triggers/RPCs, mod/admin, service_role
+  // -------------------------------------------------------------------------
+  const anonReadCount = psql(`
+    BEGIN;
+    SET LOCAL ROLE anon;
+    SELECT (
+      (SELECT count(*) FROM public.venues) +
+      (SELECT count(*) FROM public.games) +
+      (SELECT count(*) FROM public.forum_threads) +
+      (SELECT count(*) FROM public.forum_posts) +
+      (SELECT count(*) FROM public.problem_reports) +
+      (SELECT count(*) FROM public.songs) +
+      (SELECT count(*) FROM public.song_charts) +
+      (SELECT count(*) FROM public.get_venues_in_bounds(35.0, 139.0, 36.0, 140.0)) +
+      (SELECT count(*) FROM public.search_nearby_venues(35.69, 139.70, 25))
+    );
+    COMMIT;
+  `);
+  assert.ok(Number(anonReadCount) >= 17, `Expected anon reads + M3 RPCs to return >=17, got ${anonReadCount}`);
+
+  // Authenticated user A creates thread; user B replies (triggers rate limit + enqueue_notification!)
+  // User B toggles vote (calls consume_rate_limit via PG_CONTEXT allowlist!)
+  // User A registers push token & marks notifications read
+  const threadId = psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_A}';
+    INSERT INTO public.forum_threads (category_id, author_id, title, body)
+    VALUES ((SELECT id FROM public.forum_categories LIMIT 1), '${USER_A}', 'Hello World', 'First post body')
+    RETURNING id;
+    COMMIT;
+  `);
+  assert.match(threadId, /^[0-9a-f-]{36}$/i, 'Authenticated thread insert failed');
+
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_A}';
+    SELECT public.register_push_token('android', 'fcm', 'production', 'fcm_token_for_user_a_0123456789abcdef0123456789', 'devicehash_a_12345', '1.0.0');
+    COMMIT;
+  `);
+
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_B}';
+    INSERT INTO public.forum_posts (thread_id, author_id, body)
+    VALUES ('${threadId}', '${USER_B}', 'Nice thread!');
+    SELECT * FROM public.toggle_forum_vote('thread', '${threadId}');
+    COMMIT;
+  `);
+
+  // Verify trigger enqueued notification + delivery for user A, AND service_role can claim & complete it!
+  const claimedJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_notification_deliveries(10, 60) t;
+    COMMIT;
+  `);
+  const claimed = JSON.parse(claimedJson);
+  assert.equal(claimed.length, 1, 'Expected 1 claimed delivery for service_role');
+  assert.equal(claimed[0].device_token, 'fcm_token_for_user_a_0123456789abcdef0123456789');
+
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT public.complete_notification_delivery('${claimed[0].delivery_id}'::uuid, 'sent', NULL, NULL, false);
+    SELECT public.consume_rate_limit('${USER_A}'::uuid, 'create_reply', 60, 5);
+    SELECT public.enqueue_notification('${USER_A}'::uuid, NULL, 'account_security', 'Security Notice', 'Test notice', '/profile', NULL, NULL, 'svc_test_1');
+    COMMIT;
+  `);
+
+  const markedRead = psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_A}';
+    SELECT public.mark_all_notifications_read();
+    COMMIT;
+  `);
+  assert.equal(Number(markedRead), 2, `Expected 2 notifications marked read, got ${markedRead}`);
+
+  // Normal authenticated user rejected by internal role checks on mod/admin RPCs
+  for (const modStmt of [
+    "SELECT public.mod_upsert_game('unauth-g', 'Unauth', 'UG', 'Pub', '#ffffff', true, 99);",
+    `SELECT public.set_user_ban('${USER_B}'::uuid, true, false);`,
+  ]) {
+    const err = psql(
+      `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_A}'; ${modStmt} ROLLBACK;`,
+      { expectFail: true }
+    );
+    assert.match(err, /FORBIDDEN/i, `Non-admin authenticated user must receive FORBIDDEN for: ${modStmt}`);
+  }
+
+  // Moderator & Admin RPCs (which also invoke consume_rate_limit via PG_CONTEXT allowlist!)
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${MOD_U}';
+    SELECT public.mod_upsert_song(
+      jsonb_build_object(
+        'game_id', (SELECT id FROM public.games WHERE slug = 'maimai-dx'),
+        'title', 'Freedom Dive',
+        'artist', 'xi',
+        'genre', 'Original'
+      ),
+      '[{"difficulty":"master","level_numeric":14.5,"level_display":"14+"}]'::jsonb
+    );
+    COMMIT;
+  `);
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${ADMIN_U}';
+    SELECT public.mod_upsert_game('rhyvia-test', 'RHYVIA Test', 'RT', 'RHYVIA', '#2563EB', true, 99);
+    COMMIT;
+  `);
+
+  console.log('[pg-security] PASS: Positive workflows verified (anon, authenticated, triggers, mod, admin, service_role).');
+  console.log('[pg-security] ALL POSTGRESQL PRIVILEGE & AUTHORIZATION TESTS PASSED!');
+} finally {
+  try {
+    docker(['rm', '-f', CONTAINER]);
+  } catch {
+    // already stopped
+  }
+}

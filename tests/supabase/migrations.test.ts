@@ -242,6 +242,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612010001_mobile_readiness.sql',
       '202612010002_notifications_v1.sql',
       '202612020001_m3_venue_discovery.sql',
+      '202612020002_harden_rpc_execute_grants.sql',
     ]);
   });
 
@@ -418,5 +419,173 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(fullRollback).toMatch(
       /DROP FUNCTION IF EXISTS public\.search_nearby_venues\([\s\S]*?integer,\s*integer,\s*integer\s*\)/i
     );
+  });
+
+  it('enforces complete SECURITY DEFINER classification, least-privilege EXECUTE grants, pinned search_path, and internal role guards', () => {
+    const migrationFiles = fs.readdirSync(MIGRATIONS_DIR).sort();
+    const allSql = migrationFiles.map((f) => readSql(`supabase/migrations/${f}`)).join('\n');
+    const hardeningSql = readSql('supabase/migrations/202612020002_harden_rpc_execute_grants.sql');
+    const hardeningDown = readSql('supabase/rollbacks/20261202_harden_rpc_execute_grants_down.sql');
+
+    // Canonical classification of every RHYVIA-owned SECURITY DEFINER function in public
+    const serviceOnlyRpcs = [
+      'claim_notification_deliveries',
+      'complete_notification_delivery',
+      'enqueue_notification',
+      'consume_rate_limit',
+    ];
+    const internalTriggerFns = [
+      'enforce_write_rate_limit',
+      'guard_problem_report_media_update',
+      'handle_new_user',
+      'notify_on_forum_post',
+      'notify_on_problem_report_update',
+      'notify_on_profile_security_change',
+      'notify_on_venue_change_decision',
+      'sync_approved_venue_photos',
+      'sync_thread_reply_stats',
+      'validate_venue_photo_cabinet',
+    ];
+    const authenticatedOnlyFns = [
+      'confirm_cabinet_working',
+      'toggle_forum_vote',
+      'register_push_token',
+      'mark_all_notifications_read',
+      'current_user_role',
+      'is_not_banned',
+      'is_admin',
+    ];
+    const modAdminFns = [
+      'approve_venue_change_request',
+      'reject_venue_change_request',
+      'mod_update_venue',
+      'set_venue_verified',
+      'revert_venue_revision',
+      'mod_update_problem_report',
+      'mod_resolve_content_flag',
+      'mod_upsert_song',
+      'set_user_ban',
+      'mod_upsert_game',
+    ];
+    const publicByDesignFns = ['is_mod_or_admin'];
+
+    const expectedAllDefiners = new Set([
+      ...serviceOnlyRpcs,
+      ...internalTriggerFns,
+      ...authenticatedOnlyFns,
+      ...modAdminFns,
+      ...publicByDesignFns,
+    ]);
+
+    // 1. Parse final definition of EVERY SECURITY DEFINER function across all migrations
+    const finalDefs = new Map<string, { header: string; body: string }>();
+    for (const block of allSql.split(/CREATE OR REPLACE FUNCTION\s+/i).slice(1)) {
+      const [header = '', rest = ''] = block.split(/AS\s+\$\$/i);
+      const body = rest.split(/\$\$;/)[0] ?? '';
+      const nameMatch = header.match(/^(?:public\.)?([a-z_]+)\s*\(/i);
+      if (!nameMatch) continue;
+      const fnName = nameMatch[1].toLowerCase();
+      if (/SECURITY DEFINER/i.test(header)) {
+        finalDefs.set(fnName, { header, body });
+      } else {
+        finalDefs.delete(fnName);
+      }
+    }
+
+    // Fail if any new SECURITY DEFINER function is added without explicit classification & grant review
+    expect([...finalDefs.keys()].sort()).toEqual([...expectedAllDefiners].sort());
+
+    // 2. Every SECURITY DEFINER function must pin search_path = public, extensions, pg_temp
+    for (const [fnName, def] of finalDefs.entries()) {
+      expect(def.header, `SECURITY DEFINER function ${fnName} missing pinned search_path + pg_temp`).toMatch(
+        /SET\s+search_path\s*=\s*public,\s*extensions,\s*pg_temp/i
+      );
+    }
+
+    // 3. Service-role-only RPCs & internal triggers MUST revoke PUBLIC, anon, authenticated and grant ONLY service_role
+    for (const fn of [...serviceOnlyRpcs, ...internalTriggerFns]) {
+      expect(
+        hardeningSql,
+        `Service-only function ${fn} must revoke EXECUTE from PUBLIC, anon, authenticated`
+      ).toMatch(
+        new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon,\\s*authenticated;`, 'i')
+      );
+      expect(hardeningSql, `Service-only function ${fn} must grant EXECUTE only to service_role`).toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO service_role;`, 'i')
+      );
+      expect(hardeningSql, `Service-only function ${fn} must never grant EXECUTE to anon or authenticated`).not.toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO[^;]*\\b(?:anon|authenticated)\\b`, 'i')
+      );
+    }
+
+    // 4. Authenticated-only & Mod/Admin-only functions MUST revoke PUBLIC and anon, and preserve authenticated + service_role
+    for (const fn of [...authenticatedOnlyFns, ...modAdminFns]) {
+      expect(hardeningSql, `Function ${fn} must revoke EXECUTE from PUBLIC, anon`).toMatch(
+        new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon;`, 'i')
+      );
+      expect(hardeningSql, `Function ${fn} must grant EXECUTE to authenticated, service_role`).toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO authenticated,\\s*service_role;`, 'i')
+      );
+      expect(hardeningSql, `Function ${fn} must never grant EXECUTE to anon`).not.toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO[^;]*\\banon\\b`, 'i')
+      );
+    }
+
+    // 5. Public-by-design RLS helper is_mod_or_admin() retains anon, authenticated, service_role (never PUBLIC)
+    expect(hardeningSql).toMatch(/REVOKE ALL ON FUNCTION public\.is_mod_or_admin\(\) FROM PUBLIC;/i);
+    expect(hardeningSql).toMatch(
+      /GRANT EXECUTE ON FUNCTION public\.is_mod_or_admin\(\) TO anon,\s*authenticated,\s*service_role;/i
+    );
+
+    // 6. All 4 service-only RPCs enforce database-execution-context internal role guards (not JWT claim strings)
+    for (const fn of serviceOnlyRpcs) {
+      const def = finalDefs.get(fn);
+      expect(def, `Missing final definition for ${fn}`).toBeDefined();
+      expect(def?.body, `${fn} missing current_setting('role', true) check`).toContain(
+        "current_setting('role', true)"
+      );
+      expect(def?.body, `${fn} missing service_role check`).toContain("'service_role'");
+      expect(def?.body, `${fn} missing session_user owner check`).toContain('session_user');
+      expect(def?.body, `${fn} missing 42501 FORBIDDEN exception`).toMatch(
+        /RAISE EXCEPTION 'FORBIDDEN' USING ERRCODE = '42501'/i
+      );
+      expect(def?.body, `${fn} must not rely on user-controlled request.jwt.claims`).not.toMatch(
+        /request\.jwt\.claim/i
+      );
+    }
+
+    // Trigger-callable helpers check pg_trigger_depth() > 0; worker-only RPCs do not allow triggers
+    expect(finalDefs.get('enqueue_notification')?.body).toContain('pg_trigger_depth() > 0');
+    expect(finalDefs.get('consume_rate_limit')?.body).toContain('pg_trigger_depth() > 0');
+    expect(finalDefs.get('consume_rate_limit')?.body).toContain('PG_CONTEXT');
+    expect(finalDefs.get('claim_notification_deliveries')?.body).not.toContain('pg_trigger_depth()');
+    expect(finalDefs.get('complete_notification_delivery')?.body).not.toContain('pg_trigger_depth()');
+
+    // 7. All authenticated & mod/admin RPCs retain internal auth.uid()/role checks
+    for (const fn of ['confirm_cabinet_working', 'toggle_forum_vote', 'register_push_token', 'mark_all_notifications_read']) {
+      expect(finalDefs.get(fn)?.body, `${fn} missing auth.uid() guard`).toContain('auth.uid()');
+    }
+    for (const fn of [
+      'approve_venue_change_request',
+      'reject_venue_change_request',
+      'mod_update_venue',
+      'set_venue_verified',
+      'revert_venue_revision',
+      'mod_update_problem_report',
+      'mod_resolve_content_flag',
+      'mod_upsert_song',
+    ]) {
+      expect(finalDefs.get(fn)?.body, `${fn} missing is_mod_or_admin() guard`).toContain('is_mod_or_admin()');
+    }
+    for (const fn of ['set_user_ban', 'mod_upsert_game']) {
+      expect(finalDefs.get(fn)?.body, `${fn} missing is_admin() guard`).toContain('is_admin()');
+    }
+
+    // 8. Paired rollback must never re-grant anon/authenticated on service-only RPCs
+    for (const fn of serviceOnlyRpcs) {
+      expect(hardeningDown).toMatch(
+        new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon,\\s*authenticated;`, 'i')
+      );
+    }
   });
 });

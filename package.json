@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:pg-security": "node scripts/test-pg-security.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.6.1",
