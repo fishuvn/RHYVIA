@@ -176,3 +176,10 @@ Always run through the staging target guard (`scripts/staging-migrate.mjs`) firs
 - [ ] Unauthenticated `POST /functions/v1/account-delete`, `GET /functions/v1/account-export`, and `POST /functions/v1/dispatch-push` return `401`.
 - [ ] Authorized `dispatch-push` with `PUSH_DRY_RUN=true` returns `200 { ok: true, summary: { dryRun: true, ... } }`.
 - [ ] PKCE OAuth round-trip succeeds with disposable test account on Web (`https://staging.rhyvia.app/auth/callback`), Android (`rhyvia-staging://auth/callback`), and Apple (`rhyvia-staging://auth/callback`).
+
+---
+
+## 11. Vercel Preview Branch Workflow (`staging`)
+
+- Pushes to the `staging` branch trigger Vercel Preview deployments on project `rhyvia` (`fishuvn/RHYVIA`) using `Preview (staging)` environment variables only.
+- `main` remains the Production branch and is never deployed by staging Preview runs.
