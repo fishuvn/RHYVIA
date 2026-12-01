@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -212,5 +213,25 @@ describe('CabinetClusterEngine edge cases and pure helpers', () => {
       filter: { status: 'active', verifiedOnly: true },
     });
     expect(verifiedOnly.totalVenues).toBe(0);
+  });
+
+  it('matches pinned cross-repo SHA-256 checksums for all shared M3 v1 fixtures', () => {
+    const fixturesDir = path.resolve(__dirname, '../../docs/api/fixtures');
+    const manifest = fs
+      .readFileSync(path.join(fixturesDir, 'CHECKSUMS.sha256'), 'utf8')
+      .trim()
+      .split(/\r?\n/);
+
+    expect(manifest.length).toBe(3);
+    for (const entry of manifest) {
+      const [expectedHash, fileName] = entry.trim().split(/\s+/);
+      expect(expectedHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(fileName).toBeTruthy();
+      const digest = crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(path.join(fixturesDir, fileName)))
+        .digest('hex');
+      expect(digest).toBe(expectedHash);
+    }
   });
 });
