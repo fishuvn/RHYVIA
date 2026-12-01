@@ -49,15 +49,19 @@ Enforced atomically inside PostgreSQL via `pg_advisory_xact_lock` + `INSERT ... 
 - Unique index is scoped per owner: `(owner_col, client_request_id) WHERE client_request_id IS NOT NULL AND owner_col IS NOT NULL`.
 - **Retry Behavior:** In `enforce_write_rate_limit()`, if `NEW.client_request_id IS NOT NULL` and a matching `(auth.uid(), NEW.client_request_id)` row already exists, the trigger **skips** `consume_rate_limit()` and lets the unique index raise clean SQLSTATE `23505`. Clients treat `23505` on their own `client_request_id` as an **idempotent success** without burning extra rate-limit quota.
 
+### 2.3 Public Venue Discovery HTTP Rate Limiting (Process-Local)
+- `GET /api/venues/bounds`, `GET /api/venues/nearby`, and `GET /api/venues/[slug]` enforce a bounded sliding-window IP limiter (`60 req/min/IP` per bucket, max `5,000` tracked keys in `lib/venues/rate-limit.ts`), returning `429` with `Retry-After` and `Cache-Control: no-store`.
+- **Known limitation:** This store is process-local in-memory inside each Node.js / Edge isolate and is **not** globally shared across serverless regions or cold starts. For globally distributed enforcement under high traffic, swap `checkVenueRateLimit` to Upstash Redis, Vercel KV, Cloudflare Rate Limiting, or a Durable Object.
+
 ---
 
 ## 3. Direct Supabase RPC Catalog (17 Application RPCs + 3 Internal Worker RPCs)
 
 | RPC Name | Auth / Role | Security | Migration |
 | :--- | :--- | :--- | :--- |
-| `search_nearby_venues` | Public (`anon`, `authenticated`) | `SECURITY DEFINER`, `search_path = public, extensions, pg_temp` | `202611290003` |
-| `get_venues_in_bounds` | Public | `SECURITY DEFINER`, `search_path` pinned | `202611290003` |
-| `search_songs` | Public | `SECURITY DEFINER`, `search_path` pinned | `202611290003` |
+| `search_nearby_venues` | Public (`anon`, `authenticated`) | `SECURITY INVOKER` (RLS-enforced), `search_path = public, extensions, pg_temp` | `202611290003` + `202612020001` |
+| `get_venues_in_bounds` | Public (`anon`, `authenticated`) | `SECURITY INVOKER` (RLS-enforced), `search_path = public, extensions, pg_temp` | `202611290003` + `202612020001` |
+| `search_songs` | Public (`anon`, `authenticated`) | `SECURITY INVOKER` (RLS-enforced), `search_path = public, extensions, pg_temp` | `202611290003` |
 | `confirm_cabinet_working` | Auth non-banned | `SECURITY DEFINER`, 15m per-user/cabinet cooldown | `202611290003` |
 | `approve_venue_change_request` | `moderator`/`admin` | `SECURITY DEFINER`, `base_revision_id` optimistic lock | `202611290003` |
 | `reject_venue_change_request` | `moderator`/`admin` | `SECURITY DEFINER`, review note >= 3 chars | `202611290003` |
@@ -95,3 +99,17 @@ Enforced atomically inside PostgreSQL via `pg_advisory_xact_lock` + `INSERT ... 
 | `202612010001_mobile_readiness.sql` — 6 `ON DELETE SET NULL` FKs | **Forward-fix only** | Once any account is deleted and produces `NULL` FKs, reverting to `NOT NULL` fails without a pre-migration `pg_dump` restore. Keeping `ON DELETE SET NULL` is backward-compatible. |
 | `202612010002_notifications_v1.sql` — tables, triggers, RPCs | **Schema yes; data destructive** | Dropping notification tables erases inbox history, preferences, and push tokens; already-dispatched pushes cannot be recalled. Take `pg_dump` before any rollback. |
 | Edge Functions (`account-delete`, `account-export`, `dispatch-push`) | **Code yes; executed deletions irreversible** | Redeploying prior Edge Function revision or disabling webhook stops new runs; previously executed account deletions are permanent by design. |
+| `202612020001_m3_venue_discovery.sql` — M3 cabinet-aware venue RPC extensions | **Yes** (`20261202_m3_venue_discovery_down.sql`) | Non-destructive function replacement only (zero table/column/data changes). Trailing defaulted params (`p_min_cabinets`, `p_status`, `p_limit`) keep pre-M3 callers compatible during rolling deploys; down migration restores exact `202611290003` signatures and grants. |
+
+---
+
+## 6. Cabinet-Aware Venue Discovery Semantics (M3 Cross-Platform Contract)
+
+- **Physical cabinet count (`total_cabinet_count`):** Exact count of approved rows in `public.venue_cabinets` (`1 row = 1 physical cabinet`). Pending or rejected `venue_change_requests` never enter `venue_cabinets` and never inflate totals.
+- **Working count (`working_count`):** Approved physical cabinets with `condition = 'working'` and no open `severity = 'high'` `problem_reports` targeting that `cabinet_id`. High-severity open reports reduce `working_count` only, never `total_cabinet_count`.
+- **Inventory status (`inventory_status`):**
+  - `'confirmed'`: `total_cabinet_count > 0`
+  - `'zero_confirmed'`: `total_cabinet_count = 0` and `is_verified = true` (marker badge `'0'`)
+  - `'unknown'`: `total_cabinet_count = 0` and `is_verified = false` (marker badge `'?'`, never `'0'`; contributes `0` to cluster totals and increments `unknownInventoryVenueCount`)
+- **Freshness separation:** `verified_at` reflects moderator venue verification (`venues.verified_at`); `last_inventory_confirmed_at` reflects latest community cabinet confirmation (`MAX(venue_cabinets.last_confirmed_at)`). Never conflate the two.
+- **Cross-platform clustering reference:** `lib/venues/cluster-engine.ts` (`CLUSTER_ENGINE_VERSION = 1`) and `docs/api/fixtures/venue-clustering-golden.v1.json`. Web, Android, and Apple MUST match all scenarios in the golden fixture.

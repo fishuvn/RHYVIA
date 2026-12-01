@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RHYVIA HTTP & Edge Functions API
-  version: 1.0.0
+  version: 1.1.0
   license:
     name: AGPL-3.0-only
     url: https://github.com/fishuvn/RHYVIA/blob/main/LICENSE
@@ -10,6 +10,14 @@ info:
     (/srv/antigravity/maimap), Android (/srv/antigravity/rhyvia-android), and
     Apple (/srv/antigravity/rhyvia-apple). Direct Supabase PostgREST, RPC, RLS,
     and Storage contracts are documented separately in docs/api/SUPABASE_CONTRACTS.md.
+
+    Public venue discovery endpoints (`/api/venues/bounds`, `/api/venues/nearby`,
+    `/api/venues/{slug}`) enforce a bounded process-local sliding-window rate limit
+    (60 req/min/IP per isolate; max 5,000 tracked clients) and return `429` with
+    `Retry-After` when exceeded. Because the current store is process-local in-memory,
+    quotas are enforced per serverless isolate rather than globally distributed;
+    distributed enforcement via Redis/Upstash or Cloudflare Rate Limiting is the
+    documented production upgrade path.
 servers:
   - url: https://rhyvia.app
     description: Production canonical origin
@@ -21,7 +29,7 @@ tags:
   - name: Meta
     description: Public mobile client compatibility metadata, version gate, map styles, and feature flags.
   - name: Discovery
-    description: Public arcade venue spatial search and geocoding endpoints.
+    description: Public cabinet-aware arcade venue discovery, detail, and geocoding endpoints.
   - name: Songs
     description: Public rhythm-game song and chart catalog search endpoints.
   - name: Account
@@ -84,7 +92,7 @@ paths:
     get:
       tags: [Discovery]
       operationId: getVenuesInBounds
-      summary: Query arcade venues within a geographic bounding box (max 200)
+      summary: Query cabinet-aware arcade venues within a geographic bounding box (max 500)
       security: []
       parameters:
         - name: minLat
@@ -94,7 +102,7 @@ paths:
         - name: minLng
           in: query
           required: true
-          schema: { type: number, minimum: -180, maximum: 180 }
+          schema: { type: number, minimum: -1080, maximum: 1080 }
         - name: maxLat
           in: query
           required: true
@@ -102,7 +110,7 @@ paths:
         - name: maxLng
           in: query
           required: true
-          schema: { type: number, minimum: -180, maximum: 180 }
+          schema: { type: number, minimum: -1080, maximum: 1080 }
         - name: games
           in: query
           schema: { type: string, description: Comma-separated game slugs }
@@ -112,23 +120,43 @@ paths:
         - name: workingOnly
           in: query
           schema: { type: string, enum: ['1', 'true', '0', 'false'] }
+        - name: minCabinets
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, temporarily_closed, permanently_closed, all]
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 500 }
         - name: q
           in: query
           schema: { type: string, maxLength: 100 }
       responses:
         '200':
-          description: Venues within viewport
+          description: Venues within viewport with truncation metadata
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: public, s-maxage=30, stale-while-revalidate=120
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VenueListResponse'
+                $ref: '#/components/schemas/VenueBoundsResponse'
         '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimitedResponse'
+        '500':
           $ref: '#/components/responses/ErrorResponse'
   /api/venues/nearby:
     get:
       tags: [Discovery]
       operationId: getNearbyVenues
-      summary: Query arcade venues within radius of coordinates
+      summary: Query cabinet-aware arcade venues within radius of coordinates
       security: []
       parameters:
         - name: lat
@@ -141,7 +169,7 @@ paths:
           schema: { type: number, minimum: -180, maximum: 180 }
         - name: radiusKm
           in: query
-          schema: { type: number, minimum: 1, maximum: 200, default: 25 }
+          schema: { type: number, minimum: 1, maximum: 250, default: 25 }
         - name: games
           in: query
           schema: { type: string }
@@ -151,17 +179,78 @@ paths:
         - name: workingOnly
           in: query
           schema: { type: string, enum: ['1', 'true', '0', 'false'] }
+        - name: minCabinets
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, temporarily_closed, permanently_closed, all]
+            default: active
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
         - name: q
           in: query
           schema: { type: string, maxLength: 100 }
       responses:
         '200':
           description: Nearby venues sorted by distance
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: public, s-maxage=30, stale-while-revalidate=120
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VenueListResponse'
+                $ref: '#/components/schemas/VenueNearbyResponse'
         '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimitedResponse'
+        '500':
+          $ref: '#/components/responses/ErrorResponse'
+  /api/venues/{slug}:
+    get:
+      tags: [Discovery]
+      operationId: getVenueDetailBySlug
+      summary: Public, PII-free venue detail with cabinet breakdown, freshness timestamps, and photos
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 80
+            pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$'
+      responses:
+        '200':
+          description: Public venue detail without reporter PII or internal moderation metadata
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: public, s-maxage=30, stale-while-revalidate=120
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VenueDetailResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimitedResponse'
+        '500':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
           $ref: '#/components/responses/ErrorResponse'
   /api/songs:
     get:
@@ -339,10 +428,25 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorBody'
+    RateLimitedResponse:
+      description: Process-local per-IP rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: string
+            example: '15'
+        Cache-Control:
+          schema:
+            type: string
+            example: no-store
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
   schemas:
     ErrorBody:
       type: object
-      required: [error, message]
+      required: [error]
       properties:
         error: { type: string }
         message: { type: string }
@@ -350,6 +454,223 @@ components:
         failedStoragePaths:
           type: array
           items: { type: string }
+    InventoryStatus:
+      type: string
+      enum: [confirmed, zero_confirmed, unknown]
+      description: >
+        confirmed = at least 1 approved physical cabinet;
+        zero_confirmed = verified venue with 0 cabinets (badge '0');
+        unknown = unverified venue with 0 recorded cabinets (badge '?').
+    VenueStatus:
+      type: string
+      enum: [active, temporarily_closed, permanently_closed]
+    VenueGameAggregate:
+      type: object
+      required: [slug, name, short_name, accent_color, cabinet_count, working_count]
+      properties:
+        slug: { type: string }
+        name: { type: string }
+        short_name: { type: string }
+        accent_color: { type: [string, 'null'] }
+        cabinet_count: { type: integer, minimum: 0 }
+        working_count: { type: integer, minimum: 0 }
+    VenueSummary:
+      type: object
+      required:
+        - id
+        - slug
+        - name
+        - address
+        - city
+        - region
+        - country_code
+        - lat
+        - lng
+        - status
+        - is_verified
+        - verified_at
+        - last_inventory_confirmed_at
+        - total_cabinet_count
+        - inventory_status
+        - games
+        - open_reports_count
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        address: { type: string }
+        city: { type: string }
+        region: { type: [string, 'null'] }
+        country_code: { type: string }
+        lat: { type: number }
+        lng: { type: number }
+        status: { $ref: '#/components/schemas/VenueStatus' }
+        is_verified: { type: boolean }
+        verified_at: { type: [string, 'null'], format: date-time }
+        last_inventory_confirmed_at: { type: [string, 'null'], format: date-time }
+        total_cabinet_count: { type: integer, minimum: 0 }
+        inventory_status: { $ref: '#/components/schemas/InventoryStatus' }
+        games:
+          type: array
+          items:
+            $ref: '#/components/schemas/VenueGameAggregate'
+        open_reports_count: { type: integer, minimum: 0 }
+    NearbyVenueSummary:
+      allOf:
+        - $ref: '#/components/schemas/VenueSummary'
+        - type: object
+          required: [distance_km]
+          properties:
+            distance_km: { type: number, minimum: 0 }
+    VenueBoundsResponse:
+      type: object
+      required: [venues, configured, meta]
+      properties:
+        venues:
+          type: array
+          items:
+            $ref: '#/components/schemas/VenueSummary'
+        configured: { type: boolean }
+        meta:
+          type: object
+          required: [count, totalInBounds, truncated, limit]
+          properties:
+            count: { type: integer, minimum: 0 }
+            totalInBounds: { type: integer, minimum: 0 }
+            truncated: { type: boolean }
+            limit: { type: integer, minimum: 1, maximum: 500 }
+    VenueNearbyResponse:
+      type: object
+      required: [venues, configured, meta]
+      properties:
+        venues:
+          type: array
+          items:
+            $ref: '#/components/schemas/NearbyVenueSummary'
+        configured: { type: boolean }
+        meta:
+          type: object
+          required: [lat, lng, radiusKm, count, limit, offset]
+          properties:
+            lat: { type: number }
+            lng: { type: number }
+            radiusKm: { type: number }
+            count: { type: integer, minimum: 0 }
+            limit: { type: integer, minimum: 1, maximum: 100 }
+            offset: { type: integer, minimum: 0 }
+    PublicVenueCabinet:
+      type: object
+      required:
+        - id
+        - label
+        - version_edition
+        - payment_type
+        - price_amount
+        - price_currency
+        - condition
+        - condition_note
+        - last_confirmed_at
+        - open_reports_count
+        - has_high_severity_report
+        - is_working
+        - game
+      properties:
+        id: { type: string, format: uuid }
+        label: { type: string }
+        version_edition: { type: [string, 'null'] }
+        payment_type: { type: string, enum: [coins, card, cashless, both] }
+        price_amount: { type: [number, 'null'] }
+        price_currency: { type: [string, 'null'] }
+        condition: { type: string, enum: [working, minor_issue, out_of_order, unknown] }
+        condition_note: { type: [string, 'null'] }
+        last_confirmed_at: { type: [string, 'null'], format: date-time }
+        open_reports_count: { type: integer, minimum: 0 }
+        has_high_severity_report: { type: boolean }
+        is_working: { type: boolean }
+        game:
+          type: [object, 'null']
+          required: [slug, name, short_name, publisher, accent_color]
+          properties:
+            slug: { type: string }
+            name: { type: string }
+            short_name: { type: string }
+            publisher: { type: string }
+            accent_color: { type: [string, 'null'] }
+    PublicVenuePhoto:
+      type: object
+      required: [id, cabinet_id, media_url, caption, photo_type, is_cover, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        cabinet_id: { type: [string, 'null'], format: uuid }
+        media_url: { type: string, format: uri }
+        caption: { type: [string, 'null'] }
+        photo_type: { type: string, enum: [cabinet, atmosphere, entrance, other] }
+        is_cover: { type: boolean }
+        created_at: { type: string, format: date-time }
+    VenueDetailResponse:
+      type: object
+      required: [venue, games, cabinets, photos]
+      properties:
+        venue:
+          type: object
+          required:
+            - id
+            - slug
+            - name
+            - address
+            - city
+            - region
+            - country_code
+            - lat
+            - lng
+            - hours_text
+            - website_url
+            - notes
+            - status
+            - is_verified
+            - verified_at
+            - last_inventory_confirmed_at
+            - total_cabinet_count
+            - working_cabinet_count
+            - inventory_status
+            - open_reports_count
+            - open_high_severity_reports_count
+            - updated_at
+          properties:
+            id: { type: string, format: uuid }
+            slug: { type: string }
+            name: { type: string }
+            address: { type: string }
+            city: { type: string }
+            region: { type: [string, 'null'] }
+            country_code: { type: string }
+            lat: { type: number }
+            lng: { type: number }
+            hours_text: { type: [string, 'null'] }
+            website_url: { type: [string, 'null'] }
+            notes: { type: [string, 'null'] }
+            status: { $ref: '#/components/schemas/VenueStatus' }
+            is_verified: { type: boolean }
+            verified_at: { type: [string, 'null'], format: date-time }
+            last_inventory_confirmed_at: { type: [string, 'null'], format: date-time }
+            total_cabinet_count: { type: integer, minimum: 0 }
+            working_cabinet_count: { type: integer, minimum: 0 }
+            inventory_status: { $ref: '#/components/schemas/InventoryStatus' }
+            open_reports_count: { type: integer, minimum: 0 }
+            open_high_severity_reports_count: { type: integer, minimum: 0 }
+            updated_at: { type: string, format: date-time }
+        games:
+          type: array
+          items:
+            $ref: '#/components/schemas/VenueGameAggregate'
+        cabinets:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicVenueCabinet'
+        photos:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicVenuePhoto'
     MobileMetaResponse:
       type: object
       required:
@@ -407,15 +728,6 @@ components:
         lng: { type: number }
         city: { type: [string, 'null'] }
         countryCode: { type: [string, 'null'] }
-    VenueListResponse:
-      type: object
-      required: [venues, configured, meta]
-      properties:
-        venues:
-          type: array
-          items: { type: object }
-        configured: { type: boolean }
-        meta: { type: object }
     AccountExportResponse:
       type: object
       required: [schemaVersion, exportedAt, user, data]

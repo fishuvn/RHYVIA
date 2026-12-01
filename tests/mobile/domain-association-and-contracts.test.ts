@@ -94,6 +94,7 @@ describe('OpenAPI 3.1, error-codes registry & DB error mapping', () => {
       '/api/geocode:',
       '/api/venues/bounds:',
       '/api/venues/nearby:',
+      '/api/venues/{slug}:',
       '/api/songs:',
       '/functions/v1/account-delete:',
       '/functions/v1/account-export:',
@@ -118,7 +119,14 @@ describe('OpenAPI 3.1, error-codes registry & DB error mapping', () => {
     );
 
     // Verify all golden fixtures parse as valid JSON
-    for (const fixtureFile of ['meta.v1.json', 'account-export.v1.json', 'notifications.v1.json']) {
+    for (const fixtureFile of [
+      'meta.v1.json',
+      'account-export.v1.json',
+      'notifications.v1.json',
+      'venue-clustering-golden.v1.json',
+      'venues-bounds.v1.json',
+      'venue-detail.v1.json',
+    ]) {
       expect(() =>
         JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/api/fixtures', fixtureFile), 'utf8'))
       ).not.toThrow();

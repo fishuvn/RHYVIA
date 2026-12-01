@@ -1,0 +1,91 @@
+{
+  "venue": {
+    "id": "00000000-0000-4000-8000-000000000002",
+    "slug": "gigo-shibuya",
+    "name": "GiGO Shibuya",
+    "address": "2-24-12 Dogenzaka, Shibuya-ku",
+    "city": "Tokyo",
+    "region": "Tokyo",
+    "country_code": "JP",
+    "lat": 35.6594,
+    "lng": 139.7016,
+    "hours_text": "Daily 10:00-23:30",
+    "website_url": "https://rhyvia.app/venues/gigo-shibuya",
+    "notes": "Rhythm game floor on 3F with headphone jacks on all cabinets.",
+    "status": "active",
+    "is_verified": true,
+    "verified_at": "2026-10-12T08:00:00Z",
+    "last_inventory_confirmed_at": "2026-11-29T18:45:00Z",
+    "total_cabinet_count": 2,
+    "working_cabinet_count": 1,
+    "inventory_status": "confirmed",
+    "open_reports_count": 1,
+    "open_high_severity_reports_count": 1,
+    "updated_at": "2026-11-29T18:45:00Z"
+  },
+  "games": [
+    {
+      "slug": "maimai-dx",
+      "name": "maimai DX",
+      "short_name": "maimai",
+      "accent_color": "#2563eb",
+      "cabinet_count": 2,
+      "working_count": 1
+    }
+  ],
+  "cabinets": [
+    {
+      "id": "10000000-0000-4000-8000-000000000001",
+      "label": "maimai DX #1 (Left)",
+      "version_edition": "PRiSM",
+      "payment_type": "both",
+      "price_amount": 100,
+      "price_currency": "JPY",
+      "condition": "working",
+      "condition_note": "Responsive buttons and touch ring",
+      "last_confirmed_at": "2026-11-29T18:45:00Z",
+      "open_reports_count": 0,
+      "has_high_severity_report": false,
+      "is_working": true,
+      "game": {
+        "slug": "maimai-dx",
+        "name": "maimai DX",
+        "short_name": "maimai",
+        "publisher": "SEGA",
+        "accent_color": "#2563eb"
+      }
+    },
+    {
+      "id": "10000000-0000-4000-8000-000000000002",
+      "label": "maimai DX #2 (Right)",
+      "version_edition": "PRiSM",
+      "payment_type": "coins",
+      "price_amount": 100,
+      "price_currency": "JPY",
+      "condition": "working",
+      "condition_note": "Player 1 button 4 sticking under investigation",
+      "last_confirmed_at": "2026-11-25T11:10:00Z",
+      "open_reports_count": 1,
+      "has_high_severity_report": true,
+      "is_working": false,
+      "game": {
+        "slug": "maimai-dx",
+        "name": "maimai DX",
+        "short_name": "maimai",
+        "publisher": "SEGA",
+        "accent_color": "#2563eb"
+      }
+    }
+  ],
+  "photos": [
+    {
+      "id": "20000000-0000-4000-8000-000000000001",
+      "cabinet_id": "10000000-0000-4000-8000-000000000001",
+      "media_url": "https://rhyvia.app/media/venues/gigo-shibuya/cover.jpg",
+      "caption": "3F rhythm game aisle",
+      "photo_type": "atmosphere",
+      "is_cover": true,
+      "created_at": "2026-11-01T05:00:00Z"
+    }
+  ]
+}

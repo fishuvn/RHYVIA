@@ -1,0 +1,74 @@
+{
+  "venues": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "slug": "round1-shibuya",
+      "name": "Round1 Shibuya",
+      "address": "1-12-10 Udagawacho, Shibuya-ku",
+      "city": "Tokyo",
+      "region": "Tokyo",
+      "country_code": "JP",
+      "lat": 35.6619,
+      "lng": 139.6987,
+      "status": "active",
+      "is_verified": true,
+      "verified_at": "2026-10-15T09:30:00Z",
+      "last_inventory_confirmed_at": "2026-11-28T14:20:00Z",
+      "total_cabinet_count": 12,
+      "inventory_status": "confirmed",
+      "games": [
+        {
+          "slug": "maimai-dx",
+          "name": "maimai DX",
+          "short_name": "maimai",
+          "accent_color": "#2563eb",
+          "cabinet_count": 4,
+          "working_count": 4
+        },
+        {
+          "slug": "chunithm",
+          "name": "CHUNITHM",
+          "short_name": "CHUNI",
+          "accent_color": "#eab308",
+          "cabinet_count": 4,
+          "working_count": 4
+        },
+        {
+          "slug": "sound-voltex",
+          "name": "SOUND VOLTEX",
+          "short_name": "SDVX",
+          "accent_color": "#ec4899",
+          "cabinet_count": 4,
+          "working_count": 4
+        }
+      ],
+      "open_reports_count": 0
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000103",
+      "slug": "unverified-new-arcade",
+      "name": "Unverified New Arcade",
+      "address": "2-4-1 Shibuya",
+      "city": "Tokyo",
+      "region": "Tokyo",
+      "country_code": "JP",
+      "lat": 35.6602,
+      "lng": 139.7011,
+      "status": "active",
+      "is_verified": false,
+      "verified_at": null,
+      "last_inventory_confirmed_at": null,
+      "total_cabinet_count": 0,
+      "inventory_status": "unknown",
+      "games": [],
+      "open_reports_count": 0
+    }
+  ],
+  "configured": true,
+  "meta": {
+    "count": 2,
+    "totalInBounds": 2,
+    "truncated": false,
+    "limit": 500
+  }
+}

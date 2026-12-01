@@ -1,0 +1,2130 @@
+{
+  "schemaVersion": 1,
+  "engineVersion": 1,
+  "constants": {
+    "clusterPixelRadius": 52,
+    "individualMinZoom": 14,
+    "colocatedDistanceMeters": 15
+  },
+  "scenarios": [
+    {
+      "name": "m3_section10_unfiltered_zoom_out",
+      "description": "M3 §10 4-venue reference table at zoom 8 sums to 48 cabinets across 4 venues in one cluster.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 8
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 8,
+        "effectiveZoom": 8,
+        "totalVenues": 4,
+        "totalCabinets": 48,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:af19384b",
+            "lat": 35.6799,
+            "lng": 139.735675,
+            "totalCabinets": 48,
+            "venueCount": 4,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "48",
+            "summaryLabel": "48 cabinets · 4 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 35.6594,
+              "minLng": 139.6987,
+              "maxLat": 35.6997,
+              "maxLng": 139.7715
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002",
+              "00000000-0000-4000-8000-000000000003",
+              "00000000-0000-4000-8000-000000000004"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "m3_section10_filter_maimai_dx",
+      "description": "M3 §10 game filter maimai-dx excludes venue-d and sums to 12 cabinets across 3 venues.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 8,
+        "filter": {
+          "gameSlugs": [
+            "maimai-dx"
+          ]
+        }
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 8,
+        "effectiveZoom": 8,
+        "totalVenues": 3,
+        "totalCabinets": 12,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [
+          "maimai-dx"
+        ],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:d4cbfc79",
+            "lat": 35.673667,
+            "lng": 139.723733,
+            "totalCabinets": 12,
+            "venueCount": 3,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "12",
+            "summaryLabel": "12 cabinets · 3 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 35.6594,
+              "minLng": 139.6987,
+              "maxLat": 35.6997,
+              "maxLng": 139.7709
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002",
+              "00000000-0000-4000-8000-000000000003"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "m3_section10_filter_chunithm",
+      "description": "M3 §10 game filter chunithm excludes venue-c and sums to 16 cabinets across 3 venues.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 8,
+        "filter": {
+          "gameSlugs": [
+            "chunithm"
+          ]
+        }
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 8,
+        "effectiveZoom": 8,
+        "totalVenues": 3,
+        "totalCabinets": 16,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [
+          "chunithm"
+        ],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:d5cbfe0c",
+            "lat": 35.6733,
+            "lng": 139.723933,
+            "totalCabinets": 16,
+            "venueCount": 3,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "16",
+            "summaryLabel": "16 cabinets · 3 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 35.6594,
+              "minLng": 139.6987,
+              "maxLat": 35.6986,
+              "maxLng": 139.7715
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002",
+              "00000000-0000-4000-8000-000000000004"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "m3_section10_working_only_high_severity_report",
+      "description": "workingOnly=true with maimai-dx excludes 1 cabinet affected by an open high-severity report (11 working vs 12 physical).",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 8,
+        "filter": {
+          "gameSlugs": [
+            "maimai-dx"
+          ],
+          "workingOnly": true
+        }
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 8,
+        "effectiveZoom": 8,
+        "totalVenues": 3,
+        "totalCabinets": 11,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [
+          "maimai-dx"
+        ],
+        "workingOnly": true,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:d4cbfc79",
+            "lat": 35.673667,
+            "lng": 139.723733,
+            "totalCabinets": 11,
+            "venueCount": 3,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "11",
+            "summaryLabel": "11 cabinets · 3 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 35.6594,
+              "minLng": 139.6987,
+              "maxLat": 35.6997,
+              "maxLng": 139.7709
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002",
+              "00000000-0000-4000-8000-000000000003"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "m3_section10_zoom_transition_city_split",
+      "description": "At zoom 11.4 (quantized to 11.5), Shibuya (20) and Akihabara (28) split cleanly into two clusters preserving total 48.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 11.4
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 11.4,
+        "effectiveZoom": 11.5,
+        "totalVenues": 4,
+        "totalCabinets": 48,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:28a6707c",
+            "lat": 35.69915,
+            "lng": 139.7712,
+            "totalCabinets": 28,
+            "venueCount": 2,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "28",
+            "summaryLabel": "28 cabinets · 2 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 35.6986,
+              "minLng": 139.7709,
+              "maxLat": 35.6997,
+              "maxLng": 139.7715
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000003",
+              "00000000-0000-4000-8000-000000000004"
+            ]
+          },
+          {
+            "kind": "cluster",
+            "id": "cluster:9519896c",
+            "lat": 35.66065,
+            "lng": 139.70015,
+            "totalCabinets": 20,
+            "venueCount": 2,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "20",
+            "summaryLabel": "20 cabinets · 2 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 35.6594,
+              "minLng": 139.6987,
+              "maxLat": 35.6619,
+              "maxLng": 139.7016
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "m3_section10_zoom_in_individual_markers",
+      "description": "At zoom 14, all four Tokyo venues render as individual cabinet-count markers (12, 8, 15, 13).",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 14
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 14,
+        "effectiveZoom": 14,
+        "totalVenues": 4,
+        "totalCabinets": 48,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000001",
+            "venueId": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "cabinetCount": 12,
+            "workingCount": 12,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "12",
+            "isVerified": true,
+            "openReportsCount": 0
+          },
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000002",
+            "venueId": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "cabinetCount": 8,
+            "workingCount": 7,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "8",
+            "isVerified": true,
+            "openReportsCount": 1
+          },
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000003",
+            "venueId": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "cabinetCount": 15,
+            "workingCount": 13,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "15",
+            "isVerified": true,
+            "openReportsCount": 2
+          },
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000004",
+            "venueId": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "cabinetCount": 13,
+            "workingCount": 13,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "13",
+            "isVerified": true,
+            "openReportsCount": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "inventory_status_unknown_vs_zero_confirmed_individual",
+      "description": "At zoom 14, confirmed=6, zero_confirmed=0, and unverified unknown=? (never 0).",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000101",
+            "slug": "round1-umeda",
+            "name": "Round1 Umeda",
+            "lat": 34.7024,
+            "lng": 135.4983,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 6,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000102",
+            "slug": "verified-empty-arcade",
+            "name": "Verified Empty Arcade",
+            "lat": 34.7031,
+            "lng": 135.5002,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 0,
+            "inventory_status": "zero_confirmed",
+            "open_reports_count": 0,
+            "games": []
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000103",
+            "slug": "unverified-new-arcade",
+            "name": "Unverified New Arcade",
+            "lat": 34.7018,
+            "lng": 135.5015,
+            "status": "active",
+            "is_verified": false,
+            "total_cabinet_count": 0,
+            "inventory_status": "unknown",
+            "open_reports_count": 0,
+            "games": []
+          }
+        ],
+        "zoom": 14
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 14,
+        "effectiveZoom": 14,
+        "totalVenues": 3,
+        "totalCabinets": 6,
+        "unknownInventoryVenueCount": 1,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000101",
+            "venueId": "00000000-0000-4000-8000-000000000101",
+            "slug": "round1-umeda",
+            "name": "Round1 Umeda",
+            "lat": 34.7024,
+            "lng": 135.4983,
+            "cabinetCount": 6,
+            "workingCount": 6,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "6",
+            "isVerified": true,
+            "openReportsCount": 0
+          },
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000102",
+            "venueId": "00000000-0000-4000-8000-000000000102",
+            "slug": "verified-empty-arcade",
+            "name": "Verified Empty Arcade",
+            "lat": 34.7031,
+            "lng": 135.5002,
+            "cabinetCount": 0,
+            "workingCount": 0,
+            "inventoryStatus": "zero_confirmed",
+            "badgeLabel": "0",
+            "isVerified": true,
+            "openReportsCount": 0
+          },
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000103",
+            "venueId": "00000000-0000-4000-8000-000000000103",
+            "slug": "unverified-new-arcade",
+            "name": "Unverified New Arcade",
+            "lat": 34.7018,
+            "lng": 135.5015,
+            "cabinetCount": null,
+            "workingCount": 0,
+            "inventoryStatus": "unknown",
+            "badgeLabel": "?",
+            "isVerified": false,
+            "openReportsCount": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "inventory_status_mixed_cluster",
+      "description": "At zoom 8, unknown-inventory venue contributes 0 to totalCabinets and increments unknownInventoryVenueCount.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000101",
+            "slug": "round1-umeda",
+            "name": "Round1 Umeda",
+            "lat": 34.7024,
+            "lng": 135.4983,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 6,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000102",
+            "slug": "verified-empty-arcade",
+            "name": "Verified Empty Arcade",
+            "lat": 34.7031,
+            "lng": 135.5002,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 0,
+            "inventory_status": "zero_confirmed",
+            "open_reports_count": 0,
+            "games": []
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000103",
+            "slug": "unverified-new-arcade",
+            "name": "Unverified New Arcade",
+            "lat": 34.7018,
+            "lng": 135.5015,
+            "status": "active",
+            "is_verified": false,
+            "total_cabinet_count": 0,
+            "inventory_status": "unknown",
+            "open_reports_count": 0,
+            "games": []
+          }
+        ],
+        "zoom": 8
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 8,
+        "effectiveZoom": 8,
+        "totalVenues": 3,
+        "totalCabinets": 6,
+        "unknownInventoryVenueCount": 1,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:07c31d58",
+            "lat": 34.702433,
+            "lng": 135.5,
+            "totalCabinets": 6,
+            "venueCount": 3,
+            "unknownInventoryVenueCount": 1,
+            "badgeLabel": "6",
+            "summaryLabel": "6 cabinets · 3 venues (1 unconfirmed)",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 34.7018,
+              "minLng": 135.4983,
+              "maxLat": 34.7031,
+              "maxLng": 135.5015
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000101",
+              "00000000-0000-4000-8000-000000000102",
+              "00000000-0000-4000-8000-000000000103"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "inventory_status_all_unknown_cluster",
+      "description": "When every venue in a cluster has unknown inventory, badgeLabel is ? rather than 0.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000103",
+            "slug": "unverified-new-arcade",
+            "name": "Unverified New Arcade",
+            "lat": 34.7018,
+            "lng": 135.5015,
+            "status": "active",
+            "is_verified": false,
+            "total_cabinet_count": 0,
+            "inventory_status": "unknown",
+            "open_reports_count": 0,
+            "games": []
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000104",
+            "slug": "unverified-station-corner",
+            "name": "Unverified Station Corner",
+            "lat": 34.7022,
+            "lng": 135.5021,
+            "status": "active",
+            "is_verified": false,
+            "total_cabinet_count": 0,
+            "inventory_status": "unknown",
+            "open_reports_count": 0,
+            "games": []
+          }
+        ],
+        "zoom": 8
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 8,
+        "effectiveZoom": 8,
+        "totalVenues": 2,
+        "totalCabinets": 0,
+        "unknownInventoryVenueCount": 2,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:ba8dd77a",
+            "lat": 34.702,
+            "lng": 135.5018,
+            "totalCabinets": 0,
+            "venueCount": 2,
+            "unknownInventoryVenueCount": 2,
+            "badgeLabel": "?",
+            "summaryLabel": "Unknown cabinets · 2 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 34.7018,
+              "minLng": 135.5015,
+              "maxLat": 34.7022,
+              "maxLng": 135.5021
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000103",
+              "00000000-0000-4000-8000-000000000104"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "colocated_same_mall_at_z15",
+      "description": "Venues within 15 meters remain a colocated cluster at zoom 15 with summed cabinet count 14.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000201",
+            "slug": "aeon-mall-floor-3",
+            "name": "AEON Mall Arcade 3F",
+            "lat": 10.8012,
+            "lng": 106.6174,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 9,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000202",
+            "slug": "aeon-mall-floor-4",
+            "name": "AEON Mall Arcade 4F",
+            "lat": 10.80125,
+            "lng": 106.61744,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 5,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          }
+        ],
+        "zoom": 15
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 15,
+        "effectiveZoom": 15,
+        "totalVenues": 2,
+        "totalCabinets": 14,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:1c92ab50",
+            "lat": 10.801225,
+            "lng": 106.61742,
+            "totalCabinets": 14,
+            "venueCount": 2,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "14",
+            "summaryLabel": "14 cabinets · 2 venues",
+            "isColocated": true,
+            "bounds": {
+              "minLat": 10.8012,
+              "minLng": 106.6174,
+              "maxLat": 10.80125,
+              "maxLng": 106.61744
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000201",
+              "00000000-0000-4000-8000-000000000202"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "min_cabinets_filter_excludes_small_and_unknown",
+      "description": "minCabinets=10 filters out venues below 10 cabinets and unconfirmed unknown-inventory venues.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000103",
+            "slug": "unverified-new-arcade",
+            "name": "Unverified New Arcade",
+            "lat": 34.7018,
+            "lng": 135.5015,
+            "status": "active",
+            "is_verified": false,
+            "total_cabinet_count": 0,
+            "inventory_status": "unknown",
+            "open_reports_count": 0,
+            "games": []
+          }
+        ],
+        "zoom": 14,
+        "filter": {
+          "minCabinets": 10
+        }
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 14,
+        "effectiveZoom": 14,
+        "totalVenues": 3,
+        "totalCabinets": 40,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000001",
+            "venueId": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "cabinetCount": 12,
+            "workingCount": 12,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "12",
+            "isVerified": true,
+            "openReportsCount": 0
+          },
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000003",
+            "venueId": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "cabinetCount": 15,
+            "workingCount": 13,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "15",
+            "isVerified": true,
+            "openReportsCount": 2
+          },
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000004",
+            "venueId": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "cabinetCount": 13,
+            "workingCount": 13,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "13",
+            "isVerified": true,
+            "openReportsCount": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "antimeridian_crossing_fiji",
+      "description": "Venues on opposite sides of the 180-degree meridian cluster using wrapped Mercator dx and circular-mean longitude.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000301",
+            "slug": "taveuni-west-arcade",
+            "name": "Taveuni West Arcade",
+            "lat": -16.82,
+            "lng": 179.85,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 4,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000302",
+            "slug": "taveuni-east-arcade",
+            "name": "Taveuni East Arcade",
+            "lat": -16.84,
+            "lng": -179.85,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 6,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 6
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 6,
+        "effectiveZoom": 6,
+        "totalVenues": 2,
+        "totalCabinets": 10,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:56add6ee",
+            "lat": -16.83,
+            "lng": -180,
+            "totalCabinets": 10,
+            "venueCount": 2,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "10",
+            "summaryLabel": "10 cabinets · 2 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": -16.84,
+              "minLng": 179.85,
+              "maxLat": -16.82,
+              "maxLng": -179.85
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000301",
+              "00000000-0000-4000-8000-000000000302"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "truncated_bounds_dataset",
+      "description": "Truncated bounds responses preserve totalInBounds and mark isExhaustive=false.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "slug": "round1-shibuya",
+            "name": "Round1 Shibuya",
+            "lat": 35.6619,
+            "lng": 139.6987,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 12,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 4,
+                "working_count": 4
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "slug": "gigo-shibuya",
+            "name": "GiGO Shibuya",
+            "lat": 35.6594,
+            "lng": 139.7016,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 8,
+            "inventory_status": "confirmed",
+            "open_reports_count": 1,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 3,
+                "working_count": 2
+              },
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 5,
+                "working_count": 5
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "slug": "hey-akihabara",
+            "name": "Taito HEY Akihabara",
+            "lat": 35.6997,
+            "lng": 139.7709,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 15,
+            "inventory_status": "confirmed",
+            "open_reports_count": 2,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 5,
+                "working_count": 5
+              },
+              {
+                "slug": "sound-voltex",
+                "name": "SOUND VOLTEX",
+                "short_name": "SDVX",
+                "accent_color": "#ec4899",
+                "cabinet_count": 6,
+                "working_count": 4
+              },
+              {
+                "slug": "ddr",
+                "name": "DanceDanceRevolution",
+                "short_name": "DDR",
+                "accent_color": "#ef4444",
+                "cabinet_count": 4,
+                "working_count": 4
+              }
+            ]
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000004",
+            "slug": "gigo-akihabara-3",
+            "name": "GiGO Akihabara Building 3",
+            "lat": 35.6986,
+            "lng": 139.7715,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 13,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "chunithm",
+                "name": "CHUNITHM",
+                "short_name": "CHUNI",
+                "accent_color": "#eab308",
+                "cabinet_count": 7,
+                "working_count": 7
+              },
+              {
+                "slug": "taiko-no-tatsujin",
+                "name": "Taiko no Tatsujin",
+                "short_name": "Taiko",
+                "accent_color": "#f97316",
+                "cabinet_count": 6,
+                "working_count": 6
+              }
+            ]
+          }
+        ],
+        "zoom": 8,
+        "totalInBounds": 620,
+        "truncated": true
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 8,
+        "effectiveZoom": 8,
+        "totalVenues": 4,
+        "totalCabinets": 48,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": 620,
+        "truncated": true,
+        "isExhaustive": false,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "cluster",
+            "id": "cluster:af19384b",
+            "lat": 35.6799,
+            "lng": 139.735675,
+            "totalCabinets": 48,
+            "venueCount": 4,
+            "unknownInventoryVenueCount": 0,
+            "badgeLabel": "48",
+            "summaryLabel": "48 cabinets · 4 venues",
+            "isColocated": false,
+            "bounds": {
+              "minLat": 35.6594,
+              "minLng": 139.6987,
+              "maxLat": 35.6997,
+              "maxLng": 139.7715
+            },
+            "memberVenueIds": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002",
+              "00000000-0000-4000-8000-000000000003",
+              "00000000-0000-4000-8000-000000000004"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "high_count_badge_overflow",
+      "description": "Cabinet totals >= 1000 render badgeLabel 999+ while preserving exact numeric cabinetCount.",
+      "input": {
+        "venues": [
+          {
+            "id": "00000000-0000-4000-8000-000000000401",
+            "slug": "mega-festival-hall",
+            "name": "Mega Rhythm Festival Hall",
+            "lat": 35.6301,
+            "lng": 139.7931,
+            "status": "active",
+            "is_verified": true,
+            "total_cabinet_count": 1250,
+            "inventory_status": "confirmed",
+            "open_reports_count": 0,
+            "games": [
+              {
+                "slug": "maimai-dx",
+                "name": "maimai DX",
+                "short_name": "maimai",
+                "accent_color": "#2563eb",
+                "cabinet_count": 1250,
+                "working_count": 1250
+              }
+            ]
+          }
+        ],
+        "zoom": 14
+      },
+      "expected": {
+        "engineVersion": 1,
+        "zoom": 14,
+        "effectiveZoom": 14,
+        "totalVenues": 1,
+        "totalCabinets": 1250,
+        "unknownInventoryVenueCount": 0,
+        "totalInBounds": null,
+        "truncated": false,
+        "isExhaustive": true,
+        "filteredByGames": [],
+        "workingOnly": false,
+        "markers": [
+          {
+            "kind": "venue",
+            "id": "venue:00000000-0000-4000-8000-000000000401",
+            "venueId": "00000000-0000-4000-8000-000000000401",
+            "slug": "mega-festival-hall",
+            "name": "Mega Rhythm Festival Hall",
+            "lat": 35.6301,
+            "lng": 139.7931,
+            "cabinetCount": 1250,
+            "workingCount": 1250,
+            "inventoryStatus": "confirmed",
+            "badgeLabel": "999+",
+            "isVerified": true,
+            "openReportsCount": 0
+          }
+        ]
+      }
+    }
+  ]
+}

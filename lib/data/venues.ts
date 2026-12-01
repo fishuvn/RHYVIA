@@ -1,8 +1,10 @@
 import { isSupabaseConfigured } from '@/lib/env';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { CANONICAL_RHYTHM_GAMES } from '@/lib/data/games-catalog';
+import { deriveInventoryStatus } from '@/lib/venues/cluster-engine';
 import type {
   BoundsVenueRow,
+  InventoryStatus,
   NearbyVenueRow,
   VenueGameAggregate,
   VenueStatus,
@@ -17,13 +19,23 @@ const MAX_RADIUS_KM = 250;
 const DEFAULT_LIMIT = 50;
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 100;
+const DEFAULT_BOUNDS_LIMIT = 500;
+const MIN_BOUNDS_LIMIT = 1;
+const MAX_BOUNDS_LIMIT = 500;
 const MAX_OFFSET = 10000;
+const MAX_MIN_CABINETS = 10000;
 
 const ALLOWED_STATUSES: ReadonlySet<string> = new Set([
   'active',
   'temporarily_closed',
   'permanently_closed',
   'all',
+]);
+
+const ALLOWED_INVENTORY_STATUSES: ReadonlySet<string> = new Set([
+  'confirmed',
+  'zero_confirmed',
+  'unknown',
 ]);
 
 export type ParseResult<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -35,6 +47,7 @@ export interface NearbySearchParams {
   games: string[];
   verifiedOnly: boolean;
   workingOnly: boolean;
+  minCabinets: number;
   q: string | null;
   status: VenueStatus | 'all';
   limit: number;
@@ -49,6 +62,9 @@ export interface BoundsSearchParams {
   games: string[];
   verifiedOnly: boolean;
   workingOnly: boolean;
+  minCabinets: number;
+  status: VenueStatus | 'all' | null;
+  limit: number;
   q: string | null;
 }
 
@@ -68,6 +84,11 @@ export interface VenueQueryResult<T> {
   venues: T[];
   configured: boolean;
   error?: string;
+}
+
+export interface BoundsVenueQueryResult extends VenueQueryResult<BoundsVenueRow> {
+  totalInBounds: number;
+  truncated: boolean;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -134,6 +155,27 @@ function parseStatusParam(raw: string | null): VenueStatus | 'all' {
   return ALLOWED_STATUSES.has(normalized) ? (normalized as VenueStatus | 'all') : 'active';
 }
 
+function parseOptionalBoundsStatus(raw: string | null): ParseResult<VenueStatus | 'all' | null> {
+  if (raw === null) return { ok: true, data: null };
+  const normalized = raw.trim().toLowerCase();
+  if (normalized.length === 0) return { ok: true, data: null };
+  if (!ALLOWED_STATUSES.has(normalized)) {
+    return {
+      ok: false,
+      error: 'status must be one of active, temporarily_closed, permanently_closed, or all.',
+    };
+  }
+  return { ok: true, data: normalized as VenueStatus | 'all' };
+}
+
+function parseMinCabinetsParam(raw: string | null): ParseResult<number> {
+  const parsed = parseOptionalFiniteNumber(raw, 0);
+  if (parsed === null || parsed < 0) {
+    return { ok: false, error: 'minCabinets must be a non-negative integer.' };
+  }
+  return { ok: true, data: clamp(Math.trunc(parsed), 0, MAX_MIN_CABINETS) };
+}
+
 export function parseNearbySearchParams(
   params: URLSearchParams
 ): ParseResult<NearbySearchParams> {
@@ -169,6 +211,11 @@ export function parseNearbySearchParams(
   }
   const offset = clamp(Math.trunc(rawOffset), 0, MAX_OFFSET);
 
+  const minCabinetsResult = parseMinCabinetsParam(params.get('minCabinets'));
+  if (!minCabinetsResult.ok) {
+    return minCabinetsResult;
+  }
+
   const verifiedOnly = parseBooleanFlag(
     params.get('verifiedOnly') ?? params.get('verified')
   );
@@ -185,6 +232,7 @@ export function parseNearbySearchParams(
       games: parseGameSlugs(params),
       verifiedOnly,
       workingOnly,
+      minCabinets: minCabinetsResult.data,
       q: parseQueryString(params.get('q')),
       status: parseStatusParam(params.get('status')),
       limit,
@@ -222,6 +270,22 @@ export function parseBoundsSearchParams(
     return { ok: false, error: 'Longitude bounds are out of supported range.' };
   }
 
+  const statusResult = parseOptionalBoundsStatus(params.get('status'));
+  if (!statusResult.ok) {
+    return statusResult;
+  }
+
+  const minCabinetsResult = parseMinCabinetsParam(params.get('minCabinets'));
+  if (!minCabinetsResult.ok) {
+    return minCabinetsResult;
+  }
+
+  const rawLimit = parseOptionalFiniteNumber(params.get('limit'), DEFAULT_BOUNDS_LIMIT);
+  if (rawLimit === null) {
+    return { ok: false, error: 'limit must be a finite number.' };
+  }
+  const limit = clamp(Math.trunc(rawLimit), MIN_BOUNDS_LIMIT, MAX_BOUNDS_LIMIT);
+
   const verifiedOnly = parseBooleanFlag(
     params.get('verifiedOnly') ?? params.get('verified')
   );
@@ -239,6 +303,9 @@ export function parseBoundsSearchParams(
       games: parseGameSlugs(params),
       verifiedOnly,
       workingOnly,
+      minCabinets: minCabinetsResult.data,
+      status: statusResult.data,
+      limit,
       q: parseQueryString(params.get('q')),
     },
   };
@@ -257,17 +324,32 @@ function normalizeVenueGames(raw: unknown): VenueGameAggregate[] {
       short_name: typeof obj.short_name === 'string' ? obj.short_name : obj.name,
       accent_color: typeof obj.accent_color === 'string' ? obj.accent_color : null,
       cabinet_count: Number.isFinite(Number(obj.cabinet_count))
-        ? Number(obj.cabinet_count)
+        ? Math.max(0, Math.trunc(Number(obj.cabinet_count)))
         : 0,
       working_count: Number.isFinite(Number(obj.working_count))
-        ? Number(obj.working_count)
+        ? Math.max(0, Math.trunc(Number(obj.working_count)))
         : 0,
     });
   }
   return items;
 }
 
-function normalizeBoundsRow(row: Record<string, unknown>): BoundsVenueRow {
+export function normalizeBoundsRow(row: Record<string, unknown>): BoundsVenueRow {
+  const games = normalizeVenueGames(row.games);
+  const isVerified = Boolean(row.is_verified);
+  const derivedCabinetTotal = games.reduce((sum, game) => sum + game.cabinet_count, 0);
+  const rawTotal = row.total_cabinet_count;
+  const totalCabinetCount =
+    rawTotal !== undefined && rawTotal !== null && Number.isFinite(Number(rawTotal))
+      ? Math.max(0, Math.trunc(Number(rawTotal)))
+      : derivedCabinetTotal;
+
+  const rawInventoryStatus =
+    typeof row.inventory_status === 'string' ? row.inventory_status.trim() : '';
+  const inventoryStatus: InventoryStatus = ALLOWED_INVENTORY_STATUSES.has(rawInventoryStatus)
+    ? (rawInventoryStatus as InventoryStatus)
+    : deriveInventoryStatus(totalCabinetCount, isVerified);
+
   return {
     id: String(row.id ?? ''),
     slug: String(row.slug ?? ''),
@@ -279,15 +361,22 @@ function normalizeBoundsRow(row: Record<string, unknown>): BoundsVenueRow {
     lat: Number(row.lat),
     lng: Number(row.lng),
     status: (row.status as VenueStatus) ?? 'active',
-    is_verified: Boolean(row.is_verified),
-    games: normalizeVenueGames(row.games),
+    is_verified: isVerified,
+    verified_at: typeof row.verified_at === 'string' ? row.verified_at : null,
+    last_inventory_confirmed_at:
+      typeof row.last_inventory_confirmed_at === 'string'
+        ? row.last_inventory_confirmed_at
+        : null,
+    total_cabinet_count: totalCabinetCount,
+    inventory_status: inventoryStatus,
+    games,
     open_reports_count: Number.isFinite(Number(row.open_reports_count))
-      ? Number(row.open_reports_count)
+      ? Math.max(0, Math.trunc(Number(row.open_reports_count)))
       : 0,
   };
 }
 
-function normalizeNearbyRow(row: Record<string, unknown>): NearbyVenueRow {
+export function normalizeNearbyRow(row: Record<string, unknown>): NearbyVenueRow {
   const base = normalizeBoundsRow(row);
   return {
     ...base,
@@ -318,6 +407,7 @@ export async function searchNearbyVenues(
     p_query: params.q,
     p_limit: params.limit,
     p_offset: params.offset,
+    p_min_cabinets: params.minCabinets,
   });
 
   if (error) {
@@ -333,14 +423,14 @@ export async function searchNearbyVenues(
 
 export async function getVenuesInBounds(
   params: BoundsSearchParams
-): Promise<VenueQueryResult<BoundsVenueRow>> {
+): Promise<BoundsVenueQueryResult> {
   if (!isSupabaseConfigured()) {
-    return { venues: [], configured: false };
+    return { venues: [], configured: false, totalInBounds: 0, truncated: false };
   }
 
   const supabase = await createServerSupabaseClient();
   if (!supabase) {
-    return { venues: [], configured: false };
+    return { venues: [], configured: false, totalInBounds: 0, truncated: false };
   }
 
   const { data, error } = await supabase.rpc('get_venues_in_bounds', {
@@ -352,17 +442,38 @@ export async function getVenuesInBounds(
     p_verified_only: params.verifiedOnly,
     p_working_only: params.workingOnly,
     p_query: params.q,
+    p_status: params.status,
+    p_min_cabinets: params.minCabinets,
+    p_limit: params.limit,
   });
 
   if (error) {
-    return { venues: [], configured: true, error: error.message };
+    return {
+      venues: [],
+      configured: true,
+      totalInBounds: 0,
+      truncated: false,
+      error: error.message,
+    };
   }
 
-  const rows = Array.isArray(data)
-    ? data.map((row) => normalizeBoundsRow(row as Record<string, unknown>))
-    : [];
+  const rawRows = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
+  const rows = rawRows.map((row) => normalizeBoundsRow(row));
+  const rawTotalInBounds = rawRows[0]?.total_in_bounds;
+  const totalInBounds =
+    rawTotalInBounds !== undefined &&
+    rawTotalInBounds !== null &&
+    Number.isFinite(Number(rawTotalInBounds))
+      ? Math.max(rows.length, Math.trunc(Number(rawTotalInBounds)))
+      : rows.length;
+  const truncated = totalInBounds > rows.length;
 
-  return { venues: rows, configured: true };
+  return {
+    venues: rows,
+    configured: true,
+    totalInBounds,
+    truncated,
+  };
 }
 
 function fallbackGames(): ActiveGameOption[] {

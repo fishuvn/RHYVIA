@@ -241,6 +241,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202611300001_media_attachments.sql',
       '202612010001_mobile_readiness.sql',
       '202612010002_notifications_v1.sql',
+      '202612020001_m3_venue_discovery.sql',
     ]);
   });
 
@@ -358,5 +359,60 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       expect(m0Down).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
       expect(fullRollback).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
     }
+  });
+
+  it('enforces M3 cabinet-aware venue discovery migration, SECURITY INVOKER, and paired rollback invariants', () => {
+    const m3 = readSql('supabase/migrations/202612020001_m3_venue_discovery.sql');
+    const m3Down = readSql('supabase/rollbacks/20261202_m3_venue_discovery_down.sql');
+    const fullRollback = readSql('supabase/rollback.sql');
+
+    // Both extended RPCs stay SECURITY INVOKER with pinned search_path
+    const m3Blocks = m3.split(/CREATE OR REPLACE FUNCTION/i).slice(1);
+    expect(m3Blocks).toHaveLength(2);
+    for (const block of m3Blocks) {
+      const header = block.split(/AS\s+\$\$/i)[0] ?? '';
+      expect(header).toMatch(/SECURITY INVOKER/i);
+      expect(header).not.toMatch(/SECURITY DEFINER/i);
+      expect(header).toMatch(/SET\s+search_path\s*=\s*public,\s*extensions,\s*pg_temp/i);
+    }
+
+    // M3 fields, filters, validation, and truncation metadata
+    for (const token of [
+      'verified_at timestamptz',
+      'last_inventory_confirmed_at timestamptz',
+      'total_cabinet_count integer',
+      'inventory_status text',
+      'total_in_bounds bigint',
+      'p_min_cabinets integer DEFAULT 0',
+      'p_status text DEFAULT NULL',
+      'p_limit integer DEFAULT 500',
+      'INVALID_MIN_CABINETS',
+      'INVALID_STATUS',
+      'count(*) OVER () AS total_in_bounds',
+      "WHEN v.is_verified THEN 'zero_confirmed'",
+    ]) {
+      expect(m3, `M3 migration missing "${token}"`).toContain(token);
+    }
+
+    // Least-privilege execute grants on both M3 signatures
+    expect(m3).toMatch(/REVOKE ALL ON FUNCTION public\.search_nearby_venues[\s\S]*?FROM PUBLIC/i);
+    expect(m3).toMatch(/GRANT EXECUTE ON FUNCTION public\.search_nearby_venues[\s\S]*?TO anon, authenticated, service_role/i);
+    expect(m3).toMatch(/REVOKE ALL ON FUNCTION public\.get_venues_in_bounds[\s\S]*?FROM PUBLIC/i);
+    expect(m3).toMatch(/GRANT EXECUTE ON FUNCTION public\.get_venues_in_bounds[\s\S]*?TO anon, authenticated, service_role/i);
+
+    // Paired down migration drops M3 signatures and restores pre-M3 202611290003 RPCs
+    expect(m3Down).toMatch(/DROP FUNCTION IF EXISTS public\.search_nearby_venues/i);
+    expect(m3Down).toMatch(/DROP FUNCTION IF EXISTS public\.get_venues_in_bounds/i);
+    expect(m3Down).toMatch(/CREATE OR REPLACE FUNCTION public\.search_nearby_venues/i);
+    expect(m3Down).toMatch(/CREATE OR REPLACE FUNCTION public\.get_venues_in_bounds/i);
+    expect(m3Down).toMatch(/SECURITY INVOKER/i);
+
+    // Full rollback drops M3 11-argument signatures cleanly
+    expect(fullRollback).toMatch(
+      /DROP FUNCTION IF EXISTS public\.get_venues_in_bounds\([\s\S]*?text,\s*integer,\s*integer\s*\)/i
+    );
+    expect(fullRollback).toMatch(
+      /DROP FUNCTION IF EXISTS public\.search_nearby_venues\([\s\S]*?integer,\s*integer,\s*integer\s*\)/i
+    );
   });
 });

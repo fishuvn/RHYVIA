@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   parseNearbySearchParams,
   parseBoundsSearchParams,
+  normalizeBoundsRow,
+  normalizeNearbyRow,
 } from '@/lib/data/venues';
 
 describe('parseNearbySearchParams', () => {
@@ -16,6 +18,7 @@ describe('parseNearbySearchParams', () => {
         games: [],
         verifiedOnly: false,
         workingOnly: false,
+        minCabinets: 0,
         q: null,
         status: 'active',
         limit: 50,
@@ -24,33 +27,36 @@ describe('parseNearbySearchParams', () => {
     });
   });
 
-  it('clamps radiusKm to [1, 250], limit to [1, 100], and offset to [0, 10000]', () => {
+  it('clamps radiusKm to [1, 250], limit to [1, 100], offset to [0, 10000], and minCabinets to [0, 10000]', () => {
     const low = parseNearbySearchParams(
-      new URLSearchParams('lat=10&lng=106&radiusKm=0.1&limit=0&offset=-10')
+      new URLSearchParams('lat=10&lng=106&radiusKm=0.1&limit=0&offset=-10&minCabinets=0')
     );
     expect(low.ok).toBe(true);
     if (low.ok) {
       expect(low.data.radiusKm).toBe(1);
       expect(low.data.limit).toBe(1);
       expect(low.data.offset).toBe(0);
+      expect(low.data.minCabinets).toBe(0);
     }
 
     const high = parseNearbySearchParams(
-      new URLSearchParams('lat=10&lng=106&radiusKm=999&limit=500&offset=999999')
+      new URLSearchParams('lat=10&lng=106&radiusKm=999&limit=500&offset=999999&minCabinets=99999')
     );
     expect(high.ok).toBe(true);
     if (high.ok) {
       expect(high.data.radiusKm).toBe(250);
       expect(high.data.limit).toBe(100);
       expect(high.data.offset).toBe(10000);
+      expect(high.data.minCabinets).toBe(10000);
     }
 
     const inRange = parseNearbySearchParams(
-      new URLSearchParams('lat=10&lng=106&offset=25')
+      new URLSearchParams('lat=10&lng=106&offset=25&minCabinets=4')
     );
     expect(inRange.ok).toBe(true);
     if (inRange.ok) {
       expect(inRange.data.offset).toBe(25);
+      expect(inRange.data.minCabinets).toBe(4);
     }
   });
 
@@ -69,7 +75,7 @@ describe('parseNearbySearchParams', () => {
     }
   });
 
-  it('rejects missing, NaN, Infinity, or out-of-range lat/lng values', () => {
+  it('rejects missing, NaN, Infinity, negative minCabinets, or out-of-range lat/lng values', () => {
     const cases = [
       '',
       'lat=35.6',
@@ -83,6 +89,8 @@ describe('parseNearbySearchParams', () => {
       'lat=0&lng=181',
       'lat=0&lng=-180.5',
       'lat=abc&lng=100',
+      'lat=10&lng=106&minCabinets=-1',
+      'lat=10&lng=106&minCabinets=NaN',
     ];
 
     for (const qs of cases) {
@@ -93,7 +101,7 @@ describe('parseNearbySearchParams', () => {
 });
 
 describe('parseBoundsSearchParams', () => {
-  it('parses valid standard viewport bounds and filters', () => {
+  it('parses valid standard viewport bounds and filters with M3 defaults', () => {
     const res = parseBoundsSearchParams(
       new URLSearchParams(
         'minLat=10.5&minLng=106.5&maxLat=11.0&maxLng=107.0&games=maimai-dx,ddr&verifiedOnly=1&workingOnly=true&q=Saigon'
@@ -109,9 +117,34 @@ describe('parseBoundsSearchParams', () => {
         games: ['maimai-dx', 'ddr'],
         verifiedOnly: true,
         workingOnly: true,
+        minCabinets: 0,
+        status: null,
+        limit: 500,
         q: 'Saigon',
       },
     });
+  });
+
+  it('parses explicit status, minCabinets, and limit clamped to [1, 500]', () => {
+    const res = parseBoundsSearchParams(
+      new URLSearchParams(
+        'minLat=35&minLng=139&maxLat=36&maxLng=140&status=temporarily_closed&minCabinets=5&limit=999'
+      )
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.data.status).toBe('temporarily_closed');
+      expect(res.data.minCabinets).toBe(5);
+      expect(res.data.limit).toBe(500);
+    }
+
+    const lowLimit = parseBoundsSearchParams(
+      new URLSearchParams('minLat=35&minLng=139&maxLat=36&maxLng=140&limit=0')
+    );
+    expect(lowLimit.ok).toBe(true);
+    if (lowLimit.ok) {
+      expect(lowLimit.data.limit).toBe(1);
+    }
   });
 
   it('accepts antimeridian-crossing and MapLibre unwrapped longitudes', () => {
@@ -134,7 +167,7 @@ describe('parseBoundsSearchParams', () => {
     }
   });
 
-  it('rejects non-finite, missing, inverted latitude, or out-of-range latitude bounds', () => {
+  it('rejects invalid bounds, invalid status, negative minCabinets, or non-finite limit', () => {
     const badCases = [
       'minLat=10&minLng=106&maxLat=11',
       'minLat=NaN&minLng=106&maxLat=11&maxLng=107',
@@ -142,11 +175,96 @@ describe('parseBoundsSearchParams', () => {
       'minLat=20&minLng=106&maxLat=10&maxLng=107',
       'minLat=-95&minLng=106&maxLat=10&maxLng=107',
       'minLat=10&minLng=106&maxLat=95&maxLng=107',
+      'minLat=10&minLng=106&maxLat=11&maxLng=107&status=deleted',
+      'minLat=10&minLng=106&maxLat=11&maxLng=107&minCabinets=-3',
+      'minLat=10&minLng=106&maxLat=11&maxLng=107&limit=abc',
     ];
 
     for (const qs of badCases) {
       const res = parseBoundsSearchParams(new URLSearchParams(qs));
       expect(res.ok, `Expected failure for "${qs}"`).toBe(false);
     }
+  });
+});
+
+describe('M3 and legacy venue row normalization', () => {
+  it('preserves explicit M3 cabinet and freshness fields', () => {
+    const row = normalizeNearbyRow({
+      id: 'v1',
+      slug: 'round1-shibuya',
+      name: 'Round1 Shibuya',
+      address: 'Shibuya',
+      city: 'Tokyo',
+      region: 'Tokyo',
+      country_code: 'JP',
+      lat: 35.6619,
+      lng: 139.6987,
+      status: 'active',
+      is_verified: true,
+      verified_at: '2026-10-15T09:30:00Z',
+      last_inventory_confirmed_at: '2026-11-28T14:20:00Z',
+      total_cabinet_count: 12,
+      inventory_status: 'confirmed',
+      distance_km: 1.234,
+      games: [
+        {
+          slug: 'maimai-dx',
+          name: 'maimai DX',
+          short_name: 'maimai',
+          accent_color: '#2563eb',
+          cabinet_count: 12,
+          working_count: 11,
+        },
+      ],
+      open_reports_count: 1,
+    });
+
+    expect(row.total_cabinet_count).toBe(12);
+    expect(row.inventory_status).toBe('confirmed');
+    expect(row.verified_at).toBe('2026-10-15T09:30:00Z');
+    expect(row.last_inventory_confirmed_at).toBe('2026-11-28T14:20:00Z');
+    expect(row.distance_km).toBe(1.234);
+  });
+
+  it('derives total_cabinet_count and inventory_status gracefully for pre-M3 legacy rows', () => {
+    const unverifiedEmpty = normalizeBoundsRow({
+      id: 'v-legacy-1',
+      slug: 'legacy-unknown',
+      name: 'Legacy Unknown',
+      address: 'Main St',
+      city: 'Osaka',
+      region: null,
+      country_code: 'JP',
+      lat: 34.7,
+      lng: 135.5,
+      status: 'active',
+      is_verified: false,
+      games: [],
+      open_reports_count: 0,
+    });
+
+    expect(unverifiedEmpty.total_cabinet_count).toBe(0);
+    expect(unverifiedEmpty.inventory_status).toBe('unknown');
+    expect(unverifiedEmpty.verified_at).toBeNull();
+    expect(unverifiedEmpty.last_inventory_confirmed_at).toBeNull();
+
+    const verifiedEmpty = normalizeBoundsRow({
+      id: 'v-legacy-2',
+      slug: 'legacy-zero',
+      name: 'Legacy Zero',
+      address: 'Main St',
+      city: 'Osaka',
+      region: null,
+      country_code: 'JP',
+      lat: 34.7,
+      lng: 135.5,
+      status: 'active',
+      is_verified: true,
+      games: [],
+      open_reports_count: 0,
+    });
+
+    expect(verifiedEmpty.total_cabinet_count).toBe(0);
+    expect(verifiedEmpty.inventory_status).toBe('zero_confirmed');
   });
 });

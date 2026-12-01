@@ -3,6 +3,7 @@ import type { UserRole } from '@/lib/auth/route-policy';
 export type { UserRole };
 
 export type VenueStatus = 'active' | 'temporarily_closed' | 'permanently_closed';
+export type InventoryStatus = 'confirmed' | 'zero_confirmed' | 'unknown';
 export type PaymentType = 'coins' | 'card' | 'cashless' | 'both';
 export type CabinetCondition = 'working' | 'minor_issue' | 'out_of_order' | 'unknown';
 export type ReportCategory =
@@ -358,6 +359,7 @@ export type SearchNearbyVenuesArgs = {
   p_query?: string | null;
   p_limit?: number;
   p_offset?: number;
+  p_min_cabinets?: number;
 };
 
 export type NearbyVenueRow = {
@@ -372,6 +374,10 @@ export type NearbyVenueRow = {
   lng: number;
   status: VenueStatus;
   is_verified: boolean;
+  verified_at: string | null;
+  last_inventory_confirmed_at: string | null;
+  total_cabinet_count: number;
+  inventory_status: InventoryStatus;
   distance_km: number;
   games: VenueGameAggregate[];
   open_reports_count: number;
@@ -386,6 +392,9 @@ export type GetVenuesInBoundsArgs = {
   p_verified_only?: boolean;
   p_working_only?: boolean;
   p_query?: string | null;
+  p_status?: VenueStatus | 'all' | null;
+  p_min_cabinets?: number;
+  p_limit?: number;
 };
 
 export type BoundsVenueRow = {
@@ -400,8 +409,82 @@ export type BoundsVenueRow = {
   lng: number;
   status: VenueStatus;
   is_verified: boolean;
+  verified_at: string | null;
+  last_inventory_confirmed_at: string | null;
+  total_cabinet_count: number;
+  inventory_status: InventoryStatus;
   games: VenueGameAggregate[];
   open_reports_count: number;
+};
+
+export type BoundsVenueRpcRow = BoundsVenueRow & {
+  total_in_bounds?: number;
+};
+
+export type PublicVenueDetail = {
+  id: string;
+  slug: string;
+  name: string;
+  address: string;
+  city: string;
+  region: string | null;
+  country_code: string;
+  lat: number;
+  lng: number;
+  hours_text: string | null;
+  website_url: string | null;
+  notes: string | null;
+  status: VenueStatus;
+  is_verified: boolean;
+  verified_at: string | null;
+  last_inventory_confirmed_at: string | null;
+  total_cabinet_count: number;
+  working_cabinet_count: number;
+  inventory_status: InventoryStatus;
+  open_reports_count: number;
+  open_high_severity_reports_count: number;
+  updated_at: string;
+};
+
+export type PublicVenueCabinetGame = {
+  slug: string;
+  name: string;
+  short_name: string;
+  publisher: string;
+  accent_color: string | null;
+};
+
+export type PublicVenueCabinet = {
+  id: string;
+  label: string;
+  version_edition: string | null;
+  payment_type: PaymentType;
+  price_amount: number | null;
+  price_currency: string | null;
+  condition: CabinetCondition;
+  condition_note: string | null;
+  last_confirmed_at: string | null;
+  open_reports_count: number;
+  has_high_severity_report: boolean;
+  is_working: boolean;
+  game: PublicVenueCabinetGame | null;
+};
+
+export type PublicVenuePhoto = {
+  id: string;
+  cabinet_id: string | null;
+  media_url: string;
+  caption: string | null;
+  photo_type: VenuePhotoType;
+  is_cover: boolean;
+  created_at: string;
+};
+
+export type PublicVenueDetailResponse = {
+  venue: PublicVenueDetail;
+  games: VenueGameAggregate[];
+  cabinets: PublicVenueCabinet[];
+  photos: PublicVenuePhoto[];
 };
 
 export type ConfirmCabinetWorkingArgs = {
@@ -601,7 +684,7 @@ export type Database = {
       };
       get_venues_in_bounds: {
         Args: GetVenuesInBoundsArgs;
-        Returns: BoundsVenueRow[];
+        Returns: BoundsVenueRpcRow[];
       };
       confirm_cabinet_working: {
         Args: ConfirmCabinetWorkingArgs;

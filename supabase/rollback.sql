@@ -45,7 +45,9 @@ DROP FUNCTION IF EXISTS public.mod_update_venue(uuid, jsonb, text);
 DROP FUNCTION IF EXISTS public.reject_venue_change_request(uuid, text);
 DROP FUNCTION IF EXISTS public.approve_venue_change_request(uuid, text, boolean, boolean);
 DROP FUNCTION IF EXISTS public.confirm_cabinet_working(uuid);
+DROP FUNCTION IF EXISTS public.get_venues_in_bounds(double precision, double precision, double precision, double precision, text[], boolean, boolean, text, text, integer, integer);
 DROP FUNCTION IF EXISTS public.get_venues_in_bounds(double precision, double precision, double precision, double precision, text[], boolean, boolean, text);
+DROP FUNCTION IF EXISTS public.search_nearby_venues(double precision, double precision, double precision, text[], text, boolean, boolean, text, integer, integer, integer);
 DROP FUNCTION IF EXISTS public.search_nearby_venues(double precision, double precision, double precision, text[], text, boolean, boolean, text, integer, integer);
 
 -- -----------------------------------------------------------------------------
