@@ -1,0 +1,27 @@
+RHYVIA Web & Backend Platform (https://rhyvia.app)
+Copyright (c) 2026 Pham Minh Duc (GitHub: fishuvn)
+
+Outbound License (Prospective): GNU Affero General Public License v3.0 only (AGPL-3.0-only).
+See the accompanying LICENSE file for full terms.
+
+Historical MIT License Preservation:
+- Versions of this repository up to and including annotated tag `mit-legacy-final`
+  (commit `8b6acfa`, including the last publicly pushed MIT commit `76ce9fc` and
+  historical tag `legacy-v1-backup` at `29761aa`) were licensed under the MIT License.
+- Adopting AGPL-3.0-only prospectively does NOT revoke, alter, or invalidate any MIT
+  license rights previously granted to recipients of those historical commits or tags.
+- Historical Git commits and tags remain intact and unmodified.
+
+Trademark & Brand Exclusion:
+- The RHYVIA name, compass/pulse icon (`app/icon.svg`), logos, and brand identity are
+  NOT granted under AGPL-3.0-only. See TRADEMARKS.md.
+
+Third-Party Code, Data, Fonts & Game Content:
+- Third-party dependencies, SIL OFL 1.1 fonts, OpenStreetMap/OpenFreeMap ODbL 1.0 map
+  data, and third-party rhythm-game trademarks/content retain their own respective terms
+  and ownership. See THIRD_PARTY_NOTICES.md and TRADEMARKS.md.
+
+Commercial Licensing Inquiries:
+- Future commercial/enterprise licensing inquiries may be directed to the repository
+  owner via GitHub (`fishuvn`). Note that commercial relicensing applies only to work
+  for which RHYVIA holds sufficient copyright or written inbound relicensing rights.

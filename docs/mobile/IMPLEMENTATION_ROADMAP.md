@@ -132,11 +132,11 @@
   - Production Supabase migration promotion (separate explicit owner approval) + production `https://rhyvia.app` `.well-known` files (with final Apple Team ID & Android release SHA-256) + production FCM/APNs secrets.
   - Physical hardware sign-off (`PRE-13`, `PRE-14`): 32-bit `armeabi-v7a` Android 8–11, 64-bit `arm64-v8a` Android 14–16 (16 KB ELF), Android tablet, iPhone (iOS 17 + latest), iPad (Split View/Slide Over/keyboard/pointer).
   - TalkBack + VoiceOver + 200% Dynamic Type/Font Scale + LeakCanary/Instruments + cold-start profiling.
-  - Play Store Data Safety + Apple App Privacy nutrition labels + reviewer notes (UGC moderation + demo account + deletion walkthrough).
+  - Play Store Data Safety + Apple App Privacy nutrition labels + **in-app Open Source Licenses & Attributions screens (mandatory on Android due to `META-INF/AL2.0` exclusion and on Apple for MapLibre/Supabase/OFL/ODbL compliance)** + reviewer notes (UGC moderation + demo account + deletion walkthrough).
   - Staged Google Play rollout (`10% -> 25% -> 50% -> 100%`) and Apple 7-day Phased Release via GitHub Actions protected `production` environments.
 - **Dependencies:** `M6`, `PRE-03`, `PRE-08`, `PRE-09`, `PRE-13`, `PRE-14`, explicit production migration & release approval.
 - **Risks:** App Review Guideline 1.2 (UGC safety) or 5.1.1(v) (Account Deletion) feedback; Play 16 KB alignment or foreground permission flags.
-- **Acceptance Criteria:** Zero P0/P1 crashes across 48h internal/TestFlight beta soak; crash-free >= 99.5%; all store compliance checklists signed off.
+- **Acceptance Criteria:** Zero P0/P1 crashes across 48h internal/TestFlight beta soak; crash-free >= 99.5%; in-app Open Source Licenses screens verified on Android & Apple; all store compliance checklists signed off.
 - **Required Tests:** Full automated CI suites + physical device QA sign-off sheet ([TESTING_STRATEGY.md](./TESTING_STRATEGY.md)).
 - **Estimated Complexity:** **M**
 - **Completion Conditions:** Both `rhyvia-android` and `rhyvia-apple` live at 100% on production `https://rhyvia.app`.

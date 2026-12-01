@@ -1,6 +1,7 @@
 {
   "name": "rhyvia",
   "version": "0.1.0",
+  "license": "AGPL-3.0-only",
   "private": true,
   "description": "RHYVIA — One rhythm. Many worlds. Global rhythm-game arcade locator, song database, and community platform.",
   "scripts": {

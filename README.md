@@ -137,6 +137,10 @@ The codebase avoids filesystem persistence and native Node database drivers, kee
 
 ---
 
-## License
+## License & Brand
 
-[MIT](LICENSE)
+- **Code License (Prospective):** [GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](LICENSE) applies prospectively to eligible work from the licensing transition commit onward.
+- **Historical MIT Baseline:** Commits up to and including annotated tag `mit-legacy-final` (`8b6acfa`, including the prior public MIT commit `76ce9fc` and tag `legacy-v1-backup`) remain permanently available under the MIT License for recipients of those versions. Adopting AGPL-3.0 does not revoke prior MIT grants. See [NOTICE](NOTICE).
+- **Hosted Network-Service Source Offer (AGPL §13):** When hosting a modified version of RHYVIA that interacts with users over a network, operators must provide Corresponding Source matching the deployed commit/release (excluding secrets, environment files, and user databases). See [docs/legal/RHYVIA_LICENSING_AND_IP_AUDIT.md](docs/legal/RHYVIA_LICENSING_AND_IP_AUDIT.md) for hosted compliance procedures.
+- **Trademarks & Third-Party Content:** The **RHYVIA** name, compass/pulse icon (`app/icon.svg`), and brand identity are **not** granted under AGPL-3.0. All rhythm-game titles and publisher marks belong to their respective owners. See [TRADEMARKS.md](TRADEMARKS.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Contributions & Commercial Licensing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [DCO.md](DCO.md). Commercial dual-licensing inquiries for RHYVIA-owned backend code may be directed to `fishuvn` on GitHub.
