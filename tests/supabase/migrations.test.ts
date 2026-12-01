@@ -366,7 +366,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     const m3Down = readSql('supabase/rollbacks/20261202_m3_venue_discovery_down.sql');
     const fullRollback = readSql('supabase/rollback.sql');
 
-    // Both extended RPCs stay SECURITY INVOKER with pinned search_path
+    // Both extended RPCs stay SECURITY INVOKER with pinned search_path and unified omitted-status default
     const m3Blocks = m3.split(/CREATE OR REPLACE FUNCTION/i).slice(1);
     expect(m3Blocks).toHaveLength(2);
     for (const block of m3Blocks) {
@@ -374,6 +374,10 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       expect(header).toMatch(/SECURITY INVOKER/i);
       expect(header).not.toMatch(/SECURITY DEFINER/i);
       expect(header).toMatch(/SET\s+search_path\s*=\s*public,\s*extensions,\s*pg_temp/i);
+      expect(header).toMatch(/p_status\s+text\s+DEFAULT\s+NULL/i);
+      expect(block).toContain("WHEN p_status IS NULL THEN v.status <> 'permanently_closed'");
+      expect(block).toContain("WHEN p_status = 'all' THEN true");
+      expect(block).toContain('ELSE v.status = p_status');
     }
 
     // M3 fields, filters, validation, and truncation metadata

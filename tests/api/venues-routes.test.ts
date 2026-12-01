@@ -142,7 +142,7 @@ describe('Public venue HTTP API routes', () => {
   });
 
   describe('GET /api/venues/nearby', () => {
-    it('passes p_min_cabinets and returns pagination metadata with cache headers', async () => {
+    it('passes p_status: null when omitted (matching bounds default) and returns pagination metadata with cache headers', async () => {
       const rpcMock = vi.fn().mockResolvedValue({ data: [], error: null });
       mockCreateServerSupabaseClient.mockResolvedValue({ rpc: rpcMock });
 
@@ -161,7 +161,7 @@ describe('Public venue HTTP API routes', () => {
         p_lng: 139.7,
         p_radius_km: 10,
         p_game_slugs: null,
-        p_status: 'active',
+        p_status: null,
         p_verified_only: false,
         p_working_only: false,
         p_query: null,
@@ -179,6 +179,56 @@ describe('Public venue HTTP API routes', () => {
         limit: 20,
         offset: 5,
       });
+    });
+
+    it('forwards explicit, mixed (all), and empty status filters identically across nearby and bounds and rejects invalid status with 400', async () => {
+      const rpcMock = vi.fn().mockResolvedValue({ data: [], error: null });
+      mockCreateServerSupabaseClient.mockResolvedValue({ rpc: rpcMock });
+
+      const cases: Array<[string, string | null]> = [
+        ['', null],
+        ['&status=', null],
+        ['&status=active', 'active'],
+        ['&status=temporarily_closed', 'temporarily_closed'],
+        ['&status=permanently_closed', 'permanently_closed'],
+        ['&status=all', 'all'],
+      ];
+
+      for (const [suffix, expectedRpcStatus] of cases) {
+        rpcMock.mockClear();
+        const nearbyRes = await getNearby(
+          makeRequest(`https://rhyvia.app/api/venues/nearby?lat=35.66&lng=139.70${suffix}`)
+        );
+        expect(nearbyRes.status, `nearby "${suffix}"`).toBe(200);
+        expect(rpcMock).toHaveBeenCalledWith(
+          'search_nearby_venues',
+          expect.objectContaining({ p_status: expectedRpcStatus })
+        );
+
+        rpcMock.mockClear();
+        const boundsRes = await getBounds(
+          makeRequest(
+            `https://rhyvia.app/api/venues/bounds?minLat=35&minLng=139&maxLat=36&maxLng=140${suffix}`
+          )
+        );
+        expect(boundsRes.status, `bounds "${suffix}"`).toBe(200);
+        expect(rpcMock).toHaveBeenCalledWith(
+          'get_venues_in_bounds',
+          expect.objectContaining({ p_status: expectedRpcStatus })
+        );
+      }
+
+      rpcMock.mockClear();
+      for (const invalidStatus of ['invalid', 'active,temporarily_closed']) {
+        const badNearby = await getNearby(
+          makeRequest(
+            `https://rhyvia.app/api/venues/nearby?lat=35.66&lng=139.70&status=${encodeURIComponent(invalidStatus)}`
+          )
+        );
+        expect(badNearby.status, `Expected 400 for nearby status="${invalidStatus}"`).toBe(400);
+        expect(badNearby.headers.get('Cache-Control')).toBe('no-store');
+      }
+      expect(rpcMock).not.toHaveBeenCalled();
     });
 
     it('returns 500 on RPC failure without leaking raw database error messages', async () => {

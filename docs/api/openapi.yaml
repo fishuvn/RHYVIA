@@ -125,6 +125,7 @@ paths:
           schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
         - name: status
           in: query
+          description: Optional status filter. When omitted or empty, returns active and temporarily_closed venues while excluding permanently_closed.
           schema:
             type: string
             enum: [active, temporarily_closed, permanently_closed, all]
@@ -184,10 +185,10 @@ paths:
           schema: { type: integer, minimum: 0, maximum: 10000, default: 0 }
         - name: status
           in: query
+          description: Optional status filter. When omitted or empty, defaults to the same behavior as /api/venues/bounds (includes active and temporarily_closed, excludes permanently_closed).
           schema:
             type: string
             enum: [active, temporarily_closed, permanently_closed, all]
-            default: active
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 100, default: 50 }

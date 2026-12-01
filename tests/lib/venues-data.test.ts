@@ -7,7 +7,7 @@ import {
 } from '@/lib/data/venues';
 
 describe('parseNearbySearchParams', () => {
-  it('parses valid coordinates with defaults', () => {
+  it('parses valid coordinates with defaults aligned to bounds (omitted status -> null)', () => {
     const res = parseNearbySearchParams(new URLSearchParams('lat=35.6895&lng=139.6917'));
     expect(res).toEqual({
       ok: true,
@@ -20,11 +20,39 @@ describe('parseNearbySearchParams', () => {
         workingOnly: false,
         minCabinets: 0,
         q: null,
-        status: 'active',
+        status: null,
         limit: 50,
         offset: 0,
       },
     });
+  });
+
+  it('parses explicit, mixed (all), empty, and invalid status parameters identically to bounds', () => {
+    const validCases: Array<[string, 'active' | 'temporarily_closed' | 'permanently_closed' | 'all' | null]> = [
+      ['lat=35.6&lng=139.7', null],
+      ['lat=35.6&lng=139.7&status=', null],
+      ['lat=35.6&lng=139.7&status=%20%20', null],
+      ['lat=35.6&lng=139.7&status=active', 'active'],
+      ['lat=35.6&lng=139.7&status=ACTIVE', 'active'],
+      ['lat=35.6&lng=139.7&status=temporarily_closed', 'temporarily_closed'],
+      ['lat=35.6&lng=139.7&status=permanently_closed', 'permanently_closed'],
+      ['lat=35.6&lng=139.7&status=all', 'all'],
+    ];
+
+    for (const [qs, expectedStatus] of validCases) {
+      const res = parseNearbySearchParams(new URLSearchParams(qs));
+      expect(res.ok, `Expected valid status parse for "${qs}"`).toBe(true);
+      if (res.ok) {
+        expect(res.data.status).toBe(expectedStatus);
+      }
+    }
+
+    for (const badStatus of ['invalid', 'deleted', 'open', 'active,temporarily_closed']) {
+      const res = parseNearbySearchParams(
+        new URLSearchParams(`lat=35.6&lng=139.7&status=${encodeURIComponent(badStatus)}`)
+      );
+      expect(res.ok, `Expected rejection for nearby status="${badStatus}"`).toBe(false);
+    }
   });
 
   it('clamps radiusKm to [1, 250], limit to [1, 100], offset to [0, 10000], and minCabinets to [0, 10000]', () => {

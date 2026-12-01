@@ -14,7 +14,7 @@
 --
 -- Added trailing defaulted filter parameters:
 --   - p_min_cabinets integer DEFAULT 0  (both RPCs)
---   - p_status text DEFAULT NULL        (get_venues_in_bounds; NULL preserves status <> 'permanently_closed')
+--   - p_status text DEFAULT NULL        (both RPCs; NULL includes active + temporarily_closed and excludes permanently_closed)
 --   - p_limit integer DEFAULT 500       (get_venues_in_bounds; clamped 1..500)
 --
 -- STAGING FIRST: Validate on Supabase Staging before any production apply.
@@ -46,7 +46,7 @@ CREATE OR REPLACE FUNCTION public.search_nearby_venues(
   p_lng double precision,
   p_radius_km double precision DEFAULT 25,
   p_game_slugs text[] DEFAULT NULL,
-  p_status text DEFAULT 'active',
+  p_status text DEFAULT NULL,
   p_verified_only boolean DEFAULT false,
   p_working_only boolean DEFAULT false,
   p_query text DEFAULT NULL,
@@ -205,7 +205,13 @@ BEGIN
     ) agg
   ) cab_stats
   WHERE ST_DWithin(v.location, v_origin, v_radius_m)
-    AND (p_status IS NULL OR p_status = 'all' OR v.status = p_status)
+    AND (
+      CASE
+        WHEN p_status IS NULL THEN v.status <> 'permanently_closed'
+        WHEN p_status = 'all' THEN true
+        ELSE v.status = p_status
+      END
+    )
     AND (NOT COALESCE(p_verified_only, false) OR v.is_verified = true)
     AND (
       v_search_pattern IS NULL

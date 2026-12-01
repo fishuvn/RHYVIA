@@ -49,7 +49,7 @@ export interface NearbySearchParams {
   workingOnly: boolean;
   minCabinets: number;
   q: string | null;
-  status: VenueStatus | 'all';
+  status: VenueStatus | 'all' | null;
   limit: number;
   offset: number;
 }
@@ -149,13 +149,7 @@ function parseQueryString(raw: string | null): string | null {
   return trimmed.slice(0, MAX_QUERY_LENGTH);
 }
 
-function parseStatusParam(raw: string | null): VenueStatus | 'all' {
-  if (!raw) return 'active';
-  const normalized = raw.trim().toLowerCase();
-  return ALLOWED_STATUSES.has(normalized) ? (normalized as VenueStatus | 'all') : 'active';
-}
-
-function parseOptionalBoundsStatus(raw: string | null): ParseResult<VenueStatus | 'all' | null> {
+function parseOptionalVenueStatus(raw: string | null): ParseResult<VenueStatus | 'all' | null> {
   if (raw === null) return { ok: true, data: null };
   const normalized = raw.trim().toLowerCase();
   if (normalized.length === 0) return { ok: true, data: null };
@@ -211,6 +205,11 @@ export function parseNearbySearchParams(
   }
   const offset = clamp(Math.trunc(rawOffset), 0, MAX_OFFSET);
 
+  const statusResult = parseOptionalVenueStatus(params.get('status'));
+  if (!statusResult.ok) {
+    return statusResult;
+  }
+
   const minCabinetsResult = parseMinCabinetsParam(params.get('minCabinets'));
   if (!minCabinetsResult.ok) {
     return minCabinetsResult;
@@ -234,7 +233,7 @@ export function parseNearbySearchParams(
       workingOnly,
       minCabinets: minCabinetsResult.data,
       q: parseQueryString(params.get('q')),
-      status: parseStatusParam(params.get('status')),
+      status: statusResult.data,
       limit,
       offset,
     },
@@ -270,7 +269,7 @@ export function parseBoundsSearchParams(
     return { ok: false, error: 'Longitude bounds are out of supported range.' };
   }
 
-  const statusResult = parseOptionalBoundsStatus(params.get('status'));
+  const statusResult = parseOptionalVenueStatus(params.get('status'));
   if (!statusResult.ok) {
     return statusResult;
   }
