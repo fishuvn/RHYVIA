@@ -1,0 +1,604 @@
+// @vitest-environment jsdom
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import type { RhyviaMapProps } from '@/components/map/RhyviaMap';
+import type { ActiveGameOption, MapVenueItem } from '@/lib/data/venues';
+import type { ClusterMarker } from '@/lib/venues/cluster-engine';
+
+let latestMapProps: RhyviaMapProps | null = null;
+
+vi.mock('@/components/map/RhyviaMap', () => ({
+  RhyviaMap: (props: RhyviaMapProps) => {
+    latestMapProps = props;
+    return (
+      <div data-testid="mock-rhyvia-map" data-selected-marker={props.selectedMarkerId ?? ''}>
+        {props.markers.map((marker: ClusterMarker) => (
+          <button
+            key={marker.id}
+            type="button"
+            data-testid={`marker-${marker.id}`}
+            data-marker-kind={marker.kind}
+            data-badge={marker.badgeLabel}
+            onClick={() => props.onSelectMarker(marker)}
+          >
+            {marker.kind}:{marker.badgeLabel}
+          </button>
+        ))}
+        <button
+          type="button"
+          data-testid="emit-initial-z8"
+          onClick={() =>
+            props.onViewportChange?.({
+              bounds: { minLat: 35.4, minLng: 139.4, maxLat: 35.9, maxLng: 140.0 },
+              zoom: 8,
+              userInitiated: false,
+            })
+          }
+        >
+          Init z8
+        </button>
+        <button
+          type="button"
+          data-testid="emit-initial-z14"
+          onClick={() =>
+            props.onViewportChange?.({
+              bounds: { minLat: 35.65, minLng: 139.69, maxLat: 35.71, maxLng: 139.78 },
+              zoom: 14,
+              userInitiated: false,
+            })
+          }
+        >
+          Init z14
+        </button>
+        <button
+          type="button"
+          data-testid="emit-initial-z15"
+          onClick={() =>
+            props.onViewportChange?.({
+              bounds: { minLat: 10.79, minLng: 106.6, maxLat: 10.81, maxLng: 106.63 },
+              zoom: 15,
+              userInitiated: false,
+            })
+          }
+        >
+          Init z15
+        </button>
+        <button
+          type="button"
+          data-testid="emit-tiny-pan"
+          onClick={() =>
+            props.onViewportChange?.({
+              bounds: { minLat: 35.405, minLng: 139.405, maxLat: 35.905, maxLng: 140.005 },
+              zoom: 8.1,
+              userInitiated: true,
+            })
+          }
+        >
+          Tiny Pan
+        </button>
+        <button
+          type="button"
+          data-testid="emit-big-pan"
+          onClick={() =>
+            props.onViewportChange?.({
+              bounds: { minLat: 34.4, minLng: 135.2, maxLat: 34.9, maxLng: 135.8 },
+              zoom: 8,
+              userInitiated: true,
+            })
+          }
+        >
+          Big Pan
+        </button>
+      </div>
+    );
+  },
+}));
+
+import { MapExplorer } from '@/components/map/MapExplorer';
+
+const GAMES: ActiveGameOption[] = [
+  { slug: 'maimai-dx', name: 'maimai DX', short_name: 'maimai', publisher: 'SEGA', accent_color: '#2563eb' },
+  { slug: 'chunithm', name: 'CHUNITHM', short_name: 'CHUNI', publisher: 'SEGA', accent_color: '#eab308' },
+  { slug: 'sound-voltex', name: 'SOUND VOLTEX', short_name: 'SDVX', publisher: 'Konami', accent_color: '#ec4899' },
+];
+
+const TOKYO_VENUES: MapVenueItem[] = [
+  {
+    id: '00000000-0000-4000-8000-000000000001',
+    slug: 'round1-shibuya',
+    name: 'Round1 Shibuya',
+    address: '1-12-10 Udagawacho',
+    city: 'Tokyo',
+    region: 'Tokyo',
+    country_code: 'JP',
+    lat: 35.6619,
+    lng: 139.6987,
+    status: 'active',
+    is_verified: true,
+    verified_at: '2026-10-15T09:30:00Z',
+    last_inventory_confirmed_at: '2026-11-28T14:20:00Z',
+    total_cabinet_count: 12,
+    inventory_status: 'confirmed',
+    open_reports_count: 0,
+    games: [
+      { slug: 'maimai-dx', name: 'maimai DX', short_name: 'maimai', accent_color: '#2563eb', cabinet_count: 4, working_count: 4 },
+      { slug: 'chunithm', name: 'CHUNITHM', short_name: 'CHUNI', accent_color: '#eab308', cabinet_count: 4, working_count: 4 },
+      { slug: 'sound-voltex', name: 'SOUND VOLTEX', short_name: 'SDVX', accent_color: '#ec4899', cabinet_count: 4, working_count: 4 },
+    ],
+  },
+  {
+    id: '00000000-0000-4000-8000-000000000002',
+    slug: 'gigo-shibuya',
+    name: 'GiGO Shibuya',
+    address: '2-24-12 Dogenzaka',
+    city: 'Tokyo',
+    region: 'Tokyo',
+    country_code: 'JP',
+    lat: 35.6594,
+    lng: 139.7016,
+    status: 'active',
+    is_verified: true,
+    verified_at: '2026-10-12T08:00:00Z',
+    last_inventory_confirmed_at: '2026-11-29T18:45:00Z',
+    total_cabinet_count: 8,
+    inventory_status: 'confirmed',
+    open_reports_count: 1,
+    games: [
+      { slug: 'maimai-dx', name: 'maimai DX', short_name: 'maimai', accent_color: '#2563eb', cabinet_count: 3, working_count: 2 },
+      { slug: 'chunithm', name: 'CHUNITHM', short_name: 'CHUNI', accent_color: '#eab308', cabinet_count: 5, working_count: 5 },
+    ],
+  },
+  {
+    id: '00000000-0000-4000-8000-000000000003',
+    slug: 'hey-akihabara',
+    name: 'Taito HEY Akihabara',
+    address: '1-10-5 Sotokanda',
+    city: 'Tokyo',
+    region: 'Tokyo',
+    country_code: 'JP',
+    lat: 35.6997,
+    lng: 139.7709,
+    status: 'active',
+    is_verified: true,
+    verified_at: '2026-10-01T00:00:00Z',
+    last_inventory_confirmed_at: '2026-11-20T10:00:00Z',
+    total_cabinet_count: 15,
+    inventory_status: 'confirmed',
+    open_reports_count: 0,
+    games: [
+      { slug: 'maimai-dx', name: 'maimai DX', short_name: 'maimai', accent_color: '#2563eb', cabinet_count: 5, working_count: 5 },
+      { slug: 'sound-voltex', name: 'SOUND VOLTEX', short_name: 'SDVX', accent_color: '#ec4899', cabinet_count: 10, working_count: 10 },
+    ],
+  },
+  {
+    id: '00000000-0000-4000-8000-000000000004',
+    slug: 'gigo-akihabara-3',
+    name: 'GiGO Akihabara Building 3',
+    address: '1-11-11 Sotokanda',
+    city: 'Tokyo',
+    region: 'Tokyo',
+    country_code: 'JP',
+    lat: 35.6986,
+    lng: 139.7715,
+    status: 'active',
+    is_verified: true,
+    verified_at: '2026-10-05T00:00:00Z',
+    last_inventory_confirmed_at: '2026-11-21T10:00:00Z',
+    total_cabinet_count: 13,
+    inventory_status: 'confirmed',
+    open_reports_count: 0,
+    games: [
+      { slug: 'chunithm', name: 'CHUNITHM', short_name: 'CHUNI', accent_color: '#eab308', cabinet_count: 13, working_count: 13 },
+    ],
+  },
+];
+
+const DEFAULT_INITIAL_FILTERS = {
+  games: [] as string[],
+  verifiedOnly: false,
+  workingOnly: false,
+  minCabinets: 0,
+  status: null as null,
+  autoNearby: false,
+  query: '',
+  radiusKm: 15,
+};
+
+function makeJsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+}
+
+describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    latestMapProps = null;
+    window.history.replaceState({}, '', '/map');
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+    global.fetch = originalFetch;
+  });
+
+  it('enforces static architecture invariants (no MapLibre point_count clustering, no watchPosition)', () => {
+    const rhyviaMapSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'components/map/RhyviaMap.tsx'),
+      'utf8'
+    );
+    const explorerSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'components/map/MapExplorer.tsx'),
+      'utf8'
+    );
+
+    expect(rhyviaMapSrc).toContain('cluster: false');
+    expect(rhyviaMapSrc).not.toMatch(/['"]point_count(?:_abbreviated)?['"]/);
+    expect(rhyviaMapSrc).not.toContain('getClusterExpansionZoom');
+    expect(explorerSrc).toContain('getCurrentPosition');
+    expect(explorerSrc).not.toMatch(/watchPosition\s*\(/);
+    expect(explorerSrc).not.toMatch(/clearWatch\s*\(/);
+  });
+
+  it('renders cabinet-summed cluster markers (48 cabs / 4 venues), updates totals on game & workingOnly filters, and is input-order invariant', async () => {
+    const reversedVenues = [...TOKYO_VENUES].reverse();
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      makeJsonResponse({
+        venues: reversedVenues,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+    global.fetch = fetchMock;
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+
+    // Single cluster displaying cabinet sum 48 (never venue count 4)
+    const clusterBtn = await screen.findByText('cluster:48');
+    expect(clusterBtn.getAttribute('data-badge')).toBe('48');
+
+    // Clicking cluster opens ClusterPreviewCard with cabinet total separated from venue count
+    fireEvent.click(clusterBtn);
+    const preview = screen.getByRole('region', { name: /cluster preview/i });
+    expect(within(preview).getByText('48 cabinets')).toBeTruthy();
+    expect(within(preview).getByText('4')).toBeTruthy();
+    expect(within(preview).getByText(/venues/i)).toBeTruthy();
+    expect(within(preview).getByRole('button', { name: /zoom into cluster/i })).toBeTruthy();
+
+    // Filter by maimai-dx -> recalculates cluster sum to 12 across 3 venues
+    fireEvent.click(screen.getByRole('button', { name: 'maimai' }));
+    await waitFor(() => {
+      expect(screen.getByText('cluster:12')).toBeTruthy();
+    });
+    expect(screen.getByRole('button', { name: /remove maimai filter/i })).toBeTruthy();
+
+    // Toggle Working only -> maimai-dx drops from 12 to 11 (GiGO has 1 cabinet under high-severity report)
+    fireEvent.click(screen.getByRole('button', { name: /working only/i }));
+    await waitFor(() => {
+      expect(screen.getByText('cluster:11')).toBeTruthy();
+    });
+
+    // Removing filters restores 48
+    fireEvent.click(screen.getByRole('button', { name: /clear all/i }));
+    await waitFor(() => {
+      expect(screen.getByText('cluster:48')).toBeTruthy();
+    });
+  });
+
+  it('distinguishes confirmed, zero_confirmed (0), and unknown (?) inventory and supports colocated venue picker', async () => {
+    const mixedVenues: MapVenueItem[] = [
+      {
+        ...TOKYO_VENUES[0],
+        id: 'coloc-1',
+        slug: 'aeon-3f',
+        name: 'AEON Arcade 3F',
+        lat: 10.8012,
+        lng: 106.6174,
+        total_cabinet_count: 6,
+        inventory_status: 'confirmed',
+        games: [
+          { slug: 'maimai-dx', name: 'maimai DX', short_name: 'maimai', accent_color: '#2563eb', cabinet_count: 6, working_count: 6 },
+        ],
+      },
+      {
+        ...TOKYO_VENUES[1],
+        id: 'coloc-2',
+        slug: 'aeon-4f',
+        name: 'AEON Arcade 4F',
+        lat: 10.80125,
+        lng: 106.61744,
+        is_verified: false,
+        verified_at: null,
+        last_inventory_confirmed_at: null,
+        total_cabinet_count: 0,
+        inventory_status: 'unknown',
+        open_reports_count: 0,
+        games: [],
+      },
+      {
+        ...TOKYO_VENUES[2],
+        id: 'solo-zero',
+        slug: 'verified-zero-arcade',
+        name: 'Verified Zero Arcade',
+        lat: 10.808,
+        lng: 106.625,
+        is_verified: true,
+        verified_at: '2026-11-01T00:00:00Z',
+        last_inventory_confirmed_at: null,
+        total_cabinet_count: 0,
+        inventory_status: 'zero_confirmed',
+        open_reports_count: 0,
+        games: [],
+      },
+    ];
+
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: mixedVenues,
+        configured: true,
+        meta: { count: 3, totalInBounds: 3, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z15'));
+
+    // At z15: AEON 3F + 4F stay a colocated cluster (badge 6, 1 unknown), Verified Zero is solo marker (badge 0)
+    const colocClusterBtn = await screen.findByText('cluster:6');
+    expect(screen.getByText('venue:0')).toBeTruthy();
+
+    // Open colocated cluster picker
+    fireEvent.click(colocClusterBtn);
+    const clusterPreview = screen.getByRole('region', { name: /cluster preview/i });
+    expect(within(clusterPreview).getByText('Co-located venues')).toBeTruthy();
+    expect(within(clusterPreview).getByText('?')).toBeTruthy();
+
+    // Pick the unknown-inventory member venue -> opens VenuePreviewCard showing '?' (never '0')
+    fireEvent.click(within(clusterPreview).getByRole('button', { name: /aeon arcade 4f/i }));
+    const venuePreview = screen.getByRole('region', { name: /venue preview: aeon arcade 4f/i });
+    expect(within(venuePreview).getByLabelText('Cabinet count: ?')).toBeTruthy();
+    expect(within(venuePreview).getByText('Inventory unconfirmed')).toBeTruthy();
+  });
+
+  it('synchronizes map/list selection, shows distinct freshness timestamps, and loads public GET /api/venues/[slug] details', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/venues/bounds')) {
+        return makeJsonResponse({
+          venues: [TOKYO_VENUES[0]],
+          configured: true,
+          meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+        });
+      }
+      if (url === '/api/venues/round1-shibuya') {
+        return makeJsonResponse({
+          venue: {
+            id: TOKYO_VENUES[0].id,
+            slug: 'round1-shibuya',
+            name: 'Round1 Shibuya',
+            address: '1-12-10 Udagawacho',
+            city: 'Tokyo',
+            region: 'Tokyo',
+            country_code: 'JP',
+            lat: 35.6619,
+            lng: 139.6987,
+            hours_text: 'Daily 10:00-23:50',
+            website_url: null,
+            notes: null,
+            status: 'active',
+            is_verified: true,
+            verified_at: '2026-10-15T09:30:00Z',
+            last_inventory_confirmed_at: '2026-11-28T14:20:00Z',
+            total_cabinet_count: 12,
+            working_cabinet_count: 12,
+            inventory_status: 'confirmed',
+            open_reports_count: 0,
+            open_high_severity_reports_count: 0,
+            updated_at: '2026-11-28T14:20:00Z',
+          },
+          games: TOKYO_VENUES[0].games,
+          cabinets: [
+            {
+              id: 'cab-1',
+              label: 'maimai DX #1',
+              version_edition: 'PRiSM',
+              payment_type: 'both',
+              price_amount: 100,
+              price_currency: 'JPY',
+              condition: 'working',
+              condition_note: null,
+              last_confirmed_at: '2026-11-28T14:20:00Z',
+              open_reports_count: 0,
+              has_high_severity_report: false,
+              is_working: true,
+              game: { slug: 'maimai-dx', name: 'maimai DX', short_name: 'maimai', publisher: 'SEGA', accent_color: '#2563eb' },
+            },
+          ],
+          photos: [],
+        });
+      }
+      return makeJsonResponse({ error: 'Not found' }, 404);
+    });
+    global.fetch = fetchMock;
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    await screen.findByText('venue:12');
+
+    // Click "Focus on map" in synchronized list
+    fireEvent.click(screen.getByRole('button', { name: /focus on map/i }));
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[0].id}`);
+
+    const preview = screen.getByRole('region', { name: /venue preview: round1 shibuya/i });
+    expect(within(preview).getByText('Moderator verified')).toBeTruthy();
+    expect(within(preview).getByText('Inventory confirmed')).toBeTruthy();
+    expect(within(preview).getByRole('link', { name: /open full venue page/i }).getAttribute('href')).toBe(
+      '/venues/round1-shibuya'
+    );
+
+    // Expand quick cabinet details -> fetches GET /api/venues/round1-shibuya
+    fireEvent.click(within(preview).getByRole('button', { name: /quick cabinet & hours details/i }));
+    await waitFor(() => {
+      expect(within(preview).getByText(/Daily 10:00-23:50/)).toBeTruthy();
+      expect(within(preview).getByText(/maimai DX #1/)).toBeTruthy();
+    });
+  });
+
+  it('implements Search This Area threshold, one-shot Locate Me, and cancels obsolete requests', async () => {
+    const abortSignals: AbortSignal[] = [];
+    const fetchMock = vi.fn().mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.signal) abortSignals.push(init.signal);
+      return makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      });
+    });
+    global.fetch = fetchMock;
+
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      success({
+        coords: {
+          latitude: 35.661,
+          longitude: 139.699,
+          accuracy: 25,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    // Tiny pan does NOT show "Search this area" or refetch
+    fireEvent.click(screen.getByTestId('emit-tiny-pan'));
+    expect(screen.queryByRole('button', { name: /search this area/i })).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Meaningful pan shows "Search this area" without auto-fetching until clicked
+    fireEvent.click(screen.getByTestId('emit-big-pan'));
+    const searchAreaBtn = screen.getByRole('button', { name: /search this area/i });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(searchAreaBtn);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // One-shot Locate Me calls getCurrentPosition and queries /api/venues/nearby
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(getCurrentPosition).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      const lastUrl = String(fetchMock.mock.calls.at(-1)?.[0] ?? '');
+      expect(lastUrl).toContain('/api/venues/nearby');
+    });
+    expect(abortSignals.length).toBeGreaterThanOrEqual(2);
+    expect(abortSignals[0].aborted).toBe(true);
+  });
+
+  it('surfaces 429 rate limits, network errors with stale-data preservation, truncated bounds, and unconfigured states clearly', async () => {
+    let callNum = 0;
+    global.fetch = vi.fn().mockImplementation(async () => {
+      callNum += 1;
+      if (callNum === 1) {
+        return makeJsonResponse({
+          venues: TOKYO_VENUES,
+          configured: true,
+          meta: { count: 4, totalInBounds: 620, truncated: true, limit: 500 },
+        });
+      }
+      if (callNum === 2) {
+        return makeJsonResponse(
+          { error: 'Rate limit exceeded.' },
+          429,
+          { 'Retry-After': '18' }
+        );
+      }
+      throw new Error('Offline');
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+
+    // Truncated banner appears
+    await screen.findByText(/zoom in to load all results/i);
+    expect(screen.getByText('620')).toBeTruthy();
+
+    // Refresh triggers 429 -> shows 429 banner AND preserves prior results marked Stale data
+    fireEvent.click(screen.getByRole('button', { name: /refresh venues/i }));
+    await screen.findByText(/too many venue requests \(429\)/i);
+    expect(screen.getByText(/wait 18s/i)).toBeTruthy();
+    expect(screen.getByText(/stale data/i)).toBeTruthy();
+    expect(screen.getByText('Round1 Shibuya')).toBeTruthy();
+
+    // Next refresh triggers network failure -> shows error banner & preserves stale results
+    fireEvent.click(screen.getByRole('button', { name: /refresh venues/i }));
+    await screen.findByText(/network error while loading arcades/i);
+    expect(screen.getByText(/stale data/i)).toBeTruthy();
+
+    cleanup();
+
+    // Unconfigured backend shows clear message without calling fetch
+    const unconfFetch = vi.fn();
+    global.fetch = unconfFetch;
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={false}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+    expect(screen.getByText(/database connection not configured yet/i)).toBeTruthy();
+    expect(unconfFetch).not.toHaveBeenCalled();
+  });
+});

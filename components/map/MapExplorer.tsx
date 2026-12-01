@@ -8,8 +8,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Crosshair,
   Filter,
+  HelpCircle,
+  Layers,
   List,
   Loader2,
   LocateFixed,
@@ -17,26 +20,50 @@ import {
   MapPin,
   Navigation,
   Plus,
+  RefreshCw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
 import {
   RhyviaMap,
   type MapFlyToTarget,
+  type MapViewportSnapshot,
   type UserGpsLocation,
 } from '@/components/map/RhyviaMap';
+import { VenuePreviewCard } from '@/components/map/VenuePreviewCard';
+import { ClusterPreviewCard } from '@/components/map/ClusterPreviewCard';
 import { Badge } from '@/components/ui/Badge';
 import { Button, buttonLinkClasses } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import type { ActiveGameOption, MapVenueItem } from '@/lib/data/venues';
 import { haversineDistanceKm, type ViewportBounds } from '@/lib/geo/bounds';
+import type { VenueStatus } from '@/lib/types/database';
+import {
+  clusterVenues,
+  computeEffectiveCabinetCount,
+  formatCabinetBadge,
+  quantizeZoom,
+  type ClusterFilterOptions,
+  type ClusterMarker,
+  type GroupClusterMarker,
+} from '@/lib/venues/cluster-engine';
+import {
+  computeClusterZoomPlan,
+  describeInventoryStatus,
+  formatDistanceCompact,
+  formatFreshnessTimestamp,
+  hasMeaningfulBoundsShift,
+} from '@/lib/venues/map-discovery';
 import { cn, countryCodeToName } from '@/lib/utils';
 
 export interface MapExplorerInitialFilters {
   games: string[];
   verifiedOnly: boolean;
   workingOnly: boolean;
+  minCabinets?: number;
+  status?: VenueStatus | 'all' | null;
   autoNearby: boolean;
   query: string;
   radiusKm: number;
@@ -56,14 +83,23 @@ interface GeocodeSuggestion {
   countryCode?: string;
 }
 
-const RADIUS_OPTIONS = [5, 15, 50, 100] as const;
-
-function formatDistance(km: number): string {
-  if (km < 1) {
-    return `${Math.round(km * 1000)} m`;
-  }
-  return `${km < 10 ? km.toFixed(1) : Math.round(km)} km`;
+interface VenueFetchErrorState {
+  kind: 'rate_limited' | 'network';
+  message: string;
+  retryAfterSec: number | null;
 }
+
+const RADIUS_OPTIONS = [5, 15, 50, 100] as const;
+const MIN_CABINET_OPTIONS = [0, 2, 5, 10] as const;
+const STATUS_FILTER_OPTIONS: ReadonlyArray<{
+  value: VenueStatus | 'all' | null;
+  label: string;
+}> = [
+  { value: null, label: 'Open & temp closed' },
+  { value: 'active', label: 'Active only' },
+  { value: 'temporarily_closed', label: 'Temporarily closed' },
+  { value: 'all', label: 'Include closed' },
+];
 
 function geolocationErrorMessage(error: GeolocationPositionError): string {
   switch (error.code) {
@@ -74,7 +110,7 @@ function geolocationErrorMessage(error: GeolocationPositionError): string {
     case error.TIMEOUT:
       return 'Location request timed out. Try again or search by city above.';
     default:
-      return 'Unable to read GPS coordinates right now.';
+      return 'Unable to read your location right now.';
   }
 }
 
@@ -86,6 +122,10 @@ export function MapExplorer({
   const [selectedGames, setSelectedGames] = useState<string[]>(initialFilters.games);
   const [verifiedOnly, setVerifiedOnly] = useState<boolean>(initialFilters.verifiedOnly);
   const [workingOnly, setWorkingOnly] = useState<boolean>(initialFilters.workingOnly);
+  const [minCabinets, setMinCabinets] = useState<number>(initialFilters.minCabinets ?? 0);
+  const [statusFilter, setStatusFilter] = useState<VenueStatus | 'all' | null>(
+    initialFilters.status ?? null
+  );
   const [radiusKm, setRadiusKm] = useState<number>(initialFilters.radiusKm);
   const [keywordFilter, setKeywordFilter] = useState<string>(initialFilters.query);
 
@@ -98,23 +138,39 @@ export function MapExplorer({
   const [highlightedIndex, setHighlightedIndex] = useState<number>(-1);
   const [activePlaceLabel, setActivePlaceLabel] = useState<string | null>(null);
 
-  // Live GPS state (transient client-only state; coordinates are never persisted)
-  const [gpsStatus, setGpsStatus] = useState<'idle' | 'locating' | 'active' | 'error'>('idle');
-  const [gpsError, setGpsError] = useState<string | null>(null);
-  const [userLocation, setUserLocation] = useState<UserGpsLocation | null>(null);
-  // Quantized query origin updated only when user moves >= 100m to prevent jitter refetches
-  const [nearbyQueryOrigin, setNearbyQueryOrigin] = useState<{ lat: number; lng: number } | null>(
-    null
+  // One-shot foreground location state (no continuous background tracking)
+  const [locationStatus, setLocationStatus] = useState<'idle' | 'locating' | 'ready' | 'error'>(
+    'idle'
   );
-  const watchIdRef = useRef<number | null>(null);
-  const hasCenteredOnFirstGpsFixRef = useRef(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [userLocation, setUserLocation] = useState<UserGpsLocation | null>(null);
+  const [searchMode, setSearchMode] = useState<'bounds' | 'nearby'>('bounds');
 
-  // Map & venue query state
-  const [bounds, setBounds] = useState<ViewportBounds | null>(null);
+  // Viewport & search-area state
+  const [liveViewport, setLiveViewport] = useState<{
+    bounds: ViewportBounds;
+    zoom: number;
+  } | null>(null);
+  const [searchedViewport, setSearchedViewport] = useState<{
+    bounds: ViewportBounds;
+    zoom: number;
+  } | null>(null);
+  const [areaDirty, setAreaDirty] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  // Venue dataset, truncation, freshness & error states
   const [venues, setVenues] = useState<MapVenueItem[]>([]);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [lastFetchedAt, setLastFetchedAt] = useState<string | null>(null);
+  const [isStaleData, setIsStaleData] = useState(false);
+  const [totalInBounds, setTotalInBounds] = useState<number | null>(null);
+  const [truncated, setTruncated] = useState(false);
   const [venuesLoading, setVenuesLoading] = useState(false);
-  const [venuesError, setVenuesError] = useState<string | null>(null);
+  const [venuesError, setVenuesError] = useState<VenueFetchErrorState | null>(null);
+
+  // Synchronized map + list + preview selection
   const [selectedVenueId, setSelectedVenueId] = useState<string | null>(null);
+  const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
   const [flyToTarget, setFlyToTarget] = useState<MapFlyToTarget | null>(null);
 
   // Responsive drawer & game chip expansion (show map first on mobile)
@@ -122,66 +178,117 @@ export function MapExplorer({
   const [showAllGames, setShowAllGames] = useState(false);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchedViewportRef = useRef<{ bounds: ViewportBounds; zoom: number } | null>(null);
+  const searchModeRef = useRef<'bounds' | 'nearby'>(searchMode);
+  const venuesRef = useRef<MapVenueItem[]>(venues);
 
-  const isNearbyMode = gpsStatus === 'active' && userLocation !== null;
+  useEffect(() => {
+    searchedViewportRef.current = searchedViewport;
+  }, [searchedViewport]);
 
-  const triggerFlyTo = useCallback((lat: number, lng: number, zoom?: number) => {
-    setFlyToTarget({
-      lat,
-      lng,
-      zoom,
-      nonce: Date.now() + Math.random(),
-    });
-  }, []);
+  useEffect(() => {
+    searchModeRef.current = searchMode;
+  }, [searchMode]);
 
-  // Stop active GPS watcher
-  const stopLiveGps = useCallback(() => {
-    if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
+  useEffect(() => {
+    venuesRef.current = venues;
+  }, [venues]);
+
+  const isNearbyMode = searchMode === 'nearby' && userLocation !== null;
+
+  const gameNameBySlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of games) {
+      map.set(g.slug.toLowerCase(), g.short_name || g.name);
     }
-    hasCenteredOnFirstGpsFixRef.current = false;
-    setUserLocation(null);
-    setNearbyQueryOrigin(null);
-    setGpsStatus('idle');
-    setGpsError(null);
+    return map;
+  }, [games]);
+
+  const activeGameNames = useMemo(
+    () => selectedGames.map((slug) => gameNameBySlug.get(slug.toLowerCase()) ?? slug),
+    [selectedGames, gameNameBySlug]
+  );
+
+  const triggerFlyTo = useCallback(
+    (lat: number, lng: number, zoom?: number, bounds?: MapFlyToTarget['bounds']) => {
+      setFlyToTarget({
+        lat,
+        lng,
+        zoom,
+        bounds,
+        nonce: Date.now() + Math.random(),
+      });
+    },
+    []
+  );
+
+  // Handle debounced map viewport updates: auto-load initial viewport or programmatic jumps,
+  // prompt "Search this area" after meaningful manual pans without firing redundant requests.
+  const handleViewportChange = useCallback((snapshot: MapViewportSnapshot) => {
+    setLiveViewport({ bounds: snapshot.bounds, zoom: snapshot.zoom });
+
+    const prevSearched = searchedViewportRef.current;
+    if (!prevSearched) {
+      setSearchedViewport({ bounds: snapshot.bounds, zoom: snapshot.zoom });
+      setAreaDirty(false);
+      return;
+    }
+
+    if (!snapshot.userInitiated) {
+      // Programmatic jump (place search, cluster zoom) — update bounds if in bounds mode
+      if (searchModeRef.current === 'bounds') {
+        setSearchedViewport({ bounds: snapshot.bounds, zoom: snapshot.zoom });
+        setAreaDirty(false);
+      }
+      return;
+    }
+
+    // Manual pan/zoom past threshold -> surface "Search this area" button cleanly
+    if (
+      hasMeaningfulBoundsShift(
+        prevSearched.bounds,
+        snapshot.bounds,
+        prevSearched.zoom,
+        snapshot.zoom
+      )
+    ) {
+      setAreaDirty(true);
+    }
   }, []);
 
-  // Start live GPS via navigator.geolocation.watchPosition
-  const startLiveGps = useCallback(() => {
+  // Commit current map viewport as the searched area
+  const handleSearchThisArea = useCallback(() => {
+    if (!liveViewport) return;
+    setSearchMode('bounds');
+    setSearchedViewport({ bounds: liveViewport.bounds, zoom: liveViewport.zoom });
+    setAreaDirty(false);
+    setSelectedClusterId(null);
+    setRefreshNonce((n) => n + 1);
+  }, [liveViewport]);
+
+  // One-shot foreground Locate Me via navigator.geolocation.getCurrentPosition
+  const locateMeOnce = useCallback(() => {
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
-      setUserLocation(null);
-      setNearbyQueryOrigin(null);
-      hasCenteredOnFirstGpsFixRef.current = false;
-      setGpsStatus('error');
-      setGpsError(
-        'Live GPS requires HTTPS (or localhost). Search by city above while testing on a local network.'
+      setLocationStatus('error');
+      setLocationError(
+        'Location requires HTTPS (or localhost). Search by city above while testing on a local network.'
       );
       setMobilePanelOpen(true);
       return;
     }
 
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setUserLocation(null);
-      setNearbyQueryOrigin(null);
-      hasCenteredOnFirstGpsFixRef.current = false;
-      setGpsStatus('error');
-      setGpsError('Geolocation is not supported in this browser. Search by city instead.');
+      setLocationStatus('error');
+      setLocationError('Geolocation is not supported in this browser. Search by city instead.');
       setMobilePanelOpen(true);
       return;
     }
 
-    if (watchIdRef.current !== null) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
-    }
-
-    setGpsStatus('locating');
-    setGpsError(null);
+    setLocationStatus('locating');
+    setLocationError(null);
     setActivePlaceLabel(null);
-    hasCenteredOnFirstGpsFixRef.current = false;
 
-    watchIdRef.current = navigator.geolocation.watchPosition(
+    navigator.geolocation.getCurrentPosition(
       (position) => {
         const lat = position.coords.latitude;
         const lng = position.coords.longitude;
@@ -189,63 +296,67 @@ export function MapExplorer({
           ? Math.round(position.coords.accuracy)
           : null;
 
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+          setLocationStatus('error');
+          setLocationError('Received invalid location coordinates.');
+          return;
+        }
 
         setUserLocation({ lat, lng, accuracyMeters });
-        setNearbyQueryOrigin((prev) => {
-          if (!prev) return { lat, lng };
-          return haversineDistanceKm(prev, { lat, lng }) >= 0.1 ? { lat, lng } : prev;
-        });
-        setGpsStatus('active');
-        setGpsError(null);
+        setLocationStatus('ready');
+        setLocationError(null);
+        setSearchMode('nearby');
+        setAreaDirty(false);
+        setSelectedClusterId(null);
 
-        if (!hasCenteredOnFirstGpsFixRef.current) {
-          hasCenteredOnFirstGpsFixRef.current = true;
-          const zoomForRadius = radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
-          triggerFlyTo(lat, lng, zoomForRadius);
-        }
+        const zoomForRadius =
+          radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
+        triggerFlyTo(lat, lng, zoomForRadius);
       },
       (error) => {
-        if (watchIdRef.current !== null) {
-          navigator.geolocation.clearWatch(watchIdRef.current);
-          watchIdRef.current = null;
-        }
-        setUserLocation(null);
-        setNearbyQueryOrigin(null);
-        hasCenteredOnFirstGpsFixRef.current = false;
-        setGpsStatus('error');
-        setGpsError(geolocationErrorMessage(error));
+        setLocationStatus('error');
+        setLocationError(geolocationErrorMessage(error));
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 15000,
-        timeout: 12000,
+        maximumAge: 30_000,
+        timeout: 12_000,
       }
     );
   }, [radiusKm, triggerFlyTo]);
 
-  // Auto-trigger live GPS when arriving with ?nearby=1, and clean up watcher on unmount
-  useEffect(() => {
-    let startTimer: ReturnType<typeof setTimeout> | null = null;
-    if (initialFilters.autoNearby) {
-      startTimer = setTimeout(() => {
-        startLiveGps();
-      }, 0);
+  const handleReturnToUserLocation = useCallback(() => {
+    if (!userLocation) {
+      locateMeOnce();
+      return;
     }
-    return () => {
-      if (startTimer !== null) {
-        clearTimeout(startTimer);
-      }
-      if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-        watchIdRef.current = null;
-      }
-    };
+    setSearchMode('nearby');
+    setAreaDirty(false);
+    const zoomForRadius =
+      radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
+    triggerFlyTo(userLocation.lat, userLocation.lng, zoomForRadius);
+  }, [userLocation, locateMeOnce, radiusKm, triggerFlyTo]);
+
+  const handleClearNearbyMode = useCallback(() => {
+    setSearchMode('bounds');
+    if (liveViewport) {
+      setSearchedViewport({ bounds: liveViewport.bounds, zoom: liveViewport.zoom });
+      setAreaDirty(false);
+    }
+  }, [liveViewport]);
+
+  // Auto-trigger one-shot Locate Me when arriving with ?nearby=1
+  useEffect(() => {
+    if (!initialFilters.autoNearby) return;
+    const timer = setTimeout(() => {
+      locateMeOnce();
+    }, 0);
+    return () => clearTimeout(timer);
     // Run only on initial mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync key filters (games, verified, working) to URL query string cleanly
+  // Sync key filters to URL query string cleanly
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
@@ -270,6 +381,18 @@ export function MapExplorer({
       url.searchParams.delete('workingOnly');
     }
 
+    if (minCabinets > 0) {
+      url.searchParams.set('minCabinets', String(minCabinets));
+    } else {
+      url.searchParams.delete('minCabinets');
+    }
+
+    if (statusFilter) {
+      url.searchParams.set('status', statusFilter);
+    } else {
+      url.searchParams.delete('status');
+    }
+
     if (keywordFilter.trim().length > 0) {
       url.searchParams.set('q', keywordFilter.trim());
     } else {
@@ -281,7 +404,7 @@ export function MapExplorer({
     if (nextPath !== currentPath) {
       window.history.replaceState(window.history.state, '', nextPath);
     }
-  }, [selectedGames, verifiedOnly, workingOnly, keywordFilter]);
+  }, [selectedGames, verifiedOnly, workingOnly, minCabinets, statusFilter, keywordFilter]);
 
   // Close autocomplete dropdown on outside click
   useEffect(() => {
@@ -297,7 +420,7 @@ export function MapExplorer({
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, []);
 
-  // Debounced geocode autocomplete via /api/geocode (only when dropdown is open)
+  // Debounced geocode autocomplete via /api/geocode
   useEffect(() => {
     const trimmed = searchInput.trim();
     if (trimmed.length < 2 || !suggestionsOpen) {
@@ -346,7 +469,7 @@ export function MapExplorer({
     };
   }, [searchInput, suggestionsOpen]);
 
-  // Build stable fetch endpoint so panning in nearby mode or <100m GPS jitter never triggers redundant refetches
+  // Build authoritative M3.2 API query URL
   const venuesEndpoint = useMemo(() => {
     if (!supabaseConfigured) return null;
 
@@ -354,35 +477,38 @@ export function MapExplorer({
     if (selectedGames.length > 0) qs.set('games', selectedGames.join(','));
     if (verifiedOnly) qs.set('verifiedOnly', 'true');
     if (workingOnly) qs.set('workingOnly', 'true');
+    if (minCabinets > 0) qs.set('minCabinets', String(minCabinets));
+    if (statusFilter) qs.set('status', statusFilter);
     if (keywordFilter.trim().length > 0) qs.set('q', keywordFilter.trim());
 
-    if (isNearbyMode) {
-      if (!nearbyQueryOrigin) return null;
-      qs.set('lat', String(nearbyQueryOrigin.lat));
-      qs.set('lng', String(nearbyQueryOrigin.lng));
+    if (isNearbyMode && userLocation) {
+      qs.set('lat', String(userLocation.lat));
+      qs.set('lng', String(userLocation.lng));
       qs.set('radiusKm', String(radiusKm));
       return `/api/venues/nearby?${qs.toString()}`;
     }
 
-    if (!bounds) return null;
-    qs.set('minLat', String(bounds.minLat));
-    qs.set('minLng', String(bounds.minLng));
-    qs.set('maxLat', String(bounds.maxLat));
-    qs.set('maxLng', String(bounds.maxLng));
+    if (!searchedViewport) return null;
+    qs.set('minLat', String(searchedViewport.bounds.minLat));
+    qs.set('minLng', String(searchedViewport.bounds.minLng));
+    qs.set('maxLat', String(searchedViewport.bounds.maxLat));
+    qs.set('maxLng', String(searchedViewport.bounds.maxLng));
     return `/api/venues/bounds?${qs.toString()}`;
   }, [
     supabaseConfigured,
     isNearbyMode,
-    nearbyQueryOrigin,
+    userLocation,
     radiusKm,
-    bounds,
+    searchedViewport,
     selectedGames,
     verifiedOnly,
     workingOnly,
+    minCabinets,
+    statusFilter,
     keywordFilter,
   ]);
 
-  // Fetch venues (either nearby via PostGIS ST_DWithin or viewport bounds)
+  // Fetch venues with AbortController cancellation + explicit 429, network, stale, and truncation states
   useEffect(() => {
     if (!supabaseConfigured || !venuesEndpoint) {
       return;
@@ -399,23 +525,73 @@ export function MapExplorer({
         const res = await fetch(endpoint, { signal: controller.signal });
         if (controller.signal.aborted) return;
 
+        if (res.status === 429) {
+          const retryRaw = res.headers.get('Retry-After');
+          const retryAfterSec =
+            retryRaw && Number.isFinite(Number(retryRaw)) ? Number(retryRaw) : null;
+          setVenuesError({
+            kind: 'rate_limited',
+            retryAfterSec,
+            message: retryAfterSec
+              ? `Rate limit reached. Please wait ${retryAfterSec}s before refreshing.`
+              : 'Rate limit reached. Please wait a moment before refreshing.',
+          });
+          if (venuesRef.current.length > 0) {
+            setIsStaleData(true);
+          }
+          return;
+        }
+
         const body = (await res.json()) as {
           venues?: MapVenueItem[];
+          configured?: boolean;
           error?: string;
+          meta?: {
+            count?: number;
+            totalInBounds?: number;
+            truncated?: boolean;
+          };
         };
         if (controller.signal.aborted) return;
 
         if (!res.ok) {
-          setVenuesError(body.error ?? 'Failed to load arcades.');
+          setVenuesError({
+            kind: 'network',
+            retryAfterSec: null,
+            message: body.error ?? 'Failed to load arcades. Please try again.',
+          });
+          if (venuesRef.current.length > 0) {
+            setIsStaleData(true);
+          }
           return;
         }
 
-        setVenues(Array.isArray(body.venues) ? body.venues : []);
+        const nextVenues = Array.isArray(body.venues) ? body.venues : [];
+        setVenues(nextVenues);
+        setHasLoadedOnce(true);
+        setLastFetchedAt(new Date().toISOString());
+        setIsStaleData(false);
+        setVenuesError(null);
+
+        if (typeof body.meta?.totalInBounds === 'number') {
+          setTotalInBounds(body.meta.totalInBounds);
+          setTruncated(Boolean(body.meta.truncated));
+        } else {
+          setTotalInBounds(null);
+          setTruncated(false);
+        }
       } catch (error) {
         if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
           return;
         }
-        setVenuesError('Could not load arcades. Please try again.');
+        setVenuesError({
+          kind: 'network',
+          retryAfterSec: null,
+          message: 'Network error while loading arcades. Check your connection and retry.',
+        });
+        if (venuesRef.current.length > 0) {
+          setIsStaleData(true);
+        }
       } finally {
         if (!controller.signal.aborted) {
           setVenuesLoading(false);
@@ -425,27 +601,49 @@ export function MapExplorer({
 
     void loadVenues();
     return () => controller.abort();
-  }, [supabaseConfigured, venuesEndpoint]);
+  }, [supabaseConfigured, venuesEndpoint, refreshNonce]);
 
+  const activeClusterFilter = useMemo<ClusterFilterOptions>(
+    () => ({
+      gameSlugs: selectedGames,
+      workingOnly,
+      verifiedOnly,
+      minCabinets,
+      status: statusFilter,
+    }),
+    [selectedGames, workingOnly, verifiedOnly, minCabinets, statusFilter]
+  );
+
+  // Attach distance ONLY when userLocation is available, and filter/sort list consistently
   const sortedVenues = useMemo(() => {
-    const list = venues.map((venue) => {
-      if (typeof venue.distance_km === 'number' && Number.isFinite(venue.distance_km)) {
+    const qualifying = venues
+      .filter((venue) => computeEffectiveCabinetCount(venue, activeClusterFilter).included)
+      .map((venue) => {
+        if (!userLocation) {
+          if (typeof venue.distance_km === 'number') {
+            const { distance_km: _ignored, ...rest } = venue;
+            void _ignored;
+            return rest as MapVenueItem;
+          }
+          return venue;
+        }
+        if (typeof venue.distance_km === 'number' && Number.isFinite(venue.distance_km)) {
+          return venue;
+        }
+        if (Number.isFinite(venue.lat) && Number.isFinite(venue.lng)) {
+          return {
+            ...venue,
+            distance_km: haversineDistanceKm(userLocation, {
+              lat: venue.lat,
+              lng: venue.lng,
+            }),
+          };
+        }
         return venue;
-      }
-      if (userLocation && Number.isFinite(venue.lat) && Number.isFinite(venue.lng)) {
-        return {
-          ...venue,
-          distance_km: haversineDistanceKm(userLocation, {
-            lat: venue.lat,
-            lng: venue.lng,
-          }),
-        };
-      }
-      return venue;
-    });
+      });
 
-    if (isNearbyMode || userLocation) {
-      return [...list].sort((a, b) => {
+    if (userLocation) {
+      return [...qualifying].sort((a, b) => {
         const da = a.distance_km ?? Number.POSITIVE_INFINITY;
         const db = b.distance_km ?? Number.POSITIVE_INFINITY;
         if (da !== db) return da - db;
@@ -453,8 +651,84 @@ export function MapExplorer({
       });
     }
 
+    return qualifying;
+  }, [venues, activeClusterFilter, userLocation]);
+
+  // Authoritative M3.2 CabinetClusterEngine execution (quantized to 0.5 zoom increments)
+  const effectiveZoom = quantizeZoom(liveViewport?.zoom ?? 2.1);
+
+  const clusterOutput = useMemo(
+    () =>
+      clusterVenues({
+        venues: sortedVenues,
+        zoom: effectiveZoom,
+        filter: activeClusterFilter,
+        totalInBounds,
+        truncated,
+      }),
+    [sortedVenues, effectiveZoom, activeClusterFilter, totalInBounds, truncated]
+  );
+
+  const venuesById = useMemo(() => {
+    const map = new Map<string, MapVenueItem>();
+    for (const v of sortedVenues) {
+      map.set(v.id, v);
+    }
+    return map;
+  }, [sortedVenues]);
+
+  const selectedVenue = useMemo(
+    () => (selectedVenueId ? venuesById.get(selectedVenueId) ?? null : null),
+    [selectedVenueId, venuesById]
+  );
+
+  const selectedCluster = useMemo<GroupClusterMarker | null>(() => {
+    if (!selectedClusterId) return null;
+    const found = clusterOutput.markers.find(
+      (m): m is GroupClusterMarker => m.kind === 'cluster' && m.id === selectedClusterId
+    );
+    return found ?? null;
+  }, [selectedClusterId, clusterOutput.markers]);
+
+  const selectedClusterMembers = useMemo(() => {
+    if (!selectedCluster) return [];
+    const list: MapVenueItem[] = [];
+    for (const id of selectedCluster.memberVenueIds) {
+      const v = venuesById.get(id);
+      if (v) list.push(v);
+    }
     return list;
-  }, [venues, isNearbyMode, userLocation]);
+  }, [selectedCluster, venuesById]);
+
+  const selectedMarkerId = useMemo(() => {
+    if (selectedVenueId) return `venue:${selectedVenueId}`;
+    if (selectedCluster) return selectedCluster.id;
+    return null;
+  }, [selectedVenueId, selectedCluster]);
+
+  const handleSelectMarker = useCallback((marker: ClusterMarker | null) => {
+    if (!marker) {
+      setSelectedVenueId(null);
+      setSelectedClusterId(null);
+      return;
+    }
+    if (marker.kind === 'cluster') {
+      setSelectedVenueId(null);
+      setSelectedClusterId(marker.id);
+    } else {
+      setSelectedClusterId(null);
+      setSelectedVenueId(marker.venueId);
+    }
+  }, []);
+
+  const handleZoomIntoCluster = useCallback(
+    (cluster: GroupClusterMarker) => {
+      const plan = computeClusterZoomPlan(cluster, liveViewport?.zoom ?? 10);
+      setSelectedClusterId(null);
+      triggerFlyTo(plan.lat, plan.lng, plan.zoom, plan.bounds);
+    },
+    [liveViewport?.zoom, triggerFlyTo]
+  );
 
   const toggleGame = (slug: string) => {
     setSelectedGames((prev) =>
@@ -463,14 +737,12 @@ export function MapExplorer({
   };
 
   const handleSelectSuggestion = (place: GeocodeSuggestion) => {
-    // Switching to an explicit place jump exits active GPS nearby lock so viewport matches the place
-    if (isNearbyMode) {
-      stopLiveGps();
-    }
+    setSearchMode('bounds');
     setSearchInput(place.label);
     setActivePlaceLabel(place.label);
     setKeywordFilter('');
     setSuggestionsOpen(false);
+    setSelectedClusterId(null);
     triggerFlyTo(place.lat, place.lng, 12);
   };
 
@@ -491,23 +763,38 @@ export function MapExplorer({
     setSelectedGames([]);
     setVerifiedOnly(false);
     setWorkingOnly(false);
+    setMinCabinets(0);
+    setStatusFilter(null);
     setKeywordFilter('');
     setSearchInput('');
     setActivePlaceLabel(null);
   };
 
   const handleSelectVenueFromList = (venue: MapVenueItem) => {
+    setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
-    triggerFlyTo(venue.lat, venue.lng, 14);
+    triggerFlyTo(venue.lat, venue.lng, Math.max(liveViewport?.zoom ?? 14, 14));
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setMobilePanelOpen(false);
     }
   };
 
+  const handleSelectVenueFromCluster = (venue: MapVenueItem) => {
+    setSelectedClusterId(null);
+    setSelectedVenueId(venue.id);
+    triggerFlyTo(venue.lat, venue.lng, Math.max(liveViewport?.zoom ?? 15, 15));
+  };
+
   const hasActiveFilters =
-    selectedGames.length > 0 || verifiedOnly || workingOnly || keywordFilter.trim().length > 0;
+    selectedGames.length > 0 ||
+    verifiedOnly ||
+    workingOnly ||
+    minCabinets > 0 ||
+    statusFilter !== null ||
+    keywordFilter.trim().length > 0;
 
   const visibleGames = showAllGames ? games : games.slice(0, 7);
+  const clusterCountOnMap = clusterOutput.markers.filter((m) => m.kind === 'cluster').length;
 
   return (
     <section
@@ -521,22 +808,22 @@ export function MapExplorer({
             Arcade Map
           </h1>
           <span className="font-mono text-xs tabular-nums text-ink-muted">
-            ({sortedVenues.length})
+            {clusterOutput.totalCabinets} cabs · {clusterOutput.totalVenues}
           </span>
         </div>
         <div className="flex items-center gap-1.5">
           <Button
             variant={isNearbyMode ? 'cobalt' : 'secondary'}
             size="sm"
-            onClick={isNearbyMode ? stopLiveGps : startLiveGps}
-            disabled={gpsStatus === 'locating'}
+            onClick={locateMeOnce}
+            disabled={locationStatus === 'locating'}
           >
-            {gpsStatus === 'locating' ? (
+            {locationStatus === 'locating' ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
             ) : (
               <LocateFixed className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {isNearbyMode ? 'GPS On' : 'Nearby'}
+            Locate
           </Button>
           <Button
             variant="secondary"
@@ -676,9 +963,7 @@ export function MapExplorer({
                 ) : null}
 
                 {!geocodingLoading && geocodeError ? (
-                  <div className="px-3 py-2 text-xs text-minor bg-minor-bg/70">
-                    {geocodeError}
-                  </div>
+                  <div className="px-3 py-2 text-xs text-minor bg-minor-bg/70">{geocodeError}</div>
                 ) : null}
 
                 {!geocodingLoading &&
@@ -722,47 +1007,42 @@ export function MapExplorer({
             ) : null}
           </div>
 
-          {/* Live GPS Controls & Radius Selector */}
-          <div className="rounded-lg border border-line bg-ground p-2.5 space-y-2.5">
+          {/* One-Shot Locate Me & Nearby Controls */}
+          <div className="rounded-lg border border-line bg-ground p-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {!isNearbyMode ? (
+              <div className="flex flex-wrap items-center gap-1.5">
                 <Button
-                  variant="cobalt"
+                  variant={isNearbyMode ? 'cobalt' : 'secondary'}
                   size="sm"
-                  onClick={startLiveGps}
-                  disabled={gpsStatus === 'locating'}
-                  className="flex-1 sm:flex-none"
+                  onClick={locateMeOnce}
+                  disabled={locationStatus === 'locating'}
                 >
-                  {gpsStatus === 'locating' ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  {locationStatus === 'locating' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                   ) : (
-                    <Navigation className="h-4 w-4" aria-hidden="true" />
+                    <Navigation className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  {gpsStatus === 'locating' ? 'Locating GPS...' : 'Find Nearby (Live GPS)'}
+                  {locationStatus === 'locating' ? 'Locating...' : 'Locate Me'}
                 </Button>
-              ) : (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant="cobalt" className="font-mono tabular-nums">
-                    <LocateFixed className="h-3 w-3" aria-hidden="true" />
-                    Live GPS
-                    {userLocation.accuracyMeters !== null
-                      ? ` ±${userLocation.accuracyMeters}m`
-                      : ''}
-                  </Badge>
+
+                {userLocation ? (
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => triggerFlyTo(userLocation.lat, userLocation.lng, 13)}
-                    aria-label="Recenter map on your live GPS location"
+                    onClick={handleReturnToUserLocation}
+                    aria-label="Return map to my location"
                   >
                     <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
-                    Recenter
+                    My location
                   </Button>
-                  <Button variant="ghost" size="sm" onClick={stopLiveGps}>
-                    Stop GPS
+                ) : null}
+
+                {isNearbyMode ? (
+                  <Button variant="ghost" size="sm" onClick={handleClearNearbyMode}>
+                    Explore map
                   </Button>
-                </div>
-              )}
+                ) : null}
+              </div>
 
               {activePlaceLabel && !isNearbyMode ? (
                 <span className="truncate text-xs text-ink-secondary" title={activePlaceLabel}>
@@ -773,7 +1053,7 @@ export function MapExplorer({
 
             {isNearbyMode ? (
               <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-xs font-medium text-ink-secondary">Search radius</span>
+                <span className="text-xs font-medium text-ink-secondary">Nearby radius</span>
                 <div
                   role="group"
                   aria-label="Nearby search radius"
@@ -802,61 +1082,100 @@ export function MapExplorer({
               </div>
             ) : null}
 
-            {gpsError ? (
+            {locationError ? (
               <p
                 role="alert"
                 className="flex items-start gap-1.5 rounded-md border border-broken/25 bg-broken-bg px-2.5 py-1.5 text-xs text-broken"
               >
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{gpsError}</span>
+                <span>{locationError}</span>
               </p>
             ) : null}
           </div>
 
-          {/* Status Toggles */}
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              aria-pressed={verifiedOnly}
-              onClick={() => setVerifiedOnly((prev) => !prev)}
-              className={cn(
-                'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer',
-                verifiedOnly
-                  ? 'border-working/40 bg-working-bg text-working'
-                  : 'border-line-strong bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
-              )}
-            >
-              <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
-              Verified only
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={workingOnly}
-              onClick={() => setWorkingOnly((prev) => !prev)}
-              className={cn(
-                'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer',
-                workingOnly
-                  ? 'border-working/40 bg-working-bg text-working'
-                  : 'border-line-strong bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
-              )}
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Working only
-            </button>
-
-            {hasActiveFilters ? (
+          {/* Inventory & Status Filters */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={handleResetFilters}
-                className="ml-auto text-xs font-medium text-vermilion hover:underline cursor-pointer"
+                aria-pressed={verifiedOnly}
+                onClick={() => setVerifiedOnly((prev) => !prev)}
+                className={cn(
+                  'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer',
+                  verifiedOnly
+                    ? 'border-working/40 bg-working-bg text-working'
+                    : 'border-line-strong bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
+                )}
               >
-                Clear all
+                <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                Verified only
               </button>
-            ) : null}
+
+              <button
+                type="button"
+                aria-pressed={workingOnly}
+                onClick={() => setWorkingOnly((prev) => !prev)}
+                className={cn(
+                  'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer',
+                  workingOnly
+                    ? 'border-working/40 bg-working-bg text-working'
+                    : 'border-line-strong bg-surface text-ink-secondary hover:bg-subtle hover:text-ink'
+                )}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Working only
+              </button>
+
+              {hasActiveFilters ? (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="ml-auto text-xs font-medium text-vermilion hover:underline cursor-pointer"
+                >
+                  Clear all
+                </button>
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block space-y-1 text-[11px] font-medium text-ink-secondary">
+                <span>Min cabinets</span>
+                <select
+                  aria-label="Minimum cabinets"
+                  value={minCabinets}
+                  onChange={(e) => setMinCabinets(Number(e.target.value))}
+                  className="h-8 w-full rounded-md border border-line-strong bg-surface px-2 text-xs text-ink"
+                >
+                  {MIN_CABINET_OPTIONS.map((count) => (
+                    <option key={count} value={count}>
+                      {count === 0 ? 'Any count' : `${count}+ cabinets`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1 text-[11px] font-medium text-ink-secondary">
+                <span>Venue status</span>
+                <select
+                  aria-label="Venue status"
+                  value={statusFilter ?? ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setStatusFilter(val === '' ? null : (val as VenueStatus | 'all'));
+                  }}
+                  className="h-8 w-full rounded-md border border-line-strong bg-surface px-2 text-xs text-ink"
+                >
+                  {STATUS_FILTER_OPTIONS.map((opt) => (
+                    <option key={opt.label} value={opt.value ?? ''}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
           </div>
 
-          {/* Rhythm-Game Multi-Select Filter Chips */}
+          {/* Rhythm-Game Multi-Select Filter Chips (Canonical Backend Catalogue) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-secondary">
@@ -912,45 +1231,137 @@ export function MapExplorer({
                 );
               })}
             </div>
+
+            {/* Active filter removable chips */}
+            {hasActiveFilters ? (
+              <div
+                aria-label="Active filters"
+                className="flex flex-wrap items-center gap-1 pt-1"
+              >
+                {selectedGames.map((slug) => (
+                  <button
+                    key={`active-${slug}`}
+                    type="button"
+                    onClick={() => toggleGame(slug)}
+                    aria-label={`Remove ${gameNameBySlug.get(slug) ?? slug} filter`}
+                    className="inline-flex items-center gap-1 rounded-full border border-vermilion/30 bg-vermilion-soft px-2 py-0.5 text-[11px] font-medium text-vermilion-ink cursor-pointer"
+                  >
+                    {gameNameBySlug.get(slug) ?? slug}
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                ))}
+                {minCabinets > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setMinCabinets(0)}
+                    aria-label="Remove minimum cabinets filter"
+                    className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-subtle px-2 py-0.5 text-[11px] font-medium text-ink cursor-pointer"
+                  >
+                    {minCabinets}+ cabinets
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                ) : null}
+                {statusFilter ? (
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter(null)}
+                    aria-label="Remove status filter"
+                    className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-subtle px-2 py-0.5 text-[11px] font-medium text-ink cursor-pointer"
+                  >
+                    Status: {statusFilter}
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </div>
 
-        {/* Results Status Bar */}
+        {/* Cabinet-Aware Results Status Bar */}
         <div
           aria-live="polite"
-          className="flex shrink-0 items-center justify-between border-b border-line bg-subtle/60 px-4 py-2 text-xs text-ink-secondary"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-subtle/60 px-4 py-2 text-xs text-ink-secondary"
         >
-          <span className="font-medium">
-            {venuesLoading ? (
-              <span className="inline-flex items-center gap-1.5">
+          <div className="min-w-0">
+            {venuesLoading && !hasLoadedOnce ? (
+              <span className="inline-flex items-center gap-1.5 font-medium">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                Searching arcades...
+                Loading arcades...
               </span>
-            ) : isNearbyMode ? (
-              <>
-                <span className="font-mono font-semibold tabular-nums text-ink">
-                  {sortedVenues.length}
-                </span>{' '}
-                {sortedVenues.length === 1 ? 'arcade' : 'arcades'} within{' '}
-                <span className="font-mono tabular-nums">{radiusKm} km</span>
-              </>
             ) : (
-              <>
+              <span className="font-medium">
                 <span className="font-mono font-semibold tabular-nums text-ink">
-                  {sortedVenues.length}
+                  {clusterOutput.totalCabinets}
                 </span>{' '}
-                {sortedVenues.length === 1 ? 'arcade' : 'arcades'} in map view
-              </>
+                {clusterOutput.totalCabinets === 1 ? 'cabinet' : 'cabinets'} ·{' '}
+                <span className="font-mono font-semibold tabular-nums text-ink">
+                  {clusterOutput.totalVenues}
+                </span>{' '}
+                {clusterOutput.totalVenues === 1 ? 'venue' : 'venues'}
+                {clusterOutput.unknownInventoryVenueCount > 0 ? (
+                  <span className="text-minor">
+                    {' · '}
+                    {clusterOutput.unknownInventoryVenueCount} unknown
+                  </span>
+                ) : null}
+                {isNearbyMode ? ` within ${radiusKm} km` : ' in area'}
+              </span>
             )}
-          </span>
-          {keywordFilter.trim().length > 0 ? (
-            <span className="truncate max-w-[160px] text-ink-muted">
-              Query: {keywordFilter}
-            </span>
-          ) : null}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setRefreshNonce((n) => n + 1)}
+            disabled={venuesLoading || !supabaseConfigured}
+            aria-label="Refresh venues"
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-cobalt hover:bg-subtle disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw
+              className={cn('h-3.5 w-3.5', venuesLoading && 'animate-spin')}
+              aria-hidden="true"
+            />
+            Refresh
+          </button>
         </div>
 
-        {/* Scrollable Venue List */}
+        {/* Truncated Viewport Banner */}
+        {truncated ? (
+          <div
+            role="status"
+            className="flex shrink-0 items-start gap-2 border-b border-minor/25 bg-minor-bg px-4 py-2 text-xs text-minor"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              Showing <span className="font-mono tabular-nums">{venues.length}</span> of{' '}
+              <span className="font-mono tabular-nums">{totalInBounds ?? venues.length}</span>{' '}
+              venues in this area. Zoom in to load all results and exact cluster totals.
+            </span>
+          </div>
+        ) : null}
+
+        {/* Stale Data Banner (when previous results remain visible during/after failed refresh) */}
+        {isStaleData && venues.length > 0 ? (
+          <div
+            role="status"
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-minor/25 bg-minor-bg px-4 py-2 text-xs text-minor"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              Stale data
+              {lastFetchedAt ? ` (cached ${formatFreshnessTimestamp(lastFetchedAt)})` : ''}. Results
+              may be outdated.
+            </span>
+            <button
+              type="button"
+              onClick={() => setRefreshNonce((n) => n + 1)}
+              className="shrink-0 font-semibold underline cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
+
+        {/* Scrollable Synchronized Venue List */}
         <div className="flex-1 overflow-y-auto overscroll-contain divide-y divide-line bg-surface">
           {!supabaseConfigured ? (
             <div className="p-6 text-center space-y-3">
@@ -960,27 +1371,50 @@ export function MapExplorer({
               <p className="text-xs leading-relaxed text-ink-secondary">
                 Set <code className="font-mono">NEXT_PUBLIC_SUPABASE_URL</code> and{' '}
                 <code className="font-mono">NEXT_PUBLIC_SUPABASE_ANON_KEY</code> to query PostGIS
-                venues. The vector map, live GPS beacon, and city search are ready to test now.
+                venues. The vector map, Locate Me, and city search are ready to test now.
               </p>
             </div>
-          ) : venuesError ? (
-            <div role="alert" className="m-4 rounded-lg border border-broken/25 bg-broken-bg p-3.5">
-              <p className="text-xs font-medium text-broken">{venuesError}</p>
+          ) : null}
+
+          {supabaseConfigured && venuesError ? (
+            <div
+              role="alert"
+              className="m-4 flex items-start justify-between gap-3 rounded-lg border border-broken/25 bg-broken-bg p-3.5"
+            >
+              <div className="space-y-1">
+                <p className="text-xs font-semibold text-broken">
+                  {venuesError.kind === 'rate_limited'
+                    ? 'Too many venue requests (429)'
+                    : 'Unable to load arcades'}
+                </p>
+                <p className="text-xs text-broken/90">{venuesError.message}</p>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setRefreshNonce((n) => n + 1)}
+              >
+                Retry
+              </Button>
             </div>
-          ) : !venuesLoading && sortedVenues.length === 0 ? (
+          ) : null}
+
+          {supabaseConfigured && !venuesError && !venuesLoading && sortedVenues.length === 0 ? (
             <div className="p-6 text-center space-y-3">
               <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-subtle text-ink-secondary">
                 <MapPin className="h-5 w-5" aria-hidden="true" />
               </div>
               <div className="space-y-1">
                 <h2 className="font-display text-base font-bold text-ink">
-                  {isNearbyMode
-                    ? `No arcades found within ${radiusKm} km`
-                    : 'No arcades in this area yet'}
+                  {selectedGames.length > 0
+                    ? `No venues with ${activeGameNames.join(', ')} in this area`
+                    : isNearbyMode
+                      ? `No nearby arcades within ${radiusKm} km`
+                      : 'No arcades in this area yet'}
                 </h2>
                 <p className="text-xs leading-relaxed text-ink-secondary">
                   {hasActiveFilters
-                    ? 'Try widening your search area or clearing one of your active game or status filters.'
+                    ? 'Try widening your map view or removing one of your active game or inventory filters.'
                     : 'RHYVIA is community-built from the ground up. Know a rhythm-game arcade here?'}
                 </p>
               </div>
@@ -996,29 +1430,74 @@ export function MapExplorer({
                 </Link>
               </div>
             </div>
-          ) : (
+          ) : null}
+
+          {supabaseConfigured && sortedVenues.length > 0 ? (
             <ul aria-label="Matching arcades" className="divide-y divide-line">
               {sortedVenues.map((venue) => {
                 const isSelected = selectedVenueId === venue.id;
-                const totalCabs = venue.games.reduce((sum, g) => sum + g.cabinet_count, 0);
-                const workingCabs = venue.games.reduce((sum, g) => sum + g.working_count, 0);
+                const evalRes = computeEffectiveCabinetCount(venue, activeClusterFilter);
+                const badgeLabel = formatCabinetBadge(
+                  evalRes.effectiveCount,
+                  evalRes.inventoryStatus
+                );
+                const invDesc = describeInventoryStatus(
+                  evalRes.inventoryStatus,
+                  evalRes.effectiveCount
+                );
+                const verifiedText = formatFreshnessTimestamp(venue.verified_at);
+                const confirmedText = formatFreshnessTimestamp(venue.last_inventory_confirmed_at);
 
                 return (
                   <li
                     key={venue.id}
+                    data-selected={isSelected ? 'true' : 'false'}
                     className={cn(
                       'p-4 transition-colors',
                       isSelected ? 'bg-cobalt-soft/55' : 'hover:bg-ground/80'
                     )}
                   >
-                    <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-3">
+                      {/* Prominent cabinet count badge synced with map marker */}
+                      <button
+                        type="button"
+                        onClick={() => handleSelectVenueFromList(venue)}
+                        aria-label={`Select ${venue.name}, ${invDesc.label}`}
+                        className={cn(
+                          'flex h-10 min-w-10 shrink-0 flex-col items-center justify-center rounded-lg border px-1.5 font-mono tabular-nums cursor-pointer',
+                          isSelected
+                            ? 'border-cobalt bg-cobalt text-white'
+                            : evalRes.inventoryStatus === 'unknown'
+                              ? 'border-minor/35 bg-minor-bg text-minor'
+                              : evalRes.inventoryStatus === 'zero_confirmed'
+                                ? 'border-working/35 bg-ground text-ink'
+                                : 'border-vermilion/25 bg-vermilion-soft text-vermilion-ink'
+                        )}
+                      >
+                        <span className="text-sm font-bold leading-none">{badgeLabel}</span>
+                        <span className="mt-0.5 text-[9px] uppercase">
+                          {evalRes.inventoryStatus === 'unknown' ? 'unk' : 'cabs'}
+                        </span>
+                      </button>
+
                       <div className="min-w-0 flex-1">
-                        <Link
-                          href={`/venues/${encodeURIComponent(venue.slug)}`}
-                          className="font-display text-base font-bold leading-snug text-ink hover:text-cobalt focus-visible:outline-2 focus-visible:outline-cobalt"
-                        >
-                          {venue.name}
-                        </Link>
+                        <div className="flex items-start justify-between gap-2">
+                          <Link
+                            href={`/venues/${encodeURIComponent(venue.slug)}`}
+                            className="font-display text-base font-bold leading-snug text-ink hover:text-cobalt focus-visible:outline-2 focus-visible:outline-cobalt"
+                          >
+                            {venue.name}
+                          </Link>
+
+                          {userLocation &&
+                          typeof venue.distance_km === 'number' &&
+                          Number.isFinite(venue.distance_km) ? (
+                            <span className="shrink-0 rounded-md bg-cobalt-soft px-2 py-0.5 font-mono text-xs font-semibold tabular-nums text-cobalt">
+                              {formatDistanceCompact(venue.distance_km)}
+                            </span>
+                          ) : null}
+                        </div>
+
                         <p className="mt-0.5 text-xs text-ink-secondary">
                           {venue.city}
                           {venue.region ? `, ${venue.region}` : ''} ·{' '}
@@ -1028,30 +1507,23 @@ export function MapExplorer({
                           {venue.address}
                         </p>
                       </div>
-
-                      {typeof venue.distance_km === 'number' &&
-                      Number.isFinite(venue.distance_km) ? (
-                        <span className="shrink-0 rounded-md bg-cobalt-soft px-2 py-0.5 font-mono text-xs font-semibold tabular-nums text-cobalt">
-                          {formatDistance(venue.distance_km)}
-                        </span>
-                      ) : null}
                     </div>
 
-                    {/* Status badges */}
+                    {/* Inventory & Verification Status Badges (never color-only) */}
                     <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      <Badge variant={invDesc.badgeVariant}>
+                        {evalRes.inventoryStatus === 'unknown' ? (
+                          <HelpCircle className="h-3 w-3" aria-hidden="true" />
+                        ) : (
+                          <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        {invDesc.label}
+                      </Badge>
+
                       {venue.is_verified ? (
                         <Badge variant="verified">
                           <BadgeCheck className="h-3 w-3" aria-hidden="true" />
                           Verified
-                        </Badge>
-                      ) : null}
-
-                      {totalCabs > 0 ? (
-                        <Badge variant={workingCabs > 0 ? 'working' : 'neutral'}>
-                          <span className="font-mono tabular-nums">
-                            {workingCabs}/{totalCabs}
-                          </span>{' '}
-                          working
                         </Badge>
                       ) : null}
 
@@ -1064,16 +1536,39 @@ export function MapExplorer({
                       ) : null}
                     </div>
 
+                    {/* Separate freshness metadata */}
+                    {verifiedText || confirmedText ? (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-muted">
+                        {verifiedText ? (
+                          <span className="inline-flex items-center gap-1">
+                            <ShieldCheck className="h-3 w-3 text-working" aria-hidden="true" />
+                            Verified {verifiedText}
+                          </span>
+                        ) : null}
+                        {confirmedText ? (
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3 text-cobalt" aria-hidden="true" />
+                            Confirmed {confirmedText}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
                     {/* Games present at venue */}
                     {venue.games.length > 0 ? (
                       <div className="mt-2 flex flex-wrap gap-1">
                         {venue.games.slice(0, 5).map((g) => (
                           <span
                             key={g.slug}
-                            className="inline-flex items-center gap-1 rounded border border-line bg-ground px-1.5 py-0.5 text-[11px] font-medium text-ink"
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium',
+                              selectedGames.includes(g.slug.toLowerCase())
+                                ? 'border-vermilion/40 bg-vermilion-soft text-vermilion-ink'
+                                : 'border-line bg-ground text-ink'
+                            )}
                           >
                             {g.short_name}
-                            <span className="font-mono text-[10px] tabular-nums text-ink-muted">
+                            <span className="font-mono text-[10px] tabular-nums opacity-80">
                               {g.working_count}/{g.cabinet_count}
                             </span>
                           </span>
@@ -1108,7 +1603,7 @@ export function MapExplorer({
                 );
               })}
             </ul>
-          )}
+          ) : null}
         </div>
       </aside>
 
@@ -1116,14 +1611,113 @@ export function MapExplorer({
       <div className="relative flex-1 min-h-0 w-full">
         <div className="absolute inset-0">
           <RhyviaMap
-            venues={sortedVenues}
-            selectedVenueId={selectedVenueId}
-            onSelectVenue={setSelectedVenueId}
-            onBoundsChange={setBounds}
+            markers={clusterOutput.markers}
+            selectedMarkerId={selectedMarkerId}
+            onSelectMarker={handleSelectMarker}
+            onViewportChange={handleViewportChange}
             userLocation={userLocation}
             flyToTarget={flyToTarget}
           />
         </div>
+
+        {/* Floating Map Top Controls: Search This Area & Current Area Pill */}
+        <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex flex-col items-center gap-2 px-4">
+          {areaDirty && supabaseConfigured ? (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleSearchThisArea}
+              className="pointer-events-auto rounded-full shadow-md"
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              Search this area
+            </Button>
+          ) : null}
+
+          {venuesLoading && hasLoadedOnce ? (
+            <span
+              role="status"
+              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-line bg-surface/95 px-3 py-1 text-xs font-medium text-ink shadow-sm"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-cobalt" aria-hidden="true" />
+              Updating area...
+            </span>
+          ) : null}
+        </div>
+
+        {/* Keyboard-Accessible Cluster Selector Bar when clusters exist on map */}
+        {clusterCountOnMap > 0 && !selectedVenue && !selectedCluster ? (
+          <div className="pointer-events-none absolute left-3 bottom-10 z-20 hidden max-w-[calc(100%-6rem)] sm:flex flex-wrap gap-1.5">
+            {clusterOutput.markers
+              .filter((m): m is GroupClusterMarker => m.kind === 'cluster')
+              .slice(0, 4)
+              .map((cluster) => (
+                <button
+                  key={cluster.id}
+                  type="button"
+                  onClick={() => handleSelectMarker(cluster)}
+                  aria-label={`Inspect cluster: ${cluster.summaryLabel}`}
+                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface/95 px-2.5 py-1 text-xs font-medium text-ink shadow-sm hover:border-cobalt hover:text-cobalt cursor-pointer"
+                >
+                  <Layers className="h-3 w-3 text-cobalt" aria-hidden="true" />
+                  <span className="font-mono font-bold tabular-nums">{cluster.badgeLabel}</span>
+                  <span className="text-ink-secondary">
+                    · {cluster.venueCount} {cluster.venueCount === 1 ? 'venue' : 'venues'}
+                  </span>
+                </button>
+              ))}
+          </div>
+        ) : null}
+
+        {/* Return-to-location floating map action when user location is known */}
+        {userLocation ? (
+          <div className="absolute right-3 bottom-10 z-20">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleReturnToUserLocation}
+              aria-label="Return to my location"
+              className="rounded-full shadow-md"
+            >
+              <Crosshair className="h-3.5 w-3.5 text-cobalt" aria-hidden="true" />
+              <span className="hidden sm:inline">My location</span>
+            </Button>
+          </div>
+        ) : null}
+
+        {/* Floating Non-Obscuring Venue or Cluster Preview Card */}
+        {selectedVenue ? (
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center sm:justify-start sm:left-4 sm:right-auto sm:bottom-4">
+            <div className="pointer-events-auto w-full max-w-[380px]">
+              <VenuePreviewCard
+                key={selectedVenue.id}
+                venue={selectedVenue}
+                filter={activeClusterFilter}
+                activeGameNames={activeGameNames}
+                hasUserLocation={userLocation !== null}
+                isStale={isStaleData}
+                onClose={() => setSelectedVenueId(null)}
+              />
+            </div>
+          </div>
+        ) : selectedCluster ? (
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center sm:justify-start sm:left-4 sm:right-auto sm:bottom-4">
+            <div className="pointer-events-auto w-full max-w-[380px]">
+              <ClusterPreviewCard
+                cluster={selectedCluster}
+                memberVenues={selectedClusterMembers}
+                filter={activeClusterFilter}
+                activeGameNames={activeGameNames}
+                hasUserLocation={userLocation !== null}
+                truncated={truncated}
+                totalInBounds={totalInBounds}
+                onSelectVenue={handleSelectVenueFromCluster}
+                onZoomIntoCluster={handleZoomIntoCluster}
+                onClose={() => setSelectedClusterId(null)}
+              />
+            </div>
+          </div>
+        ) : null}
       </div>
     </section>
   );

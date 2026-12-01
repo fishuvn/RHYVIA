@@ -2,16 +2,23 @@ import type { Metadata } from 'next';
 import { isSupabaseConfigured } from '@/lib/env';
 import { getActiveGames } from '@/lib/data/venues';
 import { MapExplorer } from '@/components/map/MapExplorer';
+import type { VenueStatus } from '@/lib/types/database';
 
 export const metadata: Metadata = {
   title: 'Arcade Map',
   description:
-    'Explore rhythm-game arcades worldwide on an open vector map with live GPS nearby search, multi-game cabinet filters, and verified status.',
+    'Explore rhythm-game arcades worldwide on an open vector map with cabinet-aware clusters, multi-game filters, and verified inventory freshness.',
 };
 
 type SearchParamRecord = Record<string, string | string[] | undefined>;
 
 const ALLOWED_RADII = new Set([5, 15, 50, 100]);
+const ALLOWED_STATUSES = new Set<string>([
+  'active',
+  'temporarily_closed',
+  'permanently_closed',
+  'all',
+]);
 
 function firstParam(value: string | string[] | undefined): string {
   if (Array.isArray(value)) return value[0] ?? '';
@@ -40,6 +47,17 @@ function parseInitialGames(raw: string | string[] | undefined): string[] {
   return result;
 }
 
+function parseInitialMinCabinets(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(Math.trunc(n), 10000);
+}
+
+function parseInitialStatus(raw: string): VenueStatus | 'all' | null {
+  const norm = raw.trim().toLowerCase();
+  return ALLOWED_STATUSES.has(norm) ? (norm as VenueStatus | 'all') : null;
+}
+
 export default async function MapPage({
   searchParams,
 }: {
@@ -59,6 +77,8 @@ export default async function MapPage({
     workingOnly:
       parseTruthy(firstParam(resolvedParams.working)) ||
       parseTruthy(firstParam(resolvedParams.workingOnly)),
+    minCabinets: parseInitialMinCabinets(firstParam(resolvedParams.minCabinets)),
+    status: parseInitialStatus(firstParam(resolvedParams.status)),
     autoNearby: parseTruthy(firstParam(resolvedParams.nearby)),
     query: firstParam(resolvedParams.q).trim().slice(0, 100),
     radiusKm,
