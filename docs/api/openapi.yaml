@@ -2,6 +2,9 @@ openapi: 3.1.0
 info:
   title: RHYVIA HTTP & Edge Functions API
   version: 1.0.0
+  license:
+    name: AGPL-3.0-only
+    url: https://github.com/fishuvn/RHYVIA/blob/main/LICENSE
   description: >
     Versioned HTTP and Supabase Edge Function contracts shared across RHYVIA Web
     (/srv/antigravity/maimap), Android (/srv/antigravity/rhyvia-android), and
@@ -16,16 +19,22 @@ servers:
     description: Local development origin
 tags:
   - name: Meta
+    description: Public mobile client compatibility metadata, version gate, map styles, and feature flags.
   - name: Discovery
+    description: Public arcade venue spatial search and geocoding endpoints.
   - name: Songs
+    description: Public rhythm-game song and chart catalog search endpoints.
   - name: Account
+    description: Authenticated user account export and permanent deletion Edge Functions.
   - name: Internal
+    description: Server-only internal operational Edge Functions.
 paths:
   /api/v1/meta:
     get:
       tags: [Meta]
       operationId: getMobileMeta
       summary: Mobile client version gate, map styles, and feature flags
+      security: []
       responses:
         '200':
           description: Current mobile compatibility configuration
@@ -38,11 +47,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MobileMetaResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
   /api/geocode:
     get:
       tags: [Discovery]
       operationId: geocodePlace
       summary: Cached Photon geocoding proxy for city/place lookup
+      security: []
       parameters:
         - name: q
           in: query
@@ -73,6 +85,7 @@ paths:
       tags: [Discovery]
       operationId: getVenuesInBounds
       summary: Query arcade venues within a geographic bounding box (max 200)
+      security: []
       parameters:
         - name: minLat
           in: query
@@ -116,6 +129,7 @@ paths:
       tags: [Discovery]
       operationId: getNearbyVenues
       summary: Query arcade venues within radius of coordinates
+      security: []
       parameters:
         - name: lat
           in: query
@@ -154,6 +168,7 @@ paths:
       tags: [Songs]
       operationId: searchSongsHttp
       summary: Paginated rhythm-game song & chart search
+      security: []
       parameters:
         - name: game
           in: query
@@ -207,6 +222,10 @@ paths:
                   limit: { type: integer }
                   totalPages: { type: integer }
                   configured: { type: boolean }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
   /functions/v1/account-delete:
     post:
       tags: [Account]
