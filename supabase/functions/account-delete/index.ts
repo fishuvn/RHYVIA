@@ -4,7 +4,7 @@
 // deletes push tokens, and deletes auth.users via server-side service_role.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
-import { executeAccountDeletion } from '../../../lib/mobile/account-lifecycle.ts';
+import { executeAccountDeletion } from '../_shared/account-lifecycle.ts';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -42,7 +42,10 @@ async function listAllUserFiles(
         offset,
       });
 
-      if (error || !data || data.length === 0) break;
+      if (error) {
+        throw new Error(`STORAGE_LIST_FAILED:${bucket}`);
+      }
+      if (!data || data.length === 0) break;
 
       for (const entry of data) {
         const fullPath = `${prefix}/${entry.name}`;
@@ -109,67 +112,81 @@ Deno.serve(async (req: Request): Promise<Response> => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  const outcome = await executeAccountDeletion(
-    {
-      getProfileRole: async (userId) => {
-        const { data } = await adminClient
-          .from('profiles')
-          .select('role, is_banned')
-          .eq('id', userId)
-          .maybeSingle<{ role: 'user' | 'moderator' | 'admin'; is_banned: boolean }>();
-        return data ?? null;
-      },
-      countOtherActiveAdmins: async (excludeUserId) => {
-        const { count } = await adminClient
-          .from('profiles')
-          .select('id', { count: 'exact', head: true })
-          .eq('role', 'admin')
-          .eq('is_banned', false)
-          .neq('id', excludeUserId);
-        return count ?? 0;
-      },
-      listUserStoragePaths: (bucket, userId) => listAllUserFiles(adminClient, bucket, userId),
-      removeStoragePaths: async (bucket, paths) => {
-        const failedPaths: string[] = [];
-        const chunkSize = 100;
-        for (let i = 0; i < paths.length; i += chunkSize) {
-          const chunk = paths.slice(i, i + chunkSize);
-          const { error } = await adminClient.storage.from(bucket).remove(chunk);
+  try {
+    const outcome = await executeAccountDeletion(
+      {
+        getProfileRole: async (userId) => {
+          const { data, error } = await adminClient
+            .from('profiles')
+            .select('role, is_banned')
+            .eq('id', userId)
+            .maybeSingle<{ role: 'user' | 'moderator' | 'admin'; is_banned: boolean }>();
+          if (error) throw error;
+          return data ?? null;
+        },
+        countOtherActiveAdmins: async (excludeUserId) => {
+          const { count, error } = await adminClient
+            .from('profiles')
+            .select('id', { count: 'exact', head: true })
+            .eq('role', 'admin')
+            .eq('is_banned', false)
+            .neq('id', excludeUserId);
+          if (error) throw error;
+          return count ?? 0;
+        },
+        listUserStoragePaths: (bucket, userId) => listAllUserFiles(adminClient, bucket, userId),
+        removeStoragePaths: async (bucket, paths) => {
+          const failedPaths: string[] = [];
+          const chunkSize = 100;
+          for (let i = 0; i < paths.length; i += chunkSize) {
+            const chunk = paths.slice(i, i + chunkSize);
+            const { error } = await adminClient.storage.from(bucket).remove(chunk);
+            if (error) {
+              failedPaths.push(...chunk);
+            }
+          }
+          return { failedPaths };
+        },
+        deleteUserPushTokens: async (userId) => {
+          const { error } = await adminClient.from('device_push_tokens').delete().eq('user_id', userId);
+          if (error) throw error;
+        },
+        deleteAuthUser: async (userId) => {
+          const { error } = await adminClient.auth.admin.deleteUser(userId);
           if (error) {
-            failedPaths.push(...chunk);
+            if (error.status === 404 || error.message.toLowerCase().includes('not found')) {
+              return { deleted: true, alreadyGone: true };
+            }
+            throw error;
           }
-        }
-        return { failedPaths };
+          return { deleted: true, alreadyGone: false };
+        },
       },
-      deleteUserPushTokens: async (userId) => {
-        await adminClient.from('device_push_tokens').delete().eq('user_id', userId);
-      },
-      deleteAuthUser: async (userId) => {
-        const { error } = await adminClient.auth.admin.deleteUser(userId);
-        if (error) {
-          if (error.status === 404 || error.message.toLowerCase().includes('not found')) {
-            return { deleted: true, alreadyGone: true };
-          }
-          throw error;
-        }
-        return { deleted: true, alreadyGone: false };
-      },
-    },
-    { id: user.id, email: user.email ?? null },
-    parsedBody
-  );
+      { id: user.id, email: user.email ?? null },
+      parsedBody
+    );
 
-  if (!outcome.ok) {
+    if (!outcome.ok) {
+      return jsonResponse(
+        {
+          error: outcome.code,
+          message: outcome.message,
+          retryable: outcome.retryable,
+          ...(outcome.failedStoragePaths ? { failedStoragePaths: outcome.failedStoragePaths } : {}),
+        },
+        outcome.status
+      );
+    }
+
+    return jsonResponse(outcome.body, 200);
+  } catch {
     return jsonResponse(
       {
-        error: outcome.code,
-        message: outcome.message,
-        retryable: outcome.retryable,
-        ...(outcome.failedStoragePaths ? { failedStoragePaths: outcome.failedStoragePaths } : {}),
+        error: 'INTERNAL_ERROR',
+        message: 'Account deletion could not be completed. Please retry.',
+        retryable: true,
       },
-      outcome.status
+      500
     );
   }
-
-  return jsonResponse(outcome.body, 200);
 });

@@ -1,0 +1,14 @@
+# Supabase Edge Function configuration for RHYVIA.
+# account-delete and account-export enforce user JWT verification at the gateway
+# in addition to verifying caller identity via supabase.auth.getUser().
+# dispatch-push is a server-only internal worker authenticated via constant-time
+# X-Rhyvia-Webhook-Secret comparison.
+
+[functions.account-delete]
+verify_jwt = true
+
+[functions.account-export]
+verify_jwt = true
+
+[functions.dispatch-push]
+verify_jwt = false
