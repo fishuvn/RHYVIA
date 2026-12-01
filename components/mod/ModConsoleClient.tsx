@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
+import { formatAuthorAttribution } from '@/lib/auth/deleted-user';
 import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select, Textarea } from '@/components/ui/Input';
 import {
@@ -382,7 +383,7 @@ export function ModConsoleClient({
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-ink-muted">
-                        Submitted by @{req.submitter_username ?? 'player'} &middot;{' '}
+                        Submitted by {formatAuthorAttribution(req.submitter_username)} &middot;{' '}
                         {formatRelativeTime(req.created_at)}
                       </p>
                       <p className="mt-1.5 text-sm text-ink-secondary">
@@ -555,7 +556,7 @@ export function ModConsoleClient({
                       ) : (
                         'Unknown venue'
                       )}{' '}
-                      &middot; Reported by @{rep.reporter_username ?? 'player'} &middot;{' '}
+                      &middot; Reported by {formatAuthorAttribution(rep.reporter_username)} &middot;{' '}
                       {formatRelativeTime(rep.created_at)}
                     </p>
                   </div>
@@ -682,7 +683,7 @@ export function ModConsoleClient({
                   </div>
                   <p className="mt-1.5 text-sm text-ink">{flag.reason}</p>
                   <p className="mt-1 text-xs text-ink-muted">
-                    Flagged by @{flag.reporter_username ?? 'player'} &middot;{' '}
+                    Flagged by {formatAuthorAttribution(flag.reporter_username)} &middot;{' '}
                     {formatRelativeTime(flag.created_at)}
                   </p>
                 </div>

@@ -1,0 +1,27 @@
+{
+  "apiVersion": 1,
+  "canonicalDomain": "https://rhyvia.app",
+  "configured": true,
+  "minVersion": {
+    "androidVersionCode": 1,
+    "iosBuild": 1
+  },
+  "recommendedVersion": {
+    "androidVersionCode": 1,
+    "iosBuild": 1
+  },
+  "maintenance": {
+    "active": false,
+    "message": null
+  },
+  "mapStyles": {
+    "light": "https://tiles.openfreemap.org/styles/liberty",
+    "dark": "https://tiles.openfreemap.org/styles/dark"
+  },
+  "featureFlags": {
+    "notificationsEnabled": true,
+    "mobileModerationEnabled": true,
+    "videoReportsEnabled": true
+  },
+  "updatedAt": "2026-12-01T00:00:00.000Z"
+}

@@ -1,0 +1,435 @@
+openapi: 3.1.0
+info:
+  title: RHYVIA HTTP & Edge Functions API
+  version: 1.0.0
+  description: >
+    Versioned HTTP and Supabase Edge Function contracts shared across RHYVIA Web
+    (/srv/antigravity/maimap), Android (/srv/antigravity/rhyvia-android), and
+    Apple (/srv/antigravity/rhyvia-apple). Direct Supabase PostgREST, RPC, RLS,
+    and Storage contracts are documented separately in docs/api/SUPABASE_CONTRACTS.md.
+servers:
+  - url: https://rhyvia.app
+    description: Production canonical origin
+  - url: https://staging.rhyvia.app
+    description: Staging validation origin
+  - url: http://localhost:3000
+    description: Local development origin
+tags:
+  - name: Meta
+  - name: Discovery
+  - name: Songs
+  - name: Account
+  - name: Internal
+paths:
+  /api/v1/meta:
+    get:
+      tags: [Meta]
+      operationId: getMobileMeta
+      summary: Mobile client version gate, map styles, and feature flags
+      responses:
+        '200':
+          description: Current mobile compatibility configuration
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: public, s-maxage=60, stale-while-revalidate=300
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MobileMetaResponse'
+  /api/geocode:
+    get:
+      tags: [Discovery]
+      operationId: geocodePlace
+      summary: Cached Photon geocoding proxy for city/place lookup
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 2
+            maxLength: 120
+      responses:
+        '200':
+          description: Normalized place candidates
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/GeocodeResult'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+  /api/venues/bounds:
+    get:
+      tags: [Discovery]
+      operationId: getVenuesInBounds
+      summary: Query arcade venues within a geographic bounding box (max 200)
+      parameters:
+        - name: minLat
+          in: query
+          required: true
+          schema: { type: number, minimum: -90, maximum: 90 }
+        - name: minLng
+          in: query
+          required: true
+          schema: { type: number, minimum: -180, maximum: 180 }
+        - name: maxLat
+          in: query
+          required: true
+          schema: { type: number, minimum: -90, maximum: 90 }
+        - name: maxLng
+          in: query
+          required: true
+          schema: { type: number, minimum: -180, maximum: 180 }
+        - name: games
+          in: query
+          schema: { type: string, description: Comma-separated game slugs }
+        - name: verifiedOnly
+          in: query
+          schema: { type: string, enum: ['1', 'true', '0', 'false'] }
+        - name: workingOnly
+          in: query
+          schema: { type: string, enum: ['1', 'true', '0', 'false'] }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 100 }
+      responses:
+        '200':
+          description: Venues within viewport
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VenueListResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+  /api/venues/nearby:
+    get:
+      tags: [Discovery]
+      operationId: getNearbyVenues
+      summary: Query arcade venues within radius of coordinates
+      parameters:
+        - name: lat
+          in: query
+          required: true
+          schema: { type: number, minimum: -90, maximum: 90 }
+        - name: lng
+          in: query
+          required: true
+          schema: { type: number, minimum: -180, maximum: 180 }
+        - name: radiusKm
+          in: query
+          schema: { type: number, minimum: 1, maximum: 200, default: 25 }
+        - name: games
+          in: query
+          schema: { type: string }
+        - name: verifiedOnly
+          in: query
+          schema: { type: string, enum: ['1', 'true', '0', 'false'] }
+        - name: workingOnly
+          in: query
+          schema: { type: string, enum: ['1', 'true', '0', 'false'] }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 100 }
+      responses:
+        '200':
+          description: Nearby venues sorted by distance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VenueListResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+  /api/songs:
+    get:
+      tags: [Songs]
+      operationId: searchSongsHttp
+      summary: Paginated rhythm-game song & chart search
+      parameters:
+        - name: game
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 120 }
+        - name: genre
+          in: query
+          schema: { type: string }
+        - name: difficulty
+          in: query
+          schema: { type: string }
+        - name: minLevel
+          in: query
+          schema: { type: number, minimum: 0, maximum: 50 }
+        - name: maxLevel
+          in: query
+          schema: { type: number, minimum: 0, maximum: 50 }
+        - name: version
+          in: query
+          schema: { type: string }
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [release_date_desc, level_desc, level_asc, title_asc]
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 24 }
+        - name: includeFacets
+          in: query
+          schema: { type: string, enum: ['1', 'true'] }
+      responses:
+        '200':
+          description: Paginated song search response
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [songs, totalCount, page, limit, totalPages, configured]
+                properties:
+                  songs:
+                    type: array
+                    items: { type: object }
+                  totalCount: { type: integer }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  totalPages: { type: integer }
+                  configured: { type: boolean }
+  /functions/v1/account-delete:
+    post:
+      tags: [Account]
+      operationId: deleteAccount
+      summary: Permanently delete caller's RHYVIA account (Supabase Edge Function)
+      security:
+        - SupabaseBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmation]
+              properties:
+                confirmation:
+                  type: string
+                  const: DELETE
+      responses:
+        '200':
+          description: Account deleted (or already deleted idempotently)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, idempotent, storageRemoved]
+                properties:
+                  deleted: { type: boolean, const: true }
+                  idempotent: { type: boolean }
+                  storageRemoved:
+                    type: object
+                    required: [venueMedia, reportMedia]
+                    properties:
+                      venueMedia: { type: integer }
+                      reportMedia: { type: integer }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          description: Sole active admin cannot delete account before transferring admin role
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '502':
+          description: Partial Storage cleanup failure before auth.users deletion (safe to retry)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+  /functions/v1/account-export:
+    get:
+      tags: [Account]
+      operationId: exportAccountData
+      summary: Export caller's personal data as JSON (Supabase Edge Function)
+      security:
+        - SupabaseBearerAuth: []
+      responses:
+        '200':
+          description: Structured JSON export (raw push tokens omitted)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountExportResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+  /functions/v1/dispatch-push:
+    post:
+      tags: [Internal]
+      operationId: dispatchPushBatch
+      summary: Internal server-only push dispatch worker (FCM HTTP v1 + APNs HTTP/2)
+      security:
+        - WebhookSecretHeader: []
+      responses:
+        '200':
+          description: Claimed batch processed with at-least-once semantics
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, summary]
+                properties:
+                  ok: { type: boolean }
+                  summary:
+                    type: object
+                    required: [claimed, sent, retryable, permanentFailed, tokensInvalidated, dryRun]
+                    properties:
+                      claimed: { type: integer }
+                      sent: { type: integer }
+                      retryable: { type: integer }
+                      permanentFailed: { type: integer }
+                      tokensInvalidated: { type: integer }
+                      dryRun: { type: boolean }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+components:
+  securitySchemes:
+    SupabaseBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    WebhookSecretHeader:
+      type: apiKey
+      in: header
+      name: X-Rhyvia-Webhook-Secret
+  responses:
+    ErrorResponse:
+      description: Standardized error payload
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+  schemas:
+    ErrorBody:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string }
+        message: { type: string }
+        retryable: { type: boolean }
+        failedStoragePaths:
+          type: array
+          items: { type: string }
+    MobileMetaResponse:
+      type: object
+      required:
+        - apiVersion
+        - canonicalDomain
+        - configured
+        - minVersion
+        - recommendedVersion
+        - maintenance
+        - mapStyles
+        - featureFlags
+        - updatedAt
+      properties:
+        apiVersion: { type: integer, const: 1 }
+        canonicalDomain: { type: string, const: 'https://rhyvia.app' }
+        configured: { type: boolean }
+        minVersion:
+          type: object
+          required: [androidVersionCode, iosBuild]
+          properties:
+            androidVersionCode: { type: integer, minimum: 1 }
+            iosBuild: { type: integer, minimum: 1 }
+        recommendedVersion:
+          type: object
+          required: [androidVersionCode, iosBuild]
+          properties:
+            androidVersionCode: { type: integer, minimum: 1 }
+            iosBuild: { type: integer, minimum: 1 }
+        maintenance:
+          type: object
+          required: [active, message]
+          properties:
+            active: { type: boolean }
+            message: { type: [string, 'null'] }
+        mapStyles:
+          type: object
+          required: [light, dark]
+          properties:
+            light: { type: string, format: uri }
+            dark: { type: string, format: uri }
+        featureFlags:
+          type: object
+          required: [notificationsEnabled, mobileModerationEnabled, videoReportsEnabled]
+          properties:
+            notificationsEnabled: { type: boolean }
+            mobileModerationEnabled: { type: boolean }
+            videoReportsEnabled: { type: boolean }
+        updatedAt: { type: [string, 'null'], format: date-time }
+    GeocodeResult:
+      type: object
+      required: [label, lat, lng]
+      properties:
+        label: { type: string }
+        lat: { type: number }
+        lng: { type: number }
+        city: { type: [string, 'null'] }
+        countryCode: { type: [string, 'null'] }
+    VenueListResponse:
+      type: object
+      required: [venues, configured, meta]
+      properties:
+        venues:
+          type: array
+          items: { type: object }
+        configured: { type: boolean }
+        meta: { type: object }
+    AccountExportResponse:
+      type: object
+      required: [schemaVersion, exportedAt, user, data]
+      properties:
+        schemaVersion: { type: string }
+        exportedAt: { type: string, format: date-time }
+        user:
+          type: object
+          required: [id, email]
+          properties:
+            id: { type: string, format: uuid }
+            email: { type: [string, 'null'] }
+        data:
+          type: object
+          required:
+            - profile
+            - problemReports
+            - venueChangeRequests
+            - venuePhotos
+            - forumThreads
+            - forumPosts
+            - forumVotes
+            - notifications
+            - notificationPreferences
+            - registeredDevices
+          properties:
+            profile: { type: [object, 'null'] }
+            problemReports: { type: array, items: { type: object } }
+            venueChangeRequests: { type: array, items: { type: object } }
+            venuePhotos: { type: array, items: { type: object } }
+            forumThreads: { type: array, items: { type: object } }
+            forumPosts: { type: array, items: { type: object } }
+            forumVotes: { type: array, items: { type: object } }
+            notifications: { type: array, items: { type: object } }
+            notificationPreferences: { type: [object, 'null'] }
+            registeredDevices: { type: array, items: { type: object } }

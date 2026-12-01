@@ -1,0 +1,77 @@
+{
+  "schemaVersion": "1.0.0",
+  "codes": [
+    {
+      "code": "UNAUTHENTICATED",
+      "httpStatuses": [401],
+      "postgresCodes": [],
+      "messagePatterns": ["UNAUTHENTICATED"],
+      "retryable": false,
+      "clientAction": "Attempt single silent refresh; if failed, clear session and prompt Sign In."
+    },
+    {
+      "code": "SUSPENDED",
+      "httpStatuses": [403],
+      "postgresCodes": [],
+      "messagePatterns": ["SUSPENDED"],
+      "retryable": false,
+      "clientAction": "Display suspended account notice and disable write controls."
+    },
+    {
+      "code": "FORBIDDEN",
+      "httpStatuses": [403],
+      "postgresCodes": ["42501"],
+      "messagePatterns": ["FORBIDDEN", "CANNOT_BAN_SELF", "FORBIDDEN_PROFILE_PRIVILEGE_CHANGE"],
+      "retryable": false,
+      "clientAction": "Display permission denied message; never retry."
+    },
+    {
+      "code": "VALIDATION_ERROR",
+      "httpStatuses": [400],
+      "postgresCodes": ["22P02", "23514"],
+      "messagePatterns": ["VALIDATION_ERROR", "INVALID_PARENT_POST", "PARENT_THREAD_MISMATCH", "CABINET_VENUE_MISMATCH", "REVIEW_NOTE_REQUIRED"],
+      "retryable": false,
+      "clientAction": "Highlight invalid form fields with actionable text."
+    },
+    {
+      "code": "NOT_FOUND",
+      "httpStatuses": [404],
+      "postgresCodes": ["PGRST116"],
+      "messagePatterns": ["NOT_FOUND", "CABINET_NOT_FOUND"],
+      "retryable": false,
+      "clientAction": "Show not-found state and navigate back."
+    },
+    {
+      "code": "CONFLICT",
+      "httpStatuses": [409],
+      "postgresCodes": ["23505"],
+      "messagePatterns": ["STALE_REVISION", "ALREADY_REVIEWED", "SOLE_ADMIN_BLOCKED"],
+      "retryable": false,
+      "clientAction": "If client_request_id 23505 -> treat as idempotent success; if STALE_REVISION -> reload latest revision; if SOLE_ADMIN_BLOCKED -> prompt admin transfer."
+    },
+    {
+      "code": "RATE_LIMITED",
+      "httpStatuses": [429],
+      "postgresCodes": ["P0001"],
+      "messagePatterns": ["RATE_LIMITED", "COOLDOWN_ACTIVE"],
+      "retryable": true,
+      "clientAction": "Preserve draft input and display cooldown guidance."
+    },
+    {
+      "code": "PARTIAL_STORAGE_CLEANUP",
+      "httpStatuses": [502],
+      "postgresCodes": [],
+      "messagePatterns": ["PARTIAL_STORAGE_CLEANUP"],
+      "retryable": true,
+      "clientAction": "Inform user that account remains intact and safe to retry deletion."
+    },
+    {
+      "code": "INTERNAL_ERROR",
+      "httpStatuses": [500, 502, 503, 504],
+      "postgresCodes": [],
+      "messagePatterns": [],
+      "retryable": true,
+      "clientAction": "Preserve draft and offer manual retry with same client_request_id."
+    }
+  ]
+}

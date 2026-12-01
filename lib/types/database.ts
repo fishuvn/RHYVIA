@@ -121,11 +121,12 @@ export type VenuePhoto = {
   id: string;
   venue_id: string;
   cabinet_id: string | null;
-  uploaded_by: string;
+  uploaded_by: string | null;
   media_url: string;
   caption: string | null;
   photo_type: VenuePhotoType;
   is_cover: boolean;
+  client_request_id?: string | null;
   created_at: string;
 };
 
@@ -139,7 +140,7 @@ export type ProblemReport = {
   id: string;
   venue_id: string;
   cabinet_id: string | null;
-  reporter_id: string;
+  reporter_id: string | null;
   category: ReportCategory;
   severity: ReportSeverity;
   title: string;
@@ -150,6 +151,7 @@ export type ProblemReport = {
   resolved_by: string | null;
   resolved_at: string | null;
   resolution_note: string | null;
+  client_request_id?: string | null;
   created_at: string;
 };
 
@@ -220,13 +222,14 @@ export type VenueChangeRequest = {
   request_type: ChangeRequestType;
   venue_id: string | null;
   base_revision_id: string | null;
-  submitted_by: string;
+  submitted_by: string | null;
   payload: VenueChangeRequestPayload;
   reason: string;
   status: ChangeRequestStatus;
   reviewed_by: string | null;
   reviewed_at: string | null;
   review_note: string | null;
+  client_request_id?: string | null;
   created_at: string;
 };
 
@@ -257,7 +260,7 @@ export type ForumThread = {
   category_id: string;
   venue_id: string | null;
   game_id: string | null;
-  author_id: string;
+  author_id: string | null;
   title: string;
   body: string;
   is_pinned: boolean;
@@ -265,6 +268,7 @@ export type ForumThread = {
   is_hidden: boolean;
   reply_count: number;
   last_activity_at: string;
+  client_request_id?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -273,9 +277,10 @@ export type ForumPost = {
   id: string;
   thread_id: string;
   parent_id: string | null;
-  author_id: string;
+  author_id: string | null;
   body: string;
   is_hidden: boolean;
+  client_request_id?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -289,7 +294,7 @@ export type ForumVote = {
 
 export type ContentFlag = {
   id: string;
-  reporter_id: string;
+  reporter_id: string | null;
   target_type: ContentFlagTargetType;
   target_id: string;
   reason: string;

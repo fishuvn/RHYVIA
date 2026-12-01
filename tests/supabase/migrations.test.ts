@@ -239,6 +239,124 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202611290002_forum_and_songs.sql',
       '202611290003_rls_and_rpcs.sql',
       '202611300001_media_attachments.sql',
+      '202612010001_mobile_readiness.sql',
+      '202612010002_notifications_v1.sql',
     ]);
+  });
+
+  it('enforces M0 mobile readiness, atomic rate limits, idempotency, notifications RLS, and rollback invariants', () => {
+    const m5 = readSql('supabase/migrations/202612010001_mobile_readiness.sql');
+    const m6 = readSql('supabase/migrations/202612010002_notifications_v1.sql');
+    const m0Down = readSql('supabase/rollbacks/20261201_mobile_readiness_down.sql');
+    const fullRollback = readSql('supabase/rollback.sql');
+    const combinedM0 = `${m5}\n${m6}`;
+
+    // 1. Every new M0 table has RLS enabled
+    const newTables = [
+      'rate_limit_buckets',
+      'app_config',
+      'notifications',
+      'notification_preferences',
+      'device_push_tokens',
+      'notification_deliveries',
+    ];
+    for (const table of newTables) {
+      expect(combinedM0, `Missing CREATE TABLE ${table}`).toMatch(
+        new RegExp(`CREATE TABLE IF NOT EXISTS\\s+public\\.${table}\\b`, 'i')
+      );
+      expect(combinedM0, `Missing ENABLE ROW LEVEL SECURITY on ${table}`).toMatch(
+        new RegExp(`ALTER TABLE\\s+public\\.${table}\\s+ENABLE ROW LEVEL SECURITY`, 'i')
+      );
+    }
+
+    // Server-only tables must have ZERO client policies
+    expect(combinedM0).not.toMatch(/CREATE POLICY.*ON\s+public\.rate_limit_buckets/i);
+    expect(combinedM0).not.toMatch(/CREATE POLICY.*ON\s+public\.notification_deliveries/i);
+
+    // 2. Every SECURITY DEFINER function in M0 pins search_path = public, extensions, pg_temp
+    const definerBlocks = combinedM0.split(/CREATE OR REPLACE FUNCTION/i).slice(1);
+    let m0DefinerCount = 0;
+    for (const block of definerBlocks) {
+      const header = block.split(/AS\s+\$\$/i)[0] ?? '';
+      if (/SECURITY DEFINER/i.test(header)) {
+        m0DefinerCount += 1;
+        expect(header, 'M0 SECURITY DEFINER missing pinned search_path + pg_temp').toMatch(
+          /SET\s+search_path\s*=\s*public,\s*extensions,\s*pg_temp/i
+        );
+      }
+    }
+    expect(m0DefinerCount).toBeGreaterThanOrEqual(16);
+
+    // 3. All 6 user-authored FKs relaxed to ON DELETE SET NULL for account-delete
+    for (const fkTable of [
+      'problem_reports',
+      'venue_change_requests',
+      'venue_photos',
+      'forum_threads',
+      'forum_posts',
+      'content_flags',
+    ]) {
+      expect(m5, `Missing ON DELETE SET NULL on ${fkTable}`).toMatch(
+        new RegExp(`ALTER TABLE\\s+public\\.${fkTable}[\\s\\S]*?ON DELETE SET NULL`, 'i')
+      );
+    }
+
+    // 4. Atomic concurrency-safe rate limiting + idempotent retry skip
+    expect(m5).toMatch(/pg_advisory_xact_lock/i);
+    expect(m5).toMatch(/ON CONFLICT \(user_id, action, bucket_start\)/i);
+    expect(m5).toMatch(/USING ERRCODE = 'P0001'/i);
+    expect(m5).toMatch(/v_is_duplicate/i);
+    for (const idempTable of [
+      'problem_reports',
+      'venue_change_requests',
+      'venue_photos',
+      'forum_threads',
+      'forum_posts',
+    ]) {
+      expect(m5, `Missing client_request_id unique index on ${idempTable}`).toMatch(
+        new RegExp(`idx_${idempTable}_idempotency`, 'i')
+      );
+    }
+
+    // 5. All 5 new atomic RPCs + 2 client notification RPCs + 3 internal worker RPCs
+    for (const rpc of [
+      'toggle_forum_vote',
+      'mod_update_problem_report',
+      'mod_resolve_content_flag',
+      'mod_upsert_song',
+      'mod_upsert_game',
+      'register_push_token',
+      'mark_all_notifications_read',
+      'enqueue_notification',
+      'claim_notification_deliveries',
+      'complete_notification_delivery',
+    ]) {
+      expect(combinedM0, `Missing M0 RPC ${rpc}`).toMatch(
+        new RegExp(`CREATE OR REPLACE FUNCTION\\s+public\\.${rpc}\\s*\\(`, 'i')
+      );
+      expect(m0Down, `M0 down script missing DROP FUNCTION ${rpc}`).toMatch(
+        new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${rpc}\\b`, 'i')
+      );
+      expect(fullRollback, `Full rollback missing DROP FUNCTION ${rpc}`).toMatch(
+        new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${rpc}\\b`, 'i')
+      );
+    }
+
+    // 6. Push notification concurrency, dedupe, mention cap, hourly push cap, token cap, ban purge
+    expect(m6).toMatch(/FOR UPDATE OF d SKIP LOCKED/i);
+    expect(m6).toMatch(/lease_expires_at/i);
+    expect(m6).toMatch(/idx_notifications_dedupe/i);
+    expect(m6).toMatch(/LIMIT 5/i);
+    expect(m6).toMatch(/v_recent_pushes >= 15/i);
+    expect(m6).toMatch(/OFFSET 10/i);
+    expect(m6).toMatch(/DELETE FROM public\.device_push_tokens WHERE user_id = NEW\.id/i);
+    expect(m6).toMatch(/IMMUTABLE_NOTIFICATION_FIELDS/i);
+
+    // 7. M0 down script explicitly warns about irreversible account deletion / FK behavior
+    expect(m0Down).toMatch(/IRREVERSIBLE/i);
+    for (const table of newTables) {
+      expect(m0Down).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
+      expect(fullRollback).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
+    }
   });
 });

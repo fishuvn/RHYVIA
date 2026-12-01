@@ -92,6 +92,12 @@ export function mapSupabaseActionError(
       'You already confirmed this cabinet recently. Please wait 15 minutes before confirming again.'
     );
   }
+  if (msg.includes('RATE_LIMITED')) {
+    return fail('RATE_LIMITED', 'You are performing this action too quickly. Please wait a moment and try again.');
+  }
+  if (msg.includes('INVALID_PARENT_POST') || msg.includes('PARENT_THREAD_MISMATCH')) {
+    return fail('VALIDATION_ERROR', 'The reply you are responding to is unavailable.');
+  }
   if (msg.includes('CANNOT_BAN_SELF')) {
     return fail('FORBIDDEN', 'Admins cannot ban or demote their own account.');
   }

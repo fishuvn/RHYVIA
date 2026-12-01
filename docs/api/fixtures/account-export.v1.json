@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "2026-12-01.v1",
+  "exportedAt": "2026-12-01T00:00:00.000Z",
+  "user": {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "email": "player@rhyvia.app"
+  },
+  "data": {
+    "profile": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "username": "arcade_scout",
+      "display_name": "Arcade Scout",
+      "role": "user",
+      "is_banned": false
+    },
+    "problemReports": [],
+    "venueChangeRequests": [],
+    "venuePhotos": [],
+    "forumThreads": [],
+    "forumPosts": [],
+    "forumVotes": [],
+    "notifications": [],
+    "notificationPreferences": {
+      "user_id": "11111111-1111-4111-8111-111111111111",
+      "push_enabled": true,
+      "forum_replies": true,
+      "forum_mentions": true,
+      "venue_updates": true,
+      "report_updates": true
+    },
+    "registeredDevices": [
+      {
+        "platform": "android",
+        "provider": "fcm",
+        "environment": "production",
+        "app_version": "1.0.0",
+        "last_seen_at": "2026-12-01T00:00:00.000Z"
+      }
+    ]
+  }
+}

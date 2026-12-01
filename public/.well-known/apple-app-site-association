@@ -1,0 +1,42 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "REPLACE_WITH_APPLE_TEAM_ID.app.rhyvia.apple"
+        ],
+        "components": [
+          {
+            "/": "/auth/callback*",
+            "comment": "Supabase OAuth PKCE callback"
+          },
+          {
+            "/": "/auth/reset-password*",
+            "comment": "Password recovery deep link"
+          },
+          {
+            "/": "/venues/*",
+            "comment": "Arcade venue detail and submission links"
+          },
+          {
+            "/": "/songs*",
+            "comment": "Rhythm-game song and chart database links"
+          },
+          {
+            "/": "/forum/*",
+            "comment": "Community forum thread and reply links"
+          },
+          {
+            "/": "/profile*",
+            "comment": "Account security and contribution notifications"
+          }
+        ]
+      }
+    ]
+  },
+  "webcredentials": {
+    "apps": [
+      "REPLACE_WITH_APPLE_TEAM_ID.app.rhyvia.apple"
+    ]
+  }
+}

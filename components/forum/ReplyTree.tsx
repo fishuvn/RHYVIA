@@ -18,6 +18,7 @@ import {
 } from '@/actions/forum';
 import { SafeMarkdownBody } from '@/components/forum/SafeMarkdownBody';
 import { Badge } from '@/components/ui/Badge';
+import { DELETED_USER_HANDLE } from '@/lib/auth/deleted-user';
 import { Button } from '@/components/ui/Button';
 import { Textarea } from '@/components/ui/Input';
 import type { ForumPostTreeNode, ForumThreadPermissions } from '@/lib/data/forum';
@@ -144,7 +145,9 @@ function ReplyNodeItem({
       <div className={isHidden ? 'opacity-70' : undefined}>
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
           <span className="font-semibold text-ink">{authorLabel}</span>
-          <span className="text-ink-muted">@{node.author.username}</span>
+          {node.author.username !== DELETED_USER_HANDLE ? (
+            <span className="text-ink-muted">@{node.author.username}</span>
+          ) : null}
           {node.author.role === 'moderator' || node.author.role === 'admin' ? (
             <Badge variant="cobalt" className="px-2 py-0 text-[11px]">
               {node.author.role === 'admin' ? 'Admin' : 'Moderator'}

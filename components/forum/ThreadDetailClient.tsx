@@ -3,6 +3,7 @@
 import { useState, useTransition } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { DELETED_USER_HANDLE } from '@/lib/auth/deleted-user';
 import {
   AlertCircle,
   ArrowBigUp,
@@ -228,7 +229,9 @@ export function ThreadDetailClient({ detail }: ThreadDetailClientProps) {
 
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line pb-4 text-xs text-ink-muted">
           <span className="font-semibold text-ink">{authorLabel}</span>
-          <span>@{thread.author.username}</span>
+          {thread.author.username !== DELETED_USER_HANDLE ? (
+            <span>@{thread.author.username}</span>
+          ) : null}
           {thread.author.role === 'moderator' || thread.author.role === 'admin' ? (
             <Badge variant="cobalt" className="px-2 py-0 text-[11px]">
               {thread.author.role === 'admin' ? 'Admin' : 'Moderator'}

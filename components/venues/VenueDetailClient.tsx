@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button, buttonLinkClasses } from '@/components/ui/Button';
+import { formatAuthorAttribution, isOwnedByCurrentUser } from '@/lib/auth/deleted-user';
 import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select, Textarea } from '@/components/ui/Input';
 import { Modal } from '@/components/ui/Modal';
@@ -552,14 +553,14 @@ export function VenueDetailClient({
                       )}
                     </div>
                     <p className="mt-1 text-xs text-ink-muted">
-                      {rep.category.replace('_', ' ')} &middot; Reported by @
-                      {rep.reporter_username ?? 'player'} &middot;{' '}
+                      {rep.category.replace('_', ' ')} &middot; Reported by{' '}
+                      {formatAuthorAttribution(rep.reporter_username)} &middot;{' '}
                       {formatRelativeTime(rep.created_at)}
                     </p>
                   </div>
 
                   {canWrite &&
-                  currentUserId === rep.reporter_id &&
+                  isOwnedByCurrentUser(currentUserId, rep.reporter_id) &&
                   rep.status === 'open' ? (
                     <Button
                       size="sm"
@@ -1006,7 +1007,7 @@ export function VenueDetailClient({
                   <div>
                     <p className="font-semibold text-ink">{thread.title}</p>
                     <p className="mt-1 text-xs text-ink-muted">
-                      @{thread.author_username ?? 'player'}
+                      {formatAuthorAttribution(thread.author_username)}
                       {thread.category_name ? ` · ${thread.category_name}` : ''} &middot;{' '}
                       {formatRelativeTime(thread.last_activity_at)}
                     </p>

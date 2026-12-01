@@ -10,6 +10,7 @@ import { Modal } from '@/components/ui/Modal';
 import { addVenuePhotoAction, deleteVenuePhotoAction } from '@/actions/venue-photos';
 import { uploadVenuePhotoFile } from '@/lib/media/upload';
 import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
+import { formatAuthorAttribution, isOwnedByCurrentUser } from '@/lib/auth/deleted-user';
 import type { VenueCabinetWithGame, VenuePhotoWithAuthor } from '@/lib/data/venue-detail';
 import type { VenuePhotoType } from '@/lib/types/database';
 import { formatRelativeTime } from '@/lib/utils';
@@ -318,10 +319,11 @@ export function VenuePhotoGallery({
             ) : null}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
               <span>
-                Uploaded by @{lightboxPhoto.uploader_username ?? 'player'} &middot;{' '}
+                Uploaded by {formatAuthorAttribution(lightboxPhoto.uploader_username)} &middot;{' '}
                 {formatRelativeTime(lightboxPhoto.created_at)}
               </span>
-              {(canModerate || (canWrite && currentUserId === lightboxPhoto.uploaded_by)) ? (
+              {(canModerate ||
+                (canWrite && isOwnedByCurrentUser(currentUserId, lightboxPhoto.uploaded_by))) ? (
                 <Button
                   size="sm"
                   variant="danger"

@@ -25,8 +25,18 @@ BEGIN;
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 
 -- -----------------------------------------------------------------------------
--- 2. Drop all 10 application RPCs
+-- 2. Drop all application RPCs (core + M0 mobile readiness + notifications)
 -- -----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.complete_notification_delivery(uuid, text, text, timestamptz, boolean);
+DROP FUNCTION IF EXISTS public.claim_notification_deliveries(integer, integer);
+DROP FUNCTION IF EXISTS public.enqueue_notification(uuid, uuid, text, text, text, text, text, uuid, text);
+DROP FUNCTION IF EXISTS public.mark_all_notifications_read();
+DROP FUNCTION IF EXISTS public.register_push_token(text, text, text, text, text, text);
+DROP FUNCTION IF EXISTS public.mod_upsert_game(text, text, text, text, text, boolean, integer);
+DROP FUNCTION IF EXISTS public.mod_upsert_song(jsonb, jsonb);
+DROP FUNCTION IF EXISTS public.mod_resolve_content_flag(uuid, text, boolean);
+DROP FUNCTION IF EXISTS public.mod_update_problem_report(uuid, text, text, text, text, boolean);
+DROP FUNCTION IF EXISTS public.toggle_forum_vote(text, uuid);
 DROP FUNCTION IF EXISTS public.search_songs(text, text, text, text, numeric, numeric, text, text, integer, integer);
 DROP FUNCTION IF EXISTS public.set_user_ban(uuid, boolean, boolean);
 DROP FUNCTION IF EXISTS public.revert_venue_revision(uuid, uuid, text);
@@ -48,6 +58,14 @@ ALTER TABLE IF EXISTS public.venue_change_requests
 -- -----------------------------------------------------------------------------
 -- 4. Drop tables in strict reverse dependency order
 -- -----------------------------------------------------------------------------
+-- Notifications, rate limiting & mobile app_config (M0)
+DROP TABLE IF EXISTS public.notification_deliveries;
+DROP TABLE IF EXISTS public.device_push_tokens;
+DROP TABLE IF EXISTS public.notification_preferences;
+DROP TABLE IF EXISTS public.notifications;
+DROP TABLE IF EXISTS public.rate_limit_buckets;
+DROP TABLE IF EXISTS public.app_config;
+
 -- Song database
 DROP TABLE IF EXISTS public.song_charts;
 DROP TABLE IF EXISTS public.songs;
@@ -82,6 +100,13 @@ DROP FUNCTION IF EXISTS public.is_mod_or_admin();
 DROP FUNCTION IF EXISTS public.is_not_banned();
 DROP FUNCTION IF EXISTS public.current_user_role();
 
+DROP FUNCTION IF EXISTS public.notify_on_profile_security_change();
+DROP FUNCTION IF EXISTS public.notify_on_problem_report_update();
+DROP FUNCTION IF EXISTS public.notify_on_venue_change_decision();
+DROP FUNCTION IF EXISTS public.notify_on_forum_post();
+DROP FUNCTION IF EXISTS public.guard_notification_update();
+DROP FUNCTION IF EXISTS public.enforce_write_rate_limit();
+DROP FUNCTION IF EXISTS public.consume_rate_limit(uuid, text, integer, integer);
 DROP FUNCTION IF EXISTS public.sync_approved_venue_photos();
 DROP FUNCTION IF EXISTS public.guard_problem_report_media_update();
 DROP FUNCTION IF EXISTS public.validate_venue_photo_cabinet();

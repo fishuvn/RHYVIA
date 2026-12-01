@@ -1,5 +1,6 @@
 import { createServerSupabaseClient, type ProfileSummary } from '@/lib/supabase/server';
 import { CANONICAL_RHYTHM_GAMES } from '@/lib/data/games-catalog';
+import { makeDeletedAuthorSummary } from '@/lib/auth/deleted-user';
 import { buildReplyTree, type ReplyTreeNode } from '@/lib/forum/tree';
 import type { ForumCategory, UserRole } from '@/lib/types/database';
 
@@ -134,7 +135,7 @@ export interface ForumPostItem {
   id: string;
   thread_id: string;
   parent_id: string | null;
-  author_id: string;
+  author_id: string | null;
   body: string;
   is_hidden: boolean;
   created_at: string;
@@ -443,12 +444,7 @@ export async function listForumThreads(
   };
 
   let items: ForumThreadListItem[] = (rows as unknown as RawThreadRow[]).map((row) => {
-    const author = unwrapRelation(row.profiles) ?? {
-      id: '',
-      username: 'unknown',
-      display_name: null,
-      role: 'user' as UserRole,
-    };
+    const author = unwrapRelation(row.profiles) ?? makeDeletedAuthorSummary();
     return {
       id: row.id,
       title: row.title,
@@ -647,7 +643,7 @@ export async function getForumThreadDetail(
     id: string;
     thread_id: string;
     parent_id: string | null;
-    author_id: string;
+    author_id: string | null;
     body: string;
     is_hidden: boolean;
     created_at: string;
@@ -702,12 +698,7 @@ export async function getForumThreadDetail(
     updated_at: post.updated_at,
     vote_count: postVoteCounts.get(post.id) ?? 0,
     user_has_voted: postUserVotes.has(post.id),
-    author: unwrapRelation(post.profiles) ?? {
-      id: post.author_id,
-      username: 'unknown',
-      display_name: null,
-      role: 'user',
-    },
+    author: unwrapRelation(post.profiles) ?? makeDeletedAuthorSummary(),
   }));
 
   const nestedPosts = buildReplyTree(flatPosts);
@@ -727,12 +718,7 @@ export async function getForumThreadDetail(
       last_activity_at: rawThread.last_activity_at,
       created_at: rawThread.created_at,
       updated_at: rawThread.updated_at,
-      author: unwrapRelation(rawThread.profiles) ?? {
-        id: '',
-        username: 'unknown',
-        display_name: null,
-        role: 'user',
-      },
+      author: unwrapRelation(rawThread.profiles) ?? makeDeletedAuthorSummary(),
       category: unwrapRelation(rawThread.forum_categories),
       venue: unwrapRelation(rawThread.venues),
       game: unwrapRelation(rawThread.games),
