@@ -205,11 +205,15 @@ try {
   psql(fs.readFileSync(path.join(ROOT, 'supabase/seed.sql'), 'utf8'));
 
   // -------------------------------------------------------------------------
-  // 1. Verify exact pg_proc privileges for ALL 32 RHYVIA SECURITY DEFINER fns
+  // 1. Verify exact pg_proc privileges for ALL RHYVIA SECURITY DEFINER fns
+  //    (dynamically validated against explicit classification sets — no obsolete hardcoded count)
   // -------------------------------------------------------------------------
   const serviceOnly = new Set([
+    'claim_media_deletion_jobs',
     'claim_notification_deliveries',
+    'complete_media_deletion_job',
     'complete_notification_delivery',
+    'enqueue_media_deletion_on_entity_delete',
     'enqueue_notification',
     'consume_rate_limit',
     'enforce_write_rate_limit',
@@ -244,6 +248,8 @@ try {
   ]);
   const publicDefiner = new Set(['is_mod_or_admin']);
 
+  const expectedClassified = new Set([...serviceOnly, ...authOrModOnly, ...publicDefiner]);
+
   const rawRows = psql(`
     SELECT json_agg(json_build_object(
       'name', p.proname,
@@ -259,7 +265,11 @@ try {
     WHERE n.nspname = 'public' AND p.prosecdef = true;
   `);
   const definers = JSON.parse(rawRows);
-  assert.equal(definers.length, 32, `Expected 32 SECURITY DEFINER functions, got ${definers.length}`);
+  const discoveredNames = new Set(definers.map((fn) => fn.name));
+  const missingFromDb = [...expectedClassified].filter((name) => !discoveredNames.has(name));
+  const unclassifiedInDb = [...discoveredNames].filter((name) => !expectedClassified.has(name));
+  assert.deepEqual(missingFromDb, [], `Expected SECURITY DEFINER functions missing from DB: ${missingFromDb.join(', ')}`);
+  assert.deepEqual(unclassifiedInDb, [], `Unclassified SECURITY DEFINER functions found in DB: ${unclassifiedInDb.join(', ')}`);
 
   for (const fn of definers) {
     assert.ok(
@@ -282,7 +292,7 @@ try {
       throw new Error(`Unclassified SECURITY DEFINER function: ${fn.name}`);
     }
   }
-  console.log('[pg-security] PASS: All 32 SECURITY DEFINER ACLs & search_path verified.');
+  console.log(`[pg-security] PASS: All ${definers.length} SECURITY DEFINER ACLs & search_path verified.`);
 
   // Seed test users (normal user, moderator, admin) + 1 venue + 1 cabinet
   const USER_A = '11111111-1111-4111-8111-111111111111';
@@ -485,6 +495,67 @@ try {
     COMMIT;
   `);
 
+  // -------------------------------------------------------------------------
+  // 5. Gate E1 Security Hardening: M8 RPC ACLs, F-B09 account-delete guard,
+  //    F-B11 private report-media bucket, and F-DB03 full rollback + restore
+  // -------------------------------------------------------------------------
+  for (const m8Stmt of [
+    'SELECT * FROM public.claim_media_deletion_jobs(5, 60);',
+    "SELECT public.complete_media_deletion_job('00000000-0000-4000-8000-000000000001'::uuid, true, NULL);",
+  ]) {
+    for (const role of ['anon', 'authenticated']) {
+      const err = psql(
+        `BEGIN; SET LOCAL ROLE ${role}; ${role === 'authenticated' ? `SET LOCAL request.jwt.claim.sub = '${USER_A}';` : ''} ${m8Stmt} ROLLBACK;`,
+        { expectFail: true }
+      );
+      assert.match(err, /permission denied|FORBIDDEN/i, `Role ${role} must be blocked from M8 RPC: ${m8Stmt}`);
+    }
+  }
+
+  // Verify F-B11: report-media bucket is private (public = false)
+  const reportBucketPublic = psql(`SELECT public FROM storage.buckets WHERE id = 'report-media';`);
+  assert.equal(reportBucketPublic, 'f', 'report-media bucket must be private (public = false)');
+
+  // Verify F-B09: authenticated non-mod cannot mutate problem_reports.media_url,
+  // while service_role CAN clear media_url/media_type during account-delete cleanup
+  psql(`
+    INSERT INTO public.problem_reports (venue_id, reporter_id, category, severity, title, description, media_url, media_type)
+    SELECT id, '${USER_A}', 'hardware_issue', 'medium', 'Sticky button', 'P1 button 3 sticks on play.', 'https://cdn.rhyvia.app/m/rm/test.jpg', 'image'
+    FROM public.venues WHERE slug = 'test-arcade';
+  `);
+
+  const authMutErr = psql(
+    `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_A}';
+     UPDATE public.problem_reports SET media_url = NULL, media_type = NULL WHERE reporter_id = '${USER_A}';
+     ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(authMutErr, /IMMUTABLE_REPORT_FIELDS/i, 'Non-mod authenticated user must be blocked from clearing problem_reports.media_url');
+
+  const clearedCount = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    UPDATE public.problem_reports SET media_url = NULL, media_type = NULL WHERE reporter_id = '${USER_A}';
+    SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}' AND media_url IS NULL AND media_type IS NULL;
+    COMMIT;
+  `);
+  assert.equal(Number(clearedCount), 1, 'service_role must be able to clear problem_reports.media_url during account deletion');
+
+  // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
+  // and re-applying all migrations + seed restores full schema & RLS cleanly.
+  console.log('[pg-security] Testing full supabase/rollback.sql + forward restore...');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollback.sql'), 'utf8'));
+  const remainingTables = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('spatial_ref_sys');`);
+  assert.equal(Number(remainingTables), 0, `Expected 0 RHYVIA public tables after rollback.sql, got ${remainingTables}`);
+
+  for (const file of migFiles) {
+    psql(fs.readFileSync(path.join(migDir, file), 'utf8'));
+  }
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/seed.sql'), 'utf8'));
+  const restoredRlsOff = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('spatial_ref_sys') AND rowsecurity = false;`);
+  assert.equal(Number(restoredRlsOff), 0, 'Every restored RHYVIA public table must have RLS enabled');
+
+  console.log('[pg-security] PASS: Gate E1 security hardening, account-delete guard, and full rollback/restore verified.');
   console.log('[pg-security] PASS: Positive workflows verified (anon, authenticated, triggers, mod, admin, service_role).');
   console.log('[pg-security] ALL POSTGRESQL PRIVILEGE & AUTHORIZATION TESTS PASSED!');
 } finally {

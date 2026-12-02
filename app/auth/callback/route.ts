@@ -1,9 +1,11 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { resolveRequestOrigin } from '@/lib/auth/origin';
 import { sanitizeNextPath } from '@/lib/auth/safe-next';
 
 export async function GET(request: NextRequest) {
-  const { searchParams, origin } = request.nextUrl;
+  const { searchParams } = request.nextUrl;
+  const origin = await resolveRequestOrigin();
   const code = searchParams.get('code');
   const nextPath = sanitizeNextPath(searchParams.get('next'), '/map');
 

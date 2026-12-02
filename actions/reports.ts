@@ -23,12 +23,17 @@ export async function submitProblemReportAction(input: {
   severity: string;
   title: string;
   description: string;
+  mediaId?: string | null;
   mediaUrl?: string | null;
   mediaType?: 'image' | 'video' | null;
 }): Promise<ActionResult<{ id: string }>> {
   const { profile } = await getCurrentUserWithProfile();
   const guard = checkWritePermission(profile);
   if (!guard.ok) return guard;
+
+  if (input.mediaId && !uuidSchema.safeParse(input.mediaId).success) {
+    return fail('VALIDATION_ERROR', 'Invalid media ID.');
+  }
 
   const parsed = problemReportSchema.safeParse({
     venueId: input.venueId,
@@ -37,8 +42,8 @@ export async function submitProblemReportAction(input: {
     severity: input.severity,
     title: input.title,
     description: input.description,
-    mediaUrl: input.mediaUrl || null,
-    mediaType: input.mediaType || null,
+    mediaUrl: input.mediaId ? null : input.mediaUrl || null,
+    mediaType: input.mediaId ? null : input.mediaType || null,
   });
 
   if (!parsed.success) {
@@ -54,19 +59,61 @@ export async function submitProblemReportAction(input: {
     return fail('UNCONFIGURED', 'Supabase is not configured.');
   }
 
+  let verifiedMediaId: string | null = null;
+  if (input.mediaId) {
+    const { data: mediaRecord, error: mediaErr } = await supabase
+      .from('media_objects')
+      .select('id, owner_id, purpose, visibility, status, deletion_status, entity_id')
+      .eq('id', input.mediaId)
+      .maybeSingle<{
+        id: string;
+        owner_id: string | null;
+        purpose: string;
+        visibility: string;
+        status: string;
+        deletion_status: string;
+        entity_id: string | null;
+      }>();
+
+    if (mediaErr) {
+      return mapSupabaseActionError(
+        'submitProblemReportAction',
+        mediaErr,
+        'Could not verify report attachment.'
+      );
+    }
+    if (!mediaRecord || mediaRecord.owner_id !== guard.data.id) {
+      return fail('FORBIDDEN', 'You can only attach report media that you own.');
+    }
+    if (
+      mediaRecord.purpose !== 'report_media' ||
+      mediaRecord.visibility !== 'private' ||
+      mediaRecord.status !== 'ready' ||
+      mediaRecord.deletion_status !== 'active'
+    ) {
+      return fail('VALIDATION_ERROR', 'Report attachment must be a finalized private image.');
+    }
+    verifiedMediaId = mediaRecord.id;
+  }
+
+  const insertPayload: Record<string, unknown> = {
+    venue_id: parsed.data.venueId,
+    cabinet_id: parsed.data.cabinetId ?? null,
+    reporter_id: guard.data.id,
+    category: parsed.data.category,
+    severity: parsed.data.severity,
+    title: parsed.data.title,
+    description: parsed.data.description,
+    media_url: verifiedMediaId ? null : parsed.data.mediaUrl ?? null,
+    media_type: verifiedMediaId ? null : parsed.data.mediaType ?? null,
+  };
+  if (verifiedMediaId) {
+    insertPayload.media_id = verifiedMediaId;
+  }
+
   const { data, error } = await supabase
     .from('problem_reports')
-    .insert({
-      venue_id: parsed.data.venueId,
-      cabinet_id: parsed.data.cabinetId ?? null,
-      reporter_id: guard.data.id,
-      category: parsed.data.category,
-      severity: parsed.data.severity,
-      title: parsed.data.title,
-      description: parsed.data.description,
-      media_url: parsed.data.mediaUrl ?? null,
-      media_type: parsed.data.mediaType ?? null,
-    })
+    .insert(insertPayload)
     .select('id')
     .single();
 

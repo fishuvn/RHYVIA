@@ -318,17 +318,23 @@ export class SupabaseMediaRepository implements MediaRepository {
   }
 
   async markFailed(mediaId: string, failureCode: string): Promise<void> {
-    await this.admin
+    const { error } = await this.admin
       .from('media_objects')
       .update({ status: 'failed', failure_code: failureCode.slice(0, 64) })
       .eq('id', mediaId);
+    if (error) {
+      throw new Error(`Failed to mark media failed: ${error.message}`);
+    }
   }
 
   async markDeleted(mediaId: string, deletedAt: string): Promise<void> {
-    await this.admin
+    const { error } = await this.admin
       .from('media_objects')
       .update({ status: 'deleted', deletion_status: 'deleted', deleted_at: deletedAt })
       .eq('id', mediaId);
+    if (error) {
+      throw new Error(`Failed to mark media deleted: ${error.message}`);
+    }
   }
 
   async markPendingDeleteAndEnqueue(input: {
@@ -339,13 +345,16 @@ export class SupabaseMediaRepository implements MediaRepository {
     reason: MediaDeletionReason;
     lastErrorCode?: string | null;
   }): Promise<void> {
-    await this.admin
+    const { error: updateError } = await this.admin
       .from('media_objects')
       .update({ status: 'pending_delete', deletion_status: 'queued' })
       .eq('id', input.mediaId)
       .neq('deletion_status', 'deleted');
+    if (updateError) {
+      throw new Error(`Failed to queue media for deletion: ${updateError.message}`);
+    }
 
-    await this.admin.from('media_deletion_outbox').insert({
+    const { error: insertError } = await this.admin.from('media_deletion_outbox').insert({
       media_object_id: input.mediaId,
       provider: input.provider,
       bucket: input.bucket,
@@ -354,6 +363,9 @@ export class SupabaseMediaRepository implements MediaRepository {
       status: 'pending',
       last_error_code: input.lastErrorCode?.slice(0, 64) ?? null,
     });
+    if (insertError && insertError.code !== '23505') {
+      throw new Error(`Failed to enqueue media deletion outbox job: ${insertError.message}`);
+    }
   }
 
   async claimDeletionJobs(limit: number, leaseSeconds: number): Promise<MediaDeletionOutboxRecord[]> {
@@ -370,11 +382,14 @@ export class SupabaseMediaRepository implements MediaRepository {
     succeeded: boolean,
     errorCode?: string | null
   ): Promise<void> {
-    await this.admin.rpc('complete_media_deletion_job', {
+    const { error } = await this.admin.rpc('complete_media_deletion_job', {
       p_job_id: jobId,
       p_succeeded: succeeded,
       p_error_code: errorCode ?? null,
     });
+    if (error) {
+      throw new Error(`Failed to complete media deletion job: ${error.message}`);
+    }
   }
 
   async listExpiredPendingUploads(nowIso: string, limit: number): Promise<MediaObjectRecord[]> {
@@ -398,15 +413,18 @@ export class SupabaseMediaRepository implements MediaRepository {
   }): Promise<void> {
     if (input.record.purpose === 'avatar') {
       const displayUrl = input.record.variants.thumb ?? input.canonicalUrl;
-      await this.admin
+      const { error } = await this.admin
         .from('profiles')
         .update({
           avatar_media_id: input.record.id,
           avatar_url: displayUrl,
         })
         .eq('id', input.actorId);
+      if (error) {
+        throw new Error(`Failed to attach avatar media to profile: ${error.message}`);
+      }
     } else if (input.record.purpose === 'venue_photo' && input.record.entityId && input.photoType) {
-      await this.admin.from('venue_photos').insert({
+      const { error } = await this.admin.from('venue_photos').insert({
         venue_id: input.record.entityId,
         cabinet_id: input.cabinetId ?? null,
         uploaded_by: input.actorId,
@@ -416,6 +434,9 @@ export class SupabaseMediaRepository implements MediaRepository {
         photo_type: input.photoType,
         is_cover: false,
       });
+      if (error) {
+        throw new Error(`Failed to attach venue photo media: ${error.message}`);
+      }
     }
   }
 }
@@ -437,16 +458,13 @@ export function createConfiguredMediaService():
   }
 
   const publicProvider = new CloudflareR2Provider(r2Validation.config);
-  const privateProvider =
-    r2Validation.config.privateBucket !== r2Validation.config.bucket
-      ? new CloudflareR2Provider({
-          ...r2Validation.config,
-          bucket: r2Validation.config.privateBucket,
-          publicBaseUrl: null,
-          imagesTransformEnabled: false,
-          imagesTransformBaseUrl: null,
-        })
-      : publicProvider;
+  const privateProvider = new CloudflareR2Provider({
+    ...r2Validation.config,
+    bucket: r2Validation.config.privateBucket,
+    publicBaseUrl: null,
+    imagesTransformEnabled: false,
+    imagesTransformBaseUrl: null,
+  });
   const repository = new SupabaseMediaRepository(admin);
   const service = new MediaService({
     repository,

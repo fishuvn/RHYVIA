@@ -53,11 +53,60 @@ export async function addVenuePhotoAction(input: {
   const supabase = await createServerSupabaseClient();
   if (!supabase) return fail('UNCONFIGURED', 'Supabase is not configured.');
 
+  let canonicalMediaUrl = parsed.data.mediaUrl;
+
+  if (input.mediaId) {
+    const { data: mediaRecord, error: mediaErr } = await supabase
+      .from('media_objects')
+      .select('id, owner_id, purpose, status, deletion_status, entity_id, variants')
+      .eq('id', input.mediaId)
+      .maybeSingle<{
+        id: string;
+        owner_id: string | null;
+        purpose: string;
+        status: string;
+        deletion_status: string;
+        entity_id: string | null;
+        variants?: Record<string, string> | null;
+      }>();
+
+    if (mediaErr) {
+      return mapSupabaseActionError('addVenuePhotoAction', mediaErr, 'Could not verify venue photo media.');
+    }
+    if (!mediaRecord || mediaRecord.owner_id !== guard.data.id) {
+      return fail('FORBIDDEN', 'You can only attach venue photo media that you own.');
+    }
+    if (
+      mediaRecord.purpose !== 'venue_photo' ||
+      mediaRecord.status !== 'ready' ||
+      mediaRecord.deletion_status !== 'active'
+    ) {
+      return fail('VALIDATION_ERROR', 'Venue photo media must be finalized and active.');
+    }
+    if (mediaRecord.entity_id && mediaRecord.entity_id !== parsed.data.venueId) {
+      return fail('FORBIDDEN', 'This media asset belongs to a different venue.');
+    }
+
+    const verifiedVariants = Object.values(mediaRecord.variants ?? {}).filter(
+      (v): v is string => typeof v === 'string' && v.length > 0
+    );
+    const derivedUrl =
+      mediaRecord.variants?.detail ??
+      mediaRecord.variants?.card ??
+      (verifiedVariants.includes(parsed.data.mediaUrl) ? parsed.data.mediaUrl : null) ??
+      (verifiedVariants.length === 0 ? parsed.data.mediaUrl : null);
+
+    if (!derivedUrl) {
+      return fail('VALIDATION_ERROR', 'Photo URL does not match verified media record.');
+    }
+    canonicalMediaUrl = derivedUrl;
+  }
+
   const insertPayload: Record<string, unknown> = {
     venue_id: parsed.data.venueId,
     cabinet_id: parsed.data.cabinetId ?? null,
     uploaded_by: guard.data.id,
-    media_url: parsed.data.mediaUrl,
+    media_url: canonicalMediaUrl,
     caption: parsed.data.caption ?? null,
     photo_type: parsed.data.photoType,
     is_cover: false,

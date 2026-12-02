@@ -1,6 +1,7 @@
 export const DEFAULT_MAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
 export const DEFAULT_DARK_MAP_STYLE_URL = 'https://tiles.openfreemap.org/styles/dark';
 export const DEFAULT_SITE_URL = 'http://localhost:3000';
+export const CANONICAL_PRODUCTION_SITE_URL = 'https://rhyvia.app';
 
 export interface PublicEnv {
   supabaseUrl: string | null;

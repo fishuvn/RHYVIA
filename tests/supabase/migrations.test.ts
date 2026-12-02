@@ -244,6 +244,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612020001_m3_venue_discovery.sql',
       '202612020002_harden_rpc_execute_grants.sql',
       '202612020003_m8_media_infrastructure.sql',
+      '202612030001_gate_e1_security_hardening.sql',
     ]);
   });
 

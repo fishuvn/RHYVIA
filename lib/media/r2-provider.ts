@@ -140,14 +140,20 @@ export class CloudflareR2Provider implements MediaStorageProvider {
 
   async createPresignedUpload(input: PresignedUploadRequest): Promise<PresignedUploadGrant> {
     assertSafeKey(input.objectKey);
+    if (!Number.isInteger(input.contentLength) || input.contentLength <= 0) {
+      throw new Error('Presigned upload requires a positive integer contentLength.');
+    }
     const now = input.now ?? this.nowImpl();
     const expires = Math.min(900, Math.max(60, Math.floor(input.expiresInSeconds)));
     const { amzDate, dateStamp } = formatAmzDate(now);
     const credentialScope = `${dateStamp}/${R2_REGION}/${R2_SERVICE}/aws4_request`;
     const canonicalUri = encodeObjectPath(this.bucket, input.objectKey);
 
-    const signedHeaders = 'content-type;host';
-    const canonicalHeaders = `content-type:${input.contentType}\nhost:${this.host}\n`;
+    // Sign exact Content-Length alongside Content-Type and Host so R2 rejects oversized or mismatched PUTs at the edge.
+    // Browsers, Ktor, and URLSession automatically transmit the exact Content-Length from the request body;
+    // omitting Content-Length from returned `headers` avoids CORS preflight bloat and Ktor UnsafeHeaderException.
+    const signedHeaders = 'content-length;content-type;host';
+    const canonicalHeaders = `content-length:${input.contentLength}\ncontent-type:${input.contentType}\nhost:${this.host}\n`;
     const queryParams: Array<[string, string]> = [
       ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
       ['X-Amz-Credential', `${this.config.accessKeyId}/${credentialScope}`],
