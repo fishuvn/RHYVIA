@@ -436,11 +436,22 @@ export function createConfiguredMediaService():
     return { ok: false, message: r2Validation.message };
   }
 
-  const provider = new CloudflareR2Provider(r2Validation.config);
+  const publicProvider = new CloudflareR2Provider(r2Validation.config);
+  const privateProvider =
+    r2Validation.config.privateBucket !== r2Validation.config.bucket
+      ? new CloudflareR2Provider({
+          ...r2Validation.config,
+          bucket: r2Validation.config.privateBucket,
+          publicBaseUrl: null,
+          imagesTransformEnabled: false,
+          imagesTransformBaseUrl: null,
+        })
+      : publicProvider;
   const repository = new SupabaseMediaRepository(admin);
   const service = new MediaService({
     repository,
-    provider,
+    provider: publicProvider,
+    privateProvider,
     delivery: {
       publicBaseUrl: r2Validation.config.publicBaseUrl,
       imagesTransformEnabled: r2Validation.config.imagesTransformEnabled,

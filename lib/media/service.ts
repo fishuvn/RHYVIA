@@ -108,6 +108,7 @@ export interface MediaDeliveryConfig {
 export interface MediaServiceDeps {
   repository: MediaRepository;
   provider: MediaStorageProvider;
+  privateProvider?: MediaStorageProvider;
   delivery: MediaDeliveryConfig;
   processor?: MediaImageProcessor;
   now?: () => Date;
@@ -143,6 +144,7 @@ function resolveEntityTypeForPurpose(purpose: MediaPurpose): MediaEntityType {
 export class MediaService {
   private readonly repo: MediaRepository;
   private readonly provider: MediaStorageProvider;
+  private readonly privateProvider: MediaStorageProvider;
   private readonly delivery: MediaDeliveryConfig;
   private readonly processor: MediaImageProcessor;
   private readonly now: () => Date;
@@ -151,10 +153,21 @@ export class MediaService {
   constructor(deps: MediaServiceDeps) {
     this.repo = deps.repository;
     this.provider = deps.provider;
+    this.privateProvider = deps.privateProvider ?? deps.provider;
     this.delivery = deps.delivery;
     this.processor = deps.processor ?? new LocalSafeImageProcessor();
     this.now = deps.now ?? (() => new Date());
     this.generateId = deps.generateId ?? (() => crypto.randomUUID());
+  }
+
+  private storageForVisibility(visibility: MediaObjectRecord['visibility']): MediaStorageProvider {
+    return visibility === 'private' ? this.privateProvider : this.provider;
+  }
+
+  private storageForBucket(bucket: string, visibility?: MediaObjectRecord['visibility']): MediaStorageProvider {
+    if (bucket === this.privateProvider.bucket) return this.privateProvider;
+    if (bucket === this.provider.bucket) return this.provider;
+    return visibility === 'private' ? this.privateProvider : this.provider;
   }
 
   async authorizeUpload(
@@ -234,7 +247,8 @@ export class MediaService {
           60,
           Math.floor((new Date(existing.uploadExpiresAt).getTime() - now.getTime()) / 1000)
         );
-        const grant = await this.provider.createPresignedUpload({
+        const existingStorage = this.storageForBucket(existing.bucket, existing.visibility);
+        const grant = await existingStorage.createPresignedUpload({
           objectKey: existing.objectKey,
           contentType: existing.mimeType,
           contentLength: existing.expectedByteSize,
@@ -297,7 +311,8 @@ export class MediaService {
       now,
     });
     const visibility = MEDIA_PURPOSE_VISIBILITY[input.purpose];
-    const uploadGrant = await this.provider.createPresignedUpload({
+    const targetStorage = this.storageForVisibility(visibility);
+    const uploadGrant = await targetStorage.createPresignedUpload({
       objectKey,
       contentType: mimeType,
       contentLength: input.byteSize,
@@ -308,8 +323,8 @@ export class MediaService {
     const record = await this.repo.createPendingMedia({
       id: mediaId,
       ownerId: actor.id,
-      provider: this.provider.providerName,
-      bucket: this.provider.bucket,
+      provider: targetStorage.providerName,
+      bucket: targetStorage.bucket,
       objectKey,
       purpose: input.purpose,
       visibility,
@@ -423,9 +438,10 @@ export class MediaService {
     }
 
     const maxBytes = MEDIA_PURPOSE_MAX_BYTES[record.purpose];
+    const recordStorage = this.storageForBucket(record.bucket, record.visibility);
 
     try {
-      const head = await this.provider.headObject(record.objectKey);
+      const head = await recordStorage.headObject(record.objectKey);
       if (!head) {
         await this.repo.markFailed(record.id, 'OBJECT_NOT_FOUND');
         return err(404, 'NOT_FOUND', 'Uploaded media object was not found in storage.');
@@ -439,7 +455,7 @@ export class MediaService {
         );
       }
 
-      const rawBytes = await this.provider.getObjectBytes(record.objectKey, maxBytes);
+      const rawBytes = await recordStorage.getObjectBytes(record.objectKey, maxBytes);
       if (!rawBytes) {
         await this.repo.markFailed(record.id, 'OBJECT_NOT_FOUND');
         return err(404, 'NOT_FOUND', 'Uploaded media object was not found in storage.');
@@ -458,7 +474,7 @@ export class MediaService {
 
       // Overwrite stored source object with EXIF/GPS-stripped bytes whenever metadata was present
       if (processed.data.metadataRemoved) {
-        await this.provider.putObject({
+        await recordStorage.putObject({
           objectKey: record.objectKey,
           body: processed.data.sanitizedBytes,
           contentType: processed.data.mimeType,
@@ -562,7 +578,8 @@ export class MediaService {
       if (record.ownerId !== actor.id && !isModOrAdmin(actor)) {
         return err(403, 'FORBIDDEN', 'Private media access denied.');
       }
-      const signed = await this.provider.createPresignedDownload({
+      const privateStorage = this.storageForBucket(record.bucket, 'private');
+      const signed = await privateStorage.createPresignedDownload({
         objectKey: record.objectKey,
         expiresInSeconds: this.delivery.signedReadTtlSeconds,
         responseCacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
@@ -663,8 +680,9 @@ export class MediaService {
 
     const reason: MediaDeletionReason = reasonOverride ?? (isOwner ? 'user_delete' : 'mod_delete');
 
+    const recordStorage = this.storageForBucket(record.bucket, record.visibility);
     try {
-      const outcome = await this.provider.deleteObject(record.objectKey);
+      const outcome = await recordStorage.deleteObject(record.objectKey);
       if (outcome.deleted) {
         await this.repo.markDeleted(record.id, this.now().toISOString());
         return {
@@ -736,8 +754,9 @@ export class MediaService {
     let retried = 0;
 
     for (const job of jobs) {
+      const jobStorage = this.storageForBucket(job.bucket);
       try {
-        await this.provider.deleteObject(job.objectKey);
+        await jobStorage.deleteObject(job.objectKey);
         await this.repo.completeDeletionJob(job.id, true, null);
         completed += 1;
       } catch (caught) {
@@ -770,8 +789,9 @@ export class MediaService {
 
   private async failAndScheduleCleanup(record: MediaObjectRecord, code: string): Promise<void> {
     await this.repo.markFailed(record.id, code);
+    const recordStorage = this.storageForBucket(record.bucket, record.visibility);
     try {
-      await this.provider.deleteObject(record.objectKey);
+      await recordStorage.deleteObject(record.objectKey);
       await this.repo.markDeleted(record.id, this.now().toISOString());
     } catch {
       await this.repo.markPendingDeleteAndEnqueue({
@@ -790,7 +810,8 @@ export class MediaService {
     idempotentReplay: boolean
   ): Promise<CompleteUploadResponse> {
     if (record.visibility === 'private') {
-      const signed = await this.provider.createPresignedDownload({
+      const privateStorage = this.storageForBucket(record.bucket, 'private');
+      const signed = await privateStorage.createPresignedDownload({
         objectKey: record.objectKey,
         expiresInSeconds: this.delivery.signedReadTtlSeconds,
         responseCacheControl: PRIVATE_MEDIA_CACHE_CONTROL,

@@ -4,6 +4,7 @@ export interface CloudflareR2Config {
   provider: 'cloudflare_r2';
   accountId: string;
   bucket: string;
+  privateBucket: string;
   accessKeyId: string;
   secretAccessKey: string;
   endpoint: string;
@@ -119,6 +120,16 @@ export function validateCloudflareR2Config(
     };
   }
 
+  const privateBucketRaw = clean(source.CLOUDFLARE_R2_PRIVATE_BUCKET);
+  const privateBucket = privateBucketRaw ?? bucket!;
+  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(privateBucket)) {
+    return {
+      ok: false,
+      missing: ['CLOUDFLARE_R2_PRIVATE_BUCKET'],
+      message: 'CLOUDFLARE_R2_PRIVATE_BUCKET must be a valid S3/R2 bucket name (3-63 chars, alphanumeric and hyphens).',
+    };
+  }
+
   const endpointOverride = clean(source.CLOUDFLARE_R2_ENDPOINT);
   const endpoint = (endpointOverride ?? `https://${accountId!}.r2.cloudflarestorage.com`).replace(
     /\/+$/,
@@ -158,6 +169,7 @@ export function validateCloudflareR2Config(
       provider: 'cloudflare_r2',
       accountId: accountId!,
       bucket: bucket!,
+      privateBucket,
       accessKeyId: accessKeyId!,
       secretAccessKey: secretAccessKey!,
       endpoint,

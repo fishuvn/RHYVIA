@@ -640,6 +640,7 @@ describe('M8 Cloudflare R2 SigV4 Adapter (Mocked Fetch, Zero Live Calls)', () =>
         provider: 'cloudflare_r2',
         accountId: 'acc123',
         bucket: 'rhyvia-media-staging',
+        privateBucket: 'rhyvia-media-private-staging',
         accessKeyId: 'TEST_KEY_ID',
         secretAccessKey: 'SUPER_SECRET_NEVER_LOG',
         endpoint: 'https://acc123.r2.cloudflarestorage.com',
@@ -916,5 +917,63 @@ describe('M8 MediaService Lifecycle & Shared Golden Contract Parity', () => {
     expect(outcome.ok).toBe(true);
     expect(enqueueSpy).toHaveBeenCalledWith(USER_A.id);
     expect(clearRefsSpy).toHaveBeenCalledWith(USER_A.id);
+  });
+
+  it('routes public venue/avatar media to public bucket and private report_media strictly to private bucket', async () => {
+    const repo = new InMemoryMediaRepo();
+    const publicProvider = new InMemoryStorageProvider();
+    const privateProvider = new InMemoryStorageProvider();
+    Object.defineProperty(privateProvider, 'bucket', { value: 'rhyvia-media-private-staging' });
+
+    const service = new MediaService({
+      repository: repo,
+      provider: publicProvider,
+      privateProvider,
+      delivery: {
+        publicBaseUrl: 'https://pub-example.r2.dev',
+        imagesTransformEnabled: false,
+        imagesTransformBaseUrl: null,
+        uploadTtlSeconds: 300,
+        signedReadTtlSeconds: 300,
+      },
+      now: () => new Date('2026-12-02T15:00:00.000Z'),
+    });
+
+    const pubAuth = await service.authorizeUpload(USER_A, {
+      purpose: 'venue_photo',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '66666666-6666-4666-8666-666666666666',
+    });
+    expect(pubAuth.ok).toBe(true);
+    if (pubAuth.ok) {
+      expect(pubAuth.data.upload.url).toContain('/rhyvia-media-staging/');
+      expect((await repo.findById(pubAuth.data.mediaId))?.bucket).toBe('rhyvia-media-staging');
+    }
+
+    const privAuth = await service.authorizeUpload(USER_A, {
+      purpose: 'report_media',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '77777777-7777-4777-8777-777777777777',
+    });
+    expect(privAuth.ok).toBe(true);
+    if (!privAuth.ok) return;
+    expect(privAuth.data.visibility).toBe('private');
+    expect(privAuth.data.upload.url).toContain('/rhyvia-media-private-staging/');
+    expect((await repo.findById(privAuth.data.mediaId))?.bucket).toBe('rhyvia-media-private-staging');
+
+    await privateProvider.putObject({
+      objectKey: privAuth.data.objectKey,
+      body: buildTestPng(320, 240),
+      contentType: 'image/png',
+      cacheControl: 'private, no-store',
+    });
+    const completed = await service.completeUpload(USER_A, privAuth.data.mediaId);
+    expect(completed.ok).toBe(true);
+    if (completed.ok) {
+      expect(completed.data.canonicalUrl).toContain('/rhyvia-media-private-staging/');
+      expect(completed.data.canonicalUrl).not.toContain('pub-example.r2.dev');
+    }
   });
 });
