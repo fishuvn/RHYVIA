@@ -32,6 +32,8 @@ tags:
     description: Public cabinet-aware arcade venue discovery, detail, and geocoding endpoints.
   - name: Songs
     description: Public rhythm-game song and chart catalog search endpoints.
+  - name: Media
+    description: Server-authorized Cloudflare R2 media upload, completion, signed private delivery, and deletion lifecycle (M8).
   - name: Account
     description: Authenticated user account export and permanent deletion Edge Functions.
   - name: Internal
@@ -486,6 +488,20 @@ paths:
           $ref: '#/components/responses/ErrorResponse'
         '404':
           $ref: '#/components/responses/ErrorResponse'
+  /api/v1/media/internal/outbox-drain:
+    post:
+      tags: [Internal]
+      operationId: drainMediaDeletionOutbox
+      summary: Internal server-only media deletion outbox drain and expired pending upload sweeper (M8)
+      security:
+        - MediaWorkerSecretHeader: []
+      responses:
+        '200':
+          description: Outbox batch and expired pending-upload sweep processed
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
   /functions/v1/account-export:
     get:
       tags: [Account]
@@ -541,6 +557,10 @@ components:
       type: apiKey
       in: header
       name: X-Rhyvia-Webhook-Secret
+    MediaWorkerSecretHeader:
+      type: apiKey
+      in: header
+      name: x-rhyvia-media-worker-secret
   responses:
     ErrorResponse:
       description: Standardized error payload
@@ -568,6 +588,7 @@ components:
       type: object
       required: [error]
       properties:
+        code: { type: string }
         error: { type: string }
         message: { type: string }
         retryable: { type: boolean }
