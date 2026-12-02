@@ -667,6 +667,17 @@ describe('M8 Cloudflare R2 SigV4 Adapter (Mocked Fetch, Zero Live Calls)', () =>
     expect(grant.url).toContain('X-Amz-Signature=');
     expect(grant.url).not.toContain('SUPER_SECRET_NEVER_LOG');
 
+    // Presigned GET with response-cache-control must sort uppercase X-Amz-* BEFORE lowercase response-* (ASCII SigV4 order)
+    const dlGrant = await provider.createPresignedDownload({
+      objectKey: key,
+      expiresInSeconds: 300,
+      responseCacheControl: 'private, no-store, max-age=0',
+      now: new Date('2026-12-02T14:00:00.000Z'),
+    });
+    expect(dlGrant.url.indexOf('X-Amz-Algorithm=')).toBeLessThan(
+      dlGrant.url.indexOf('response-cache-control=')
+    );
+
     const del = await provider.deleteObject(key);
     expect(del).toEqual({ deleted: true, alreadyMissing: false });
     expect(calls).toBe(2);

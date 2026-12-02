@@ -77,11 +77,17 @@ function encodeObjectPath(bucket: string, objectKey: string): string {
   return `/${segments.join('/')}`;
 }
 
+function asciiCompare(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function buildCanonicalQueryString(params: Array<[string, string]>): string {
   return [...params]
     .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
     .sort(([aKey, aVal], [bKey, bVal]) =>
-      aKey === bKey ? aVal.localeCompare(bVal) : aKey.localeCompare(bKey)
+      aKey === bKey ? asciiCompare(aVal, bVal) : asciiCompare(aKey, bKey)
     )
     .map(([k, v]) => `${k}=${v}`)
     .join('&');
@@ -335,7 +341,7 @@ export class CloudflareR2Provider implements MediaStorageProvider {
           headerEntries.push([k.toLowerCase(), v.trim()]);
         }
       }
-      headerEntries.sort(([a], [b]) => a.localeCompare(b));
+      headerEntries.sort(([a], [b]) => asciiCompare(a, b));
 
       const canonicalHeaders = `${headerEntries.map(([k, v]) => `${k}:${v}`).join('\n')}\n`;
       const signedHeaders = headerEntries.map(([k]) => k).join(';');
