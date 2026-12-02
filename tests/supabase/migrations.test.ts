@@ -243,6 +243,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612010002_notifications_v1.sql',
       '202612020001_m3_venue_discovery.sql',
       '202612020002_harden_rpc_execute_grants.sql',
+      '202612020003_m8_media_infrastructure.sql',
     ]);
   });
 
@@ -433,6 +434,8 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       'complete_notification_delivery',
       'enqueue_notification',
       'consume_rate_limit',
+      'claim_media_deletion_jobs',
+      'complete_media_deletion_job',
     ];
     const internalTriggerFns = [
       'enforce_write_rate_limit',
@@ -445,6 +448,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       'sync_approved_venue_photos',
       'sync_thread_reply_stats',
       'validate_venue_photo_cabinet',
+      'enqueue_media_deletion_on_entity_delete',
     ];
     const authenticatedOnlyFns = [
       'confirm_cabinet_working',
@@ -503,17 +507,18 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     }
 
     // 3. Service-role-only RPCs & internal triggers MUST revoke PUBLIC, anon, authenticated and grant ONLY service_role
+    const grantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql')}`;
     for (const fn of [...serviceOnlyRpcs, ...internalTriggerFns]) {
       expect(
-        hardeningSql,
+        grantSources,
         `Service-only function ${fn} must revoke EXECUTE from PUBLIC, anon, authenticated`
       ).toMatch(
         new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon,\\s*authenticated;`, 'i')
       );
-      expect(hardeningSql, `Service-only function ${fn} must grant EXECUTE only to service_role`).toMatch(
+      expect(grantSources, `Service-only function ${fn} must grant EXECUTE only to service_role`).toMatch(
         new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO service_role;`, 'i')
       );
-      expect(hardeningSql, `Service-only function ${fn} must never grant EXECUTE to anon or authenticated`).not.toMatch(
+      expect(grantSources, `Service-only function ${fn} must never grant EXECUTE to anon or authenticated`).not.toMatch(
         new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO[^;]*\\b(?:anon|authenticated)\\b`, 'i')
       );
     }
@@ -582,10 +587,48 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     }
 
     // 8. Paired rollback must never re-grant anon/authenticated on service-only RPCs
+    const allDownRevokes = `${hardeningDown}\n${readSql('supabase/rollbacks/20261202_m8_media_infrastructure_down.sql')}`;
     for (const fn of serviceOnlyRpcs) {
-      expect(hardeningDown).toMatch(
+      expect(allDownRevokes).toMatch(
         new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon,\\s*authenticated;`, 'i')
       );
+    }
+  });
+
+  it('enforces M8 media infrastructure additive schema, private report invariant, outbox isolation, and paired rollback', () => {
+    const m8 = readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql');
+    const m8Down = readSql('supabase/rollbacks/20261202_m8_media_infrastructure_down.sql');
+    const fullRollback = readSql('supabase/rollback.sql');
+
+    // Additive-only: never modifies legacy storage.buckets or storage.objects
+    expect(m8).not.toMatch(/INSERT\s+INTO\s+storage\.buckets/i);
+    expect(m8).not.toMatch(/UPDATE\s+storage\.buckets/i);
+    expect(m8).not.toMatch(/ON\s+storage\.objects/i);
+
+    for (const table of ['media_objects', 'media_deletion_outbox']) {
+      expect(m8).toMatch(new RegExp(`CREATE TABLE IF NOT EXISTS\\s+public\\.${table}\\b`, 'i'));
+      expect(m8).toMatch(new RegExp(`ALTER TABLE\\s+public\\.${table}\\s+ENABLE ROW LEVEL SECURITY`, 'i'));
+      expect(m8Down).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
+      expect(fullRollback).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
+    }
+
+    // Server-only deletion outbox has zero client policies; media_objects has SELECT only
+    expect(m8).not.toMatch(/CREATE POLICY.*ON\s+public\.media_deletion_outbox/i);
+    expect(m8).not.toMatch(/CREATE POLICY.*ON\s+public\.media_objects[\s\S]*?FOR\s+(?:INSERT|UPDATE|DELETE)/i);
+
+    // Report privacy invariant & durable SKIP LOCKED worker claim
+    expect(m8).toContain("CHECK (purpose <> 'report_media' OR visibility = 'private')");
+    expect(m8).toMatch(/FOR UPDATE OF d SKIP LOCKED/i);
+    expect(m8).toMatch(/dead_letter/i);
+
+    // Paired down script drops all M8 functions and additive columns
+    for (const fn of [
+      'claim_media_deletion_jobs',
+      'complete_media_deletion_job',
+      'enqueue_media_deletion_on_entity_delete',
+    ]) {
+      expect(m8Down).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
+      expect(fullRollback).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
     }
   });
 });

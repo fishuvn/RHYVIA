@@ -42,6 +42,7 @@ export type Profile = {
   username: string;
   display_name: string | null;
   avatar_url: string | null;
+  avatar_media_id?: string | null;
   bio: string | null;
   home_country: string | null;
   role: UserRole;
@@ -55,6 +56,7 @@ export interface ProfileSummary {
   username: string;
   display_name: string | null;
   avatar_url: string | null;
+  avatar_media_id?: string | null;
   bio: string | null;
   home_country: string | null;
   role: UserRole;
@@ -123,7 +125,9 @@ export type VenuePhoto = {
   venue_id: string;
   cabinet_id: string | null;
   uploaded_by: string | null;
+  media_id?: string | null;
   media_url: string;
+  variants?: { thumb?: string; card?: string; detail?: string } | null;
   caption: string | null;
   photo_type: VenuePhotoType;
   is_cover: boolean;

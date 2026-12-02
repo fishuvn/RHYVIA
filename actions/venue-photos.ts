@@ -2,7 +2,7 @@
 
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
-import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
+import { getPublicEnv } from '@/lib/env';
 import {
   checkWritePermission,
   fail,
@@ -10,6 +10,9 @@ import {
   ok,
   type ActionResult,
 } from '@/lib/errors';
+import { parseLegacySupabaseStorageUrl } from '@/lib/media/keys';
+import { createConfiguredMediaService } from '@/lib/media/supabase-repository';
+import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
 import { venuePhotoUploadSchema } from '@/lib/validation/schemas';
 
 const uuidSchema = z.string().uuid();
@@ -19,6 +22,7 @@ export async function addVenuePhotoAction(input: {
   venueSlug: string;
   cabinetId?: string | null;
   mediaUrl: string;
+  mediaId?: string | null;
   caption?: string | null;
   photoType: string;
 }): Promise<ActionResult<{ id: string }>> {
@@ -42,20 +46,29 @@ export async function addVenuePhotoAction(input: {
     );
   }
 
+  if (input.mediaId && !uuidSchema.safeParse(input.mediaId).success) {
+    return fail('VALIDATION_ERROR', 'Invalid media ID.');
+  }
+
   const supabase = await createServerSupabaseClient();
   if (!supabase) return fail('UNCONFIGURED', 'Supabase is not configured.');
 
+  const insertPayload: Record<string, unknown> = {
+    venue_id: parsed.data.venueId,
+    cabinet_id: parsed.data.cabinetId ?? null,
+    uploaded_by: guard.data.id,
+    media_url: parsed.data.mediaUrl,
+    caption: parsed.data.caption ?? null,
+    photo_type: parsed.data.photoType,
+    is_cover: false,
+  };
+  if (input.mediaId) {
+    insertPayload.media_id = input.mediaId;
+  }
+
   const { data, error } = await supabase
     .from('venue_photos')
-    .insert({
-      venue_id: parsed.data.venueId,
-      cabinet_id: parsed.data.cabinetId ?? null,
-      uploaded_by: guard.data.id,
-      media_url: parsed.data.mediaUrl,
-      caption: parsed.data.caption ?? null,
-      photo_type: parsed.data.photoType,
-      is_cover: false,
-    })
+    .insert(insertPayload)
     .select('id')
     .single<{ id: string }>();
 
@@ -67,10 +80,25 @@ export async function addVenuePhotoAction(input: {
   return ok({ id: data.id });
 }
 
+interface VenuePhotoDeleteTarget {
+  id: string;
+  uploaded_by: string | null;
+  media_url: string;
+  media_id?: string | null;
+}
+
+/**
+ * Deletes a venue photo reliably without orphaning its backing storage object.
+ * - Verifies photo existence and caller ownership (or moderator/admin role).
+ * - For M8 `media_id` objects: deletes via MediaService (immediate delete or durable outbox queue).
+ * - For legacy Supabase Storage objects (`venue-media`): removes the Storage object BEFORE deleting
+ *   the DB row and fails closed if object deletion fails, so the DB never claims deletion succeeded
+ *   while the Storage blob remains orphaned.
+ */
 export async function deleteVenuePhotoAction(
   photoId: string,
   venueSlug: string
-): Promise<ActionResult<{ deleted: boolean }>> {
+): Promise<ActionResult<{ deleted: boolean; deletionStatus: 'deleted' | 'queued' }>> {
   const { profile } = await getCurrentUserWithProfile();
   const guard = checkWritePermission(profile);
   if (!guard.ok) return guard;
@@ -82,12 +110,72 @@ export async function deleteVenuePhotoAction(
   const supabase = await createServerSupabaseClient();
   if (!supabase) return fail('UNCONFIGURED', 'Supabase is not configured.');
 
-  const { error } = await supabase.from('venue_photos').delete().eq('id', photoId);
+  const { data: target, error: fetchError } = await supabase
+    .from('venue_photos')
+    .select('id, uploaded_by, media_url, media_id')
+    .eq('id', photoId)
+    .maybeSingle<VenuePhotoDeleteTarget>();
 
-  if (error) {
-    return mapSupabaseActionError('deleteVenuePhotoAction', error, 'Could not delete photo.');
+  if (fetchError) {
+    return mapSupabaseActionError('deleteVenuePhotoAction:fetch', fetchError, 'Could not load photo.');
+  }
+  if (!target) {
+    return fail('NOT_FOUND', 'Venue photo was not found.');
+  }
+
+  const isOwner = target.uploaded_by === guard.data.id;
+  const isMod = guard.data.role === 'moderator' || guard.data.role === 'admin';
+  if (!isOwner && !isMod) {
+    return fail('FORBIDDEN', 'You do not have permission to delete this photo.');
+  }
+
+  let deletionStatus: 'deleted' | 'queued' = 'deleted';
+
+  if (target.media_id) {
+    const configured = createConfiguredMediaService();
+    if (!configured.ok) {
+      return fail(
+        'INTERNAL_ERROR',
+        'Media storage deletion could not be executed because media storage is not configured.'
+      );
+    }
+    const mediaResult = await configured.service.deleteMedia(
+      guard.data,
+      target.media_id,
+      isOwner ? 'user_delete' : 'mod_delete'
+    );
+    if (!mediaResult.ok && mediaResult.error.code !== 'NOT_FOUND') {
+      return fail(
+        mediaResult.error.code === 'FORBIDDEN' ? 'FORBIDDEN' : 'INTERNAL_ERROR',
+        mediaResult.error.error
+      );
+    }
+    if (mediaResult.ok) {
+      deletionStatus = mediaResult.data.deletionStatus;
+    }
+  } else {
+    const { supabaseUrl } = getPublicEnv();
+    const legacyRef = parseLegacySupabaseStorageUrl(target.media_url, supabaseUrl);
+    if (legacyRef) {
+      const { error: storageError } = await supabase.storage
+        .from(legacyRef.bucket)
+        .remove([legacyRef.objectPath]);
+      if (storageError) {
+        console.error('[deleteVenuePhotoAction] storage remove error:', storageError.message);
+        return fail(
+          'INTERNAL_ERROR',
+          'Could not remove the underlying photo object from storage. Safe to retry.'
+        );
+      }
+    }
+  }
+
+  const { error: deleteError } = await supabase.from('venue_photos').delete().eq('id', photoId);
+
+  if (deleteError) {
+    return mapSupabaseActionError('deleteVenuePhotoAction', deleteError, 'Could not delete photo.');
   }
 
   revalidatePath(`/venues/${venueSlug}`);
-  return ok({ deleted: true });
+  return ok({ deleted: true, deletionStatus });
 }

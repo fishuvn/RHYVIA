@@ -1,0 +1,464 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { AuthGuardProfile } from '@/lib/errors';
+import { getPublicEnv } from '@/lib/env';
+import { validateCloudflareR2Config } from '@/lib/media/config';
+import { CloudflareR2Provider } from '@/lib/media/r2-provider';
+import { MediaService, type MediaRepository, type MediaUsageQuotaSnapshot } from '@/lib/media/service';
+import type {
+  AllowedMediaImageMime,
+  MediaDeletionOutboxRecord,
+  MediaDeletionReason,
+  MediaEntityType,
+  MediaObjectRecord,
+  MediaProviderName,
+  MediaPurpose,
+  MediaVariantMap,
+  MediaVisibility,
+} from '@/lib/media/types';
+import { createServerSupabaseClient } from '@/lib/supabase/server';
+
+interface MediaObjectRow {
+  id: string;
+  owner_id: string | null;
+  provider: MediaProviderName;
+  bucket: string;
+  object_key: string;
+  purpose: MediaPurpose;
+  visibility: MediaVisibility;
+  mime_type: AllowedMediaImageMime;
+  expected_byte_size: number;
+  byte_size: number | null;
+  width: number | null;
+  height: number | null;
+  orientation: number | null;
+  sha256_checksum: string | null;
+  exif_stripped: boolean;
+  variants: MediaVariantMap | null;
+  status: MediaObjectRecord['status'];
+  deletion_status: MediaObjectRecord['deletionStatus'];
+  client_request_id: string | null;
+  entity_type: MediaEntityType | null;
+  entity_id: string | null;
+  upload_expires_at: string;
+  finalized_at: string | null;
+  deleted_at: string | null;
+  failure_code: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface OutboxRow {
+  id: string;
+  media_object_id: string | null;
+  provider: MediaProviderName;
+  bucket: string;
+  object_key: string;
+  reason: MediaDeletionReason;
+  status: MediaDeletionOutboxRecord['status'];
+  attempts: number;
+  max_attempts: number;
+  next_attempt_at: string;
+  lease_expires_at: string | null;
+  last_error_code: string | null;
+}
+
+function mapMediaRow(row: MediaObjectRow): MediaObjectRecord {
+  return {
+    id: row.id,
+    ownerId: row.owner_id,
+    provider: row.provider,
+    bucket: row.bucket,
+    objectKey: row.object_key,
+    purpose: row.purpose,
+    visibility: row.visibility,
+    mimeType: row.mime_type,
+    expectedByteSize: Number(row.expected_byte_size),
+    byteSize: row.byte_size === null ? null : Number(row.byte_size),
+    width: row.width,
+    height: row.height,
+    orientation: row.orientation,
+    sha256Checksum: row.sha256_checksum,
+    exifStripped: Boolean(row.exif_stripped),
+    variants: row.variants ?? {},
+    status: row.status,
+    deletionStatus: row.deletion_status,
+    clientRequestId: row.client_request_id,
+    entityType: row.entity_type,
+    entityId: row.entity_id,
+    uploadExpiresAt: row.upload_expires_at,
+    finalizedAt: row.finalized_at,
+    deletedAt: row.deleted_at,
+    failureCode: row.failure_code,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapOutboxRow(row: OutboxRow): MediaDeletionOutboxRecord {
+  return {
+    id: row.id,
+    mediaObjectId: row.media_object_id,
+    provider: row.provider,
+    bucket: row.bucket,
+    objectKey: row.object_key,
+    reason: row.reason,
+    status: row.status,
+    attempts: row.attempts,
+    maxAttempts: row.max_attempts,
+    nextAttemptAt: row.next_attempt_at,
+    leaseExpiresAt: row.lease_expires_at,
+    lastErrorCode: row.last_error_code,
+  };
+}
+
+/**
+ * Server-only Supabase admin client for service-controlled media_objects and outbox mutations.
+ * Never imported in client components or browser bundles.
+ */
+export function createMediaAdminSupabaseClient(): SupabaseClient | null {
+  const { supabaseUrl } = getPublicEnv();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? '';
+  if (!supabaseUrl || !serviceRoleKey) return null;
+  return createClient(supabaseUrl, serviceRoleKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
+/**
+ * Resolves the authenticated caller from either a Bearer JWT (Android / Apple native clients)
+ * or Next.js Supabase SSR cookies (Web browser).
+ */
+export async function resolveMediaApiActor(request: Request): Promise<AuthGuardProfile | null> {
+  const authHeader = request.headers.get('authorization');
+  const { supabaseUrl, supabaseAnonKey } = getPublicEnv();
+  if (!supabaseUrl || !supabaseAnonKey) return null;
+
+  if (authHeader && /^Bearer\s+.+/i.test(authHeader)) {
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    const bearerClient = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      global: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const {
+      data: { user },
+      error,
+    } = await bearerClient.auth.getUser(token);
+    if (error || !user) return null;
+
+    const { data: profile } = await bearerClient
+      .from('profiles')
+      .select('id, role, is_banned')
+      .eq('id', user.id)
+      .maybeSingle<AuthGuardProfile>();
+    return profile ?? null;
+  }
+
+  const serverClient = await createServerSupabaseClient();
+  if (!serverClient) return null;
+  const {
+    data: { user },
+    error,
+  } = await serverClient.auth.getUser();
+  if (error || !user) return null;
+
+  const { data: profile } = await serverClient
+    .from('profiles')
+    .select('id, role, is_banned')
+    .eq('id', user.id)
+    .maybeSingle<AuthGuardProfile>();
+  return profile ?? null;
+}
+
+export class SupabaseMediaRepository implements MediaRepository {
+  constructor(private readonly admin: SupabaseClient) {}
+
+  async findById(mediaId: string): Promise<MediaObjectRecord | null> {
+    const { data, error } = await this.admin
+      .from('media_objects')
+      .select('*')
+      .eq('id', mediaId)
+      .maybeSingle<MediaObjectRow>();
+    if (error || !data) return null;
+    return mapMediaRow(data);
+  }
+
+  async findByOwnerAndClientRequestId(
+    ownerId: string,
+    clientRequestId: string
+  ): Promise<MediaObjectRecord | null> {
+    const { data, error } = await this.admin
+      .from('media_objects')
+      .select('*')
+      .eq('owner_id', ownerId)
+      .eq('client_request_id', clientRequestId)
+      .maybeSingle<MediaObjectRow>();
+    if (error || !data) return null;
+    return mapMediaRow(data);
+  }
+
+  async getUserQuotaUsage(ownerId: string, windowSeconds: number): Promise<MediaUsageQuotaSnapshot> {
+    const cutoff = new Date(Date.now() - windowSeconds * 1000).toISOString();
+    const [{ data: activeRows }, { count: recentCount }] = await Promise.all([
+      this.admin
+        .from('media_objects')
+        .select('byte_size, expected_byte_size')
+        .eq('owner_id', ownerId)
+        .in('status', ['pending_upload', 'processing', 'ready']),
+      this.admin
+        .from('media_objects')
+        .select('id', { count: 'exact', head: true })
+        .eq('owner_id', ownerId)
+        .gte('created_at', cutoff),
+    ]);
+
+    let activeTotalBytes = 0;
+    const rows = (activeRows ?? []) as Array<{ byte_size: number | null; expected_byte_size: number }>;
+    for (const row of rows) {
+      activeTotalBytes += Number(row.byte_size ?? row.expected_byte_size ?? 0);
+    }
+
+    return {
+      activeObjectCount: rows.length,
+      activeTotalBytes,
+      recentAuthorizations: recentCount ?? 0,
+    };
+  }
+
+  async createPendingMedia(input: {
+    id: string;
+    ownerId: string;
+    provider: MediaProviderName;
+    bucket: string;
+    objectKey: string;
+    purpose: MediaPurpose;
+    visibility: MediaVisibility;
+    mimeType: AllowedMediaImageMime;
+    expectedByteSize: number;
+    clientRequestId: string;
+    entityType: MediaEntityType | null;
+    entityId: string | null;
+    uploadExpiresAt: string;
+  }): Promise<MediaObjectRecord> {
+    const { data, error } = await this.admin
+      .from('media_objects')
+      .insert({
+        id: input.id,
+        owner_id: input.ownerId,
+        provider: input.provider,
+        bucket: input.bucket,
+        object_key: input.objectKey,
+        purpose: input.purpose,
+        visibility: input.visibility,
+        mime_type: input.mimeType,
+        expected_byte_size: input.expectedByteSize,
+        client_request_id: input.clientRequestId,
+        entity_type: input.entityType,
+        entity_id: input.entityId,
+        upload_expires_at: input.uploadExpiresAt,
+        status: 'pending_upload',
+        deletion_status: 'active',
+      })
+      .select('*')
+      .single<MediaObjectRow>();
+
+    if (error || !data) {
+      throw new Error(`Failed to create pending media object: ${error?.message ?? 'unknown'}`);
+    }
+    return mapMediaRow(data);
+  }
+
+  async markProcessing(mediaId: string): Promise<boolean> {
+    const { data, error } = await this.admin
+      .from('media_objects')
+      .update({ status: 'processing' })
+      .eq('id', mediaId)
+      .eq('status', 'pending_upload')
+      .select('id');
+    return !error && Array.isArray(data) && data.length === 1;
+  }
+
+  async markReady(input: {
+    mediaId: string;
+    byteSize: number;
+    width: number;
+    height: number;
+    orientation: number;
+    sha256Checksum: string;
+    exifStripped: boolean;
+    variants: MediaVariantMap;
+    finalizedAt: string;
+  }): Promise<MediaObjectRecord> {
+    const { data, error } = await this.admin
+      .from('media_objects')
+      .update({
+        status: 'ready',
+        deletion_status: 'active',
+        byte_size: input.byteSize,
+        width: input.width,
+        height: input.height,
+        orientation: input.orientation,
+        sha256_checksum: input.sha256Checksum,
+        exif_stripped: input.exifStripped,
+        variants: input.variants,
+        finalized_at: input.finalizedAt,
+        failure_code: null,
+      })
+      .eq('id', input.mediaId)
+      .select('*')
+      .single<MediaObjectRow>();
+
+    if (error || !data) {
+      throw new Error(`Failed to mark media ready: ${error?.message ?? 'unknown'}`);
+    }
+    return mapMediaRow(data);
+  }
+
+  async markFailed(mediaId: string, failureCode: string): Promise<void> {
+    await this.admin
+      .from('media_objects')
+      .update({ status: 'failed', failure_code: failureCode.slice(0, 64) })
+      .eq('id', mediaId);
+  }
+
+  async markDeleted(mediaId: string, deletedAt: string): Promise<void> {
+    await this.admin
+      .from('media_objects')
+      .update({ status: 'deleted', deletion_status: 'deleted', deleted_at: deletedAt })
+      .eq('id', mediaId);
+  }
+
+  async markPendingDeleteAndEnqueue(input: {
+    mediaId: string;
+    provider: MediaProviderName;
+    bucket: string;
+    objectKey: string;
+    reason: MediaDeletionReason;
+    lastErrorCode?: string | null;
+  }): Promise<void> {
+    await this.admin
+      .from('media_objects')
+      .update({ status: 'pending_delete', deletion_status: 'queued' })
+      .eq('id', input.mediaId)
+      .neq('deletion_status', 'deleted');
+
+    await this.admin.from('media_deletion_outbox').insert({
+      media_object_id: input.mediaId,
+      provider: input.provider,
+      bucket: input.bucket,
+      object_key: input.objectKey,
+      reason: input.reason,
+      status: 'pending',
+      last_error_code: input.lastErrorCode?.slice(0, 64) ?? null,
+    });
+  }
+
+  async claimDeletionJobs(limit: number, leaseSeconds: number): Promise<MediaDeletionOutboxRecord[]> {
+    const { data, error } = await this.admin.rpc('claim_media_deletion_jobs', {
+      p_limit: limit,
+      p_lease_seconds: leaseSeconds,
+    });
+    if (error || !Array.isArray(data)) return [];
+    return (data as OutboxRow[]).map(mapOutboxRow);
+  }
+
+  async completeDeletionJob(
+    jobId: string,
+    succeeded: boolean,
+    errorCode?: string | null
+  ): Promise<void> {
+    await this.admin.rpc('complete_media_deletion_job', {
+      p_job_id: jobId,
+      p_succeeded: succeeded,
+      p_error_code: errorCode ?? null,
+    });
+  }
+
+  async listExpiredPendingUploads(nowIso: string, limit: number): Promise<MediaObjectRecord[]> {
+    const { data, error } = await this.admin
+      .from('media_objects')
+      .select('*')
+      .eq('status', 'pending_upload')
+      .lte('upload_expires_at', nowIso)
+      .limit(limit);
+    if (error || !Array.isArray(data)) return [];
+    return (data as MediaObjectRow[]).map(mapMediaRow);
+  }
+
+  async attachMediaToEntity(input: {
+    record: MediaObjectRecord;
+    actorId: string;
+    canonicalUrl: string;
+    caption?: string | null;
+    photoType?: 'cabinet' | 'atmosphere' | 'entrance' | 'other';
+    cabinetId?: string | null;
+  }): Promise<void> {
+    if (input.record.purpose === 'avatar') {
+      const displayUrl = input.record.variants.thumb ?? input.canonicalUrl;
+      await this.admin
+        .from('profiles')
+        .update({
+          avatar_media_id: input.record.id,
+          avatar_url: displayUrl,
+        })
+        .eq('id', input.actorId);
+    } else if (input.record.purpose === 'venue_photo' && input.record.entityId && input.photoType) {
+      await this.admin.from('venue_photos').insert({
+        venue_id: input.record.entityId,
+        cabinet_id: input.cabinetId ?? null,
+        uploaded_by: input.actorId,
+        media_id: input.record.id,
+        media_url: input.record.variants.detail ?? input.canonicalUrl,
+        caption: input.caption ?? null,
+        photo_type: input.photoType,
+        is_cover: false,
+      });
+    }
+  }
+}
+
+export function createConfiguredMediaService():
+  | { ok: true; service: MediaService }
+  | { ok: false; message: string } {
+  const admin = createMediaAdminSupabaseClient();
+  if (!admin) {
+    return {
+      ok: false,
+      message: 'Media service requires server Supabase configuration (NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY).',
+    };
+  }
+
+  const r2Validation = validateCloudflareR2Config();
+  if (!r2Validation.ok) {
+    return { ok: false, message: r2Validation.message };
+  }
+
+  const publicProvider = new CloudflareR2Provider(r2Validation.config);
+  const privateProvider =
+    r2Validation.config.privateBucket !== r2Validation.config.bucket
+      ? new CloudflareR2Provider({
+          ...r2Validation.config,
+          bucket: r2Validation.config.privateBucket,
+          publicBaseUrl: null,
+          imagesTransformEnabled: false,
+          imagesTransformBaseUrl: null,
+        })
+      : publicProvider;
+  const repository = new SupabaseMediaRepository(admin);
+  const service = new MediaService({
+    repository,
+    provider: publicProvider,
+    privateProvider,
+    delivery: {
+      publicBaseUrl: r2Validation.config.publicBaseUrl,
+      imagesTransformEnabled: r2Validation.config.imagesTransformEnabled,
+      imagesTransformBaseUrl: r2Validation.config.imagesTransformBaseUrl,
+      uploadTtlSeconds: r2Validation.config.uploadTtlSeconds,
+      signedReadTtlSeconds: r2Validation.config.signedReadTtlSeconds,
+    },
+  });
+  return { ok: true, service };
+}

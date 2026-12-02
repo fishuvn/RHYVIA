@@ -25,8 +25,10 @@ BEGIN;
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 
 -- -----------------------------------------------------------------------------
--- 2. Drop all application RPCs (core + M0 mobile readiness + notifications)
+-- 2. Drop all application RPCs (core + M0 mobile readiness + notifications + M8 media)
 -- -----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.complete_media_deletion_job(uuid, boolean, text);
+DROP FUNCTION IF EXISTS public.claim_media_deletion_jobs(integer, integer);
 DROP FUNCTION IF EXISTS public.complete_notification_delivery(uuid, text, text, timestamptz, boolean);
 DROP FUNCTION IF EXISTS public.claim_notification_deliveries(integer, integer);
 DROP FUNCTION IF EXISTS public.enqueue_notification(uuid, uuid, text, text, text, text, text, uuid, text);
@@ -60,6 +62,10 @@ ALTER TABLE IF EXISTS public.venue_change_requests
 -- -----------------------------------------------------------------------------
 -- 4. Drop tables in strict reverse dependency order
 -- -----------------------------------------------------------------------------
+-- Media infrastructure (M8)
+DROP TABLE IF EXISTS public.media_deletion_outbox;
+DROP TABLE IF EXISTS public.media_objects;
+
 -- Notifications, rate limiting & mobile app_config (M0)
 DROP TABLE IF EXISTS public.notification_deliveries;
 DROP TABLE IF EXISTS public.device_push_tokens;
@@ -102,6 +108,7 @@ DROP FUNCTION IF EXISTS public.is_mod_or_admin();
 DROP FUNCTION IF EXISTS public.is_not_banned();
 DROP FUNCTION IF EXISTS public.current_user_role();
 
+DROP FUNCTION IF EXISTS public.enqueue_media_deletion_on_entity_delete();
 DROP FUNCTION IF EXISTS public.notify_on_profile_security_change();
 DROP FUNCTION IF EXISTS public.notify_on_problem_report_update();
 DROP FUNCTION IF EXISTS public.notify_on_venue_change_decision();
