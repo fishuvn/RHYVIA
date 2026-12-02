@@ -449,13 +449,13 @@ function inspectAvif(bytes: Uint8Array): {
   let height = 0;
   let hasExifOrXmp = false;
 
-  // Bounded linear scan of ISO BMFF boxes for `ispe` dimensions and `Exif`/`mime` metadata items
+  // Bounded linear scan of ISO BMFF boxes for `ispe` dimensions and `Exif` metadata items
   const limit = Math.min(bytes.length, 256 * 1024);
-  for (let i = 0; i + 16 <= limit; i += 1) {
+  for (let i = 0; i + 8 <= limit; i += 1) {
     const tag = asciiAt(bytes, i + 4, 4);
-    if (tag === 'ispe') {
+    if (tag === 'ispe' && i + 20 <= bytes.length) {
       const boxSize = readUint32BE(bytes, i);
-      if (boxSize >= 20 && i + 20 <= bytes.length) {
+      if (boxSize >= 20) {
         const w = readUint32BE(bytes, i + 12);
         const h = readUint32BE(bytes, i + 16);
         if (w > 0 && h > 0) {

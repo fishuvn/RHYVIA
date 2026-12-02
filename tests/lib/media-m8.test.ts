@@ -622,6 +622,22 @@ describe('M8 Pure-TS Image Validation, EXIF/GPS Stripping & Decompression Bomb P
     });
     expect(bombRes.ok).toBe(false);
     if (!bombRes.ok) expect(bombRes.code).toBe('DECOMPRESSION_BOMB');
+
+    // AVIF with trailing 12-byte Exif box must fail closed (UNSTRIPPED_METADATA)
+    const u32 = (n: number) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    const ascii = (s: string) => Array.from(s).map((c) => c.charCodeAt(0));
+    const avifWithTrailingExif = new Uint8Array([
+      ...u32(20), ...ascii('ftyp'), ...ascii('avif'), ...u32(0), ...ascii('mif1'),
+      ...u32(20), ...ascii('ispe'), ...u32(0), ...u32(400), ...u32(400),
+      ...u32(12), ...ascii('Exif'), ...u32(0),
+    ]);
+    const avifRes = await processor.processImage({
+      bytes: avifWithTrailingExif,
+      claimedMimeType: 'image/avif',
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(avifRes.ok).toBe(false);
+    if (!avifRes.ok) expect(avifRes.code).toBe('UNSTRIPPED_METADATA');
   });
 });
 
