@@ -2,13 +2,14 @@
 
 import { useState, useTransition } from 'react';
 import { Camera, ImagePlus, Trash2, Upload } from 'lucide-react';
+import { MediaImage } from '@/components/media/MediaImage';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select } from '@/components/ui/Input';
 import { Modal } from '@/components/ui/Modal';
 import { addVenuePhotoAction, deleteVenuePhotoAction } from '@/actions/venue-photos';
-import { uploadVenuePhotoFile } from '@/lib/media/upload';
+import { uploadMediaWithM8Lifecycle, type ClientMediaUploadPhase } from '@/lib/media/client';
 import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
 import { formatAuthorAttribution, isOwnedByCurrentUser } from '@/lib/auth/deleted-user';
 import type { VenueCabinetWithGame, VenuePhotoWithAuthor } from '@/lib/data/venue-detail';
@@ -20,6 +21,14 @@ const PHOTO_TYPE_LABELS: Record<VenuePhotoType, string> = {
   atmosphere: 'Arcade Atmosphere',
   entrance: 'Entrance / Floor',
   other: 'Other',
+};
+
+const PHASE_LABELS: Record<ClientMediaUploadPhase, string> = {
+  validating: 'Validating image...',
+  authorizing: 'Requesting upload grant...',
+  uploading: 'Uploading image...',
+  finalizing: 'Verifying & stripping EXIF metadata...',
+  done: 'Upload ready',
 };
 
 export interface VenuePhotoGalleryProps {
@@ -49,32 +58,56 @@ export function VenuePhotoGallery({
   const [cabinetId, setCabinetId] = useState('');
   const [caption, setCaption] = useState('');
   const [uploadedUrl, setUploadedUrl] = useState<string | null>(null);
+  const [uploadedMediaId, setUploadedMediaId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadPhase, setUploadPhase] = useState<ClientMediaUploadPhase | null>(null);
+  const [uploadPercent, setUploadPercent] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
 
   const safePhotos = photos.filter((p) => isSafeMediaHttpsUrl(p.media_url));
 
   const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (!file) return;
+    if (!file || uploading) return;
     setErrorMsg(null);
+    setStatusMsg(null);
     setUploading(true);
+    setUploadPhase('validating');
+    setUploadPercent(5);
+
     try {
-      const res = await uploadVenuePhotoFile(file);
+      const res = await uploadMediaWithM8Lifecycle({
+        file,
+        purpose: 'venue_photo',
+        entityId: venueId,
+        onPhaseChange: (phase, percent) => {
+          setUploadPhase(phase);
+          setUploadPercent(percent);
+        },
+      });
       if (res.ok) {
-        setUploadedUrl(res.url);
+        const displayUrl = res.media.variants.detail ?? res.media.canonicalUrl;
+        if (!displayUrl) {
+          setErrorMsg('Upload finalized without a public display URL.');
+        } else {
+          setUploadedUrl(displayUrl);
+          setUploadedMediaId(res.media.mediaId);
+        }
       } else {
         setErrorMsg(res.message);
       }
     } finally {
       setUploading(false);
+      setUploadPhase(null);
       event.target.value = '';
     }
   };
 
   const handleSavePhoto = (event: React.FormEvent) => {
     event.preventDefault();
+    if (isPending || uploading) return;
     if (!uploadedUrl) {
       setErrorMsg('Upload an image first.');
       return;
@@ -86,12 +119,14 @@ export function VenuePhotoGallery({
         venueSlug,
         cabinetId: cabinetId || null,
         mediaUrl: uploadedUrl,
+        mediaId: uploadedMediaId,
         caption,
         photoType,
       });
       if (res.ok) {
         setUploadOpen(false);
         setUploadedUrl(null);
+        setUploadedMediaId(null);
         setCaption('');
         setCabinetId('');
       } else {
@@ -101,10 +136,18 @@ export function VenuePhotoGallery({
   };
 
   const handleDelete = (photoId: string) => {
+    if (isPending) return;
+    setErrorMsg(null);
+    setStatusMsg(null);
     startTransition(async () => {
       const res = await deleteVenuePhotoAction(photoId, venueSlug);
       if (res.ok) {
         setLightboxPhoto(null);
+        if (res.data.deletionStatus === 'queued') {
+          setStatusMsg('Photo removed; storage cleanup has been queued automatically.');
+        }
+      } else {
+        setErrorMsg(res.message);
       }
     });
   };
@@ -129,6 +172,7 @@ export function VenuePhotoGallery({
             variant="secondary"
             onClick={() => {
               setErrorMsg(null);
+              setStatusMsg(null);
               setUploadOpen(true);
             }}
           >
@@ -137,6 +181,15 @@ export function VenuePhotoGallery({
           </Button>
         ) : null}
       </div>
+
+      {statusMsg ? (
+        <div
+          role="status"
+          className="rounded-lg border border-working/30 bg-working-bg px-3.5 py-2.5 text-sm text-working"
+        >
+          {statusMsg}
+        </div>
+      ) : null}
 
       {safePhotos.length === 0 ? (
         <Card className="p-5 flex flex-wrap items-center justify-between gap-3 bg-surface">
@@ -160,12 +213,13 @@ export function VenuePhotoGallery({
               className="group relative overflow-hidden rounded-xl border border-line bg-subtle text-left transition-transform duration-150 hover:border-line-strong cursor-pointer focus-visible:ring-2 focus-visible:ring-cobalt"
             >
               <div className="aspect-[4/3] w-full overflow-hidden bg-subtle">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={photo.media_url}
+                <MediaImage
+                  variants={photo.variants}
+                  fallbackUrl={photo.media_url}
+                  preferred="card"
+                  width={640}
+                  height={480}
                   alt={photo.caption || `${venueName} — ${PHOTO_TYPE_LABELS[photo.photo_type]}`}
-                  loading="lazy"
-                  referrerPolicy="no-referrer"
                   className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                 />
               </div>
@@ -195,7 +249,7 @@ export function VenuePhotoGallery({
           setUploadOpen(false);
         }}
         title="Add Venue or Machine Photo"
-        description="Upload a real photo of the cabinets, screen condition, or arcade floor atmosphere (JPG/PNG/WebP/AVIF, max 8 MB)."
+        description="Upload a real photo of the cabinets, screen condition, or arcade floor atmosphere (JPG/PNG/WebP/AVIF, max 8 MB; EXIF GPS metadata is stripped automatically)."
       >
         <form onSubmit={handleSavePhoto} className="space-y-4">
           {errorMsg ? (
@@ -214,7 +268,11 @@ export function VenuePhotoGallery({
               className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line-strong bg-ground px-4 py-5 text-center text-sm text-ink-secondary hover:border-cobalt hover:text-ink transition-colors"
             >
               <Upload className="h-5 w-5 text-cobalt" aria-hidden="true" />
-              <span>{uploading ? 'Uploading image...' : 'Choose image file (up to 8 MB)'}</span>
+              <span>
+                {uploading && uploadPhase
+                  ? `${PHASE_LABELS[uploadPhase]} (${uploadPercent}%)`
+                  : 'Choose image file (up to 8 MB)'}
+              </span>
               <input
                 id="venue-photo-file"
                 type="file"
@@ -224,16 +282,31 @@ export function VenuePhotoGallery({
                 className="sr-only"
               />
             </label>
+            {uploading ? (
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={uploadPercent}
+                className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+              >
+                <div
+                  className="h-full bg-cobalt transition-all duration-150"
+                  style={{ width: `${uploadPercent}%` }}
+                />
+              </div>
+            ) : null}
           </div>
 
           {uploadedUrl ? (
-            <div className="overflow-hidden rounded-xl border border-line bg-subtle">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={uploadedUrl}
+            <div className="aspect-[4/3] max-h-56 w-full overflow-hidden rounded-xl border border-line bg-subtle">
+              <MediaImage
+                fallbackUrl={uploadedUrl}
+                preferred="card"
+                width={640}
+                height={480}
                 alt="Uploaded venue preview"
-                referrerPolicy="no-referrer"
-                className="max-h-56 w-full object-cover"
+                className="h-full w-full object-cover"
               />
             </div>
           ) : null}
@@ -305,13 +378,23 @@ export function VenuePhotoGallery({
       >
         {lightboxPhoto ? (
           <div className="space-y-4">
-            <div className="overflow-hidden rounded-xl border border-line bg-subtle">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={lightboxPhoto.media_url}
+            {errorMsg ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-broken/30 bg-broken-bg px-3.5 py-2.5 text-sm text-broken"
+              >
+                {errorMsg}
+              </div>
+            ) : null}
+            <div className="aspect-[4/3] max-h-[60dvh] w-full overflow-hidden rounded-xl border border-line bg-subtle">
+              <MediaImage
+                variants={lightboxPhoto.variants}
+                fallbackUrl={lightboxPhoto.media_url}
+                preferred="detail"
+                width={1600}
+                height={1200}
                 alt={lightboxPhoto.caption || venueName}
-                referrerPolicy="no-referrer"
-                className="max-h-[60dvh] w-full object-contain"
+                className="h-full w-full object-contain"
               />
             </div>
             {lightboxPhoto.caption ? (
@@ -322,8 +405,8 @@ export function VenuePhotoGallery({
                 Uploaded by {formatAuthorAttribution(lightboxPhoto.uploader_username)} &middot;{' '}
                 {formatRelativeTime(lightboxPhoto.created_at)}
               </span>
-              {(canModerate ||
-                (canWrite && isOwnedByCurrentUser(currentUserId, lightboxPhoto.uploaded_by))) ? (
+              {canModerate ||
+              (canWrite && isOwnedByCurrentUser(currentUserId, lightboxPhoto.uploaded_by)) ? (
                 <Button
                   size="sm"
                   variant="danger"
@@ -331,7 +414,7 @@ export function VenuePhotoGallery({
                   onClick={() => handleDelete(lightboxPhoto.id)}
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  Delete Photo
+                  {isPending ? 'Deleting...' : 'Delete Photo'}
                 </Button>
               ) : null}
             </div>

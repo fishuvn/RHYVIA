@@ -17,6 +17,8 @@ export interface AccountDeleteDeps {
   countOtherActiveAdmins: (excludeUserId: string) => Promise<number>;
   listUserStoragePaths: (bucket: 'venue-media' | 'report-media', userId: string) => Promise<string[]>;
   removeStoragePaths: (bucket: 'venue-media' | 'report-media', paths: string[]) => Promise<{ failedPaths: string[] }>;
+  enqueueOwnedMediaDeletions?: (userId: string) => Promise<{ queuedCount: number }>;
+  clearDanglingMediaReferences?: (userId: string) => Promise<void>;
   deleteUserPushTokens: (userId: string) => Promise<void>;
   deleteAuthUser: (userId: string) => Promise<{ deleted: boolean; alreadyGone: boolean }>;
 }
@@ -135,6 +137,27 @@ export async function executeAccountDeletion(
       retryable: true,
       failedStoragePaths,
     };
+  }
+
+  // Enqueue M8 R2/media_objects deletion jobs before deleting auth.users (fail closed on failure)
+  if (deps.enqueueOwnedMediaDeletions) {
+    try {
+      await deps.enqueueOwnedMediaDeletions(caller.id);
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: 'PARTIAL_STORAGE_CLEANUP',
+        message: 'Some uploaded media could not be scheduled for deletion yet. Please retry shortly.',
+        retryable: true,
+        failedStoragePaths: [`media_objects/${caller.id}/*`],
+      };
+    }
+  }
+
+  // Clear dangling venue_photos / problem_reports media references whose blobs were just deleted
+  if (deps.clearDanglingMediaReferences) {
+    await deps.clearDanglingMediaReferences(caller.id);
   }
 
   await deps.deleteUserPushTokens(caller.id);

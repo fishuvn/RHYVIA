@@ -12,6 +12,8 @@ import {
   ok,
   type ActionResult,
 } from '@/lib/errors';
+import { createConfiguredMediaService } from '@/lib/media/supabase-repository';
+import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
 import { profileUpdateSchema } from '@/lib/validation/schemas';
 
 const passwordUpdateSchema = z
@@ -197,4 +199,110 @@ export async function unlinkIdentityAction(
 
   revalidatePath('/profile');
   return ok({ unlinked: true });
+}
+
+const avatarUpdateSchema = z.object({
+  mediaId: z.string().uuid(),
+  avatarUrl: z.string().trim().min(1).max(500).refine(isSafeMediaHttpsUrl, {
+    message: 'Avatar URL must be a valid HTTPS URL.',
+  }),
+});
+
+export async function updateProfileAvatarAction(input: {
+  mediaId: string;
+  avatarUrl: string;
+}): Promise<ActionResult<{ avatarUrl: string }>> {
+  const { profile } = await getCurrentUserWithProfile();
+  const guard = checkWritePermission(profile);
+  if (!guard.ok) return guard;
+
+  const parsed = avatarUpdateSchema.safeParse(input);
+  if (!parsed.success) {
+    return fail('VALIDATION_ERROR', 'Invalid avatar media reference.');
+  }
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return fail('UNCONFIGURED', 'Supabase is not configured.');
+  }
+
+  const { data: current } = await supabase
+    .from('profiles')
+    .select('avatar_media_id')
+    .eq('id', guard.data.id)
+    .maybeSingle<{ avatar_media_id?: string | null }>();
+
+  const { error } = await supabase
+    .from('profiles')
+    .update({
+      avatar_url: parsed.data.avatarUrl,
+      avatar_media_id: parsed.data.mediaId,
+    })
+    .eq('id', guard.data.id);
+
+  if (error) {
+    return mapSupabaseActionError('updateProfileAvatarAction', error, 'Could not save avatar.');
+  }
+
+  if (current?.avatar_media_id && current.avatar_media_id !== parsed.data.mediaId) {
+    const configured = createConfiguredMediaService();
+    if (configured.ok) {
+      await configured.service.deleteMedia(guard.data, current.avatar_media_id, 'replace');
+    }
+  }
+
+  revalidatePath('/profile');
+  revalidatePath('/', 'layout');
+  return ok({ avatarUrl: parsed.data.avatarUrl });
+}
+
+export async function removeProfileAvatarAction(): Promise<ActionResult<{ removed: boolean }>> {
+  const { profile } = await getCurrentUserWithProfile();
+  const guard = checkWritePermission(profile);
+  if (!guard.ok) return guard;
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return fail('UNCONFIGURED', 'Supabase is not configured.');
+  }
+
+  const { data: current } = await supabase
+    .from('profiles')
+    .select('avatar_media_id')
+    .eq('id', guard.data.id)
+    .maybeSingle<{ avatar_media_id?: string | null }>();
+
+  if (current?.avatar_media_id) {
+    const configured = createConfiguredMediaService();
+    if (!configured.ok) {
+      return fail(
+        'INTERNAL_ERROR',
+        'Avatar deletion requires configured media storage to avoid orphaned objects.'
+      );
+    }
+    const delResult = await configured.service.deleteMedia(
+      guard.data,
+      current.avatar_media_id,
+      'user_delete'
+    );
+    if (!delResult.ok && delResult.error.code !== 'NOT_FOUND') {
+      return fail('INTERNAL_ERROR', delResult.error.error);
+    }
+  }
+
+  const { error } = await supabase
+    .from('profiles')
+    .update({
+      avatar_url: null,
+      avatar_media_id: null,
+    })
+    .eq('id', guard.data.id);
+
+  if (error) {
+    return mapSupabaseActionError('removeProfileAvatarAction', error, 'Could not remove avatar.');
+  }
+
+  revalidatePath('/profile');
+  revalidatePath('/', 'layout');
+  return ok({ removed: true });
 }

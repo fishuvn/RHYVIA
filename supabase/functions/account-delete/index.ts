@@ -147,6 +147,54 @@ Deno.serve(async (req: Request): Promise<Response> => {
           }
           return { failedPaths };
         },
+        enqueueOwnedMediaDeletions: async (userId) => {
+          const { data: ownedMedia, error: listErr } = await adminClient
+            .from('media_objects')
+            .select('id, provider, bucket, object_key')
+            .eq('owner_id', userId)
+            .neq('deletion_status', 'deleted');
+          // Gracefully skip if M8 migration 202612020003 has not been applied yet
+          if (listErr) {
+            if (listErr.code === '42P01') return { queuedCount: 0 };
+            throw listErr;
+          }
+          const rows = (ownedMedia ?? []) as Array<{
+            id: string;
+            provider: string;
+            bucket: string;
+            object_key: string;
+          }>;
+          if (rows.length === 0) return { queuedCount: 0 };
+
+          await adminClient
+            .from('media_objects')
+            .update({ status: 'pending_delete', deletion_status: 'queued' })
+            .in(
+              'id',
+              rows.map((r) => r.id)
+            );
+
+          const outboxRows = rows.map((r) => ({
+            media_object_id: r.id,
+            provider: r.provider,
+            bucket: r.bucket,
+            object_key: r.object_key,
+            reason: 'account_delete',
+            status: 'pending',
+          }));
+          const { error: insertErr } = await adminClient
+            .from('media_deletion_outbox')
+            .insert(outboxRows);
+          if (insertErr && insertErr.code !== '23505') throw insertErr;
+          return { queuedCount: rows.length };
+        },
+        clearDanglingMediaReferences: async (userId) => {
+          await adminClient.from('venue_photos').delete().eq('uploaded_by', userId);
+          await adminClient
+            .from('problem_reports')
+            .update({ media_url: null, media_type: null })
+            .eq('reporter_id', userId);
+        },
         deleteUserPushTokens: async (userId) => {
           const { error } = await adminClient.from('device_push_tokens').delete().eq('user_id', userId);
           if (error) throw error;

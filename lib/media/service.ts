@@ -1,0 +1,836 @@
+import type { AuthGuardProfile } from '@/lib/errors';
+import { LocalSafeImageProcessor, type MediaImageProcessor } from '@/lib/media/image-processor';
+import { buildOpaqueMediaObjectKey, isValidOpaqueObjectKey } from '@/lib/media/keys';
+import { MediaProviderError, type MediaStorageProvider } from '@/lib/media/provider';
+import {
+  MEDIA_ALLOWED_IMAGE_MIMES,
+  MEDIA_PURPOSE_MAX_BYTES,
+  MEDIA_PURPOSE_VISIBILITY,
+  MEDIA_USER_QUOTA_LIMITS,
+  type AllowedMediaImageMime,
+  type AuthorizeUploadResponse,
+  type CompleteUploadResponse,
+  type DeleteMediaResponse,
+  type MediaApiErrorCode,
+  type MediaDeletionOutboxRecord,
+  type MediaDeletionReason,
+  type MediaEntityType,
+  type MediaErrorResponse,
+  type MediaImageVariant,
+  type MediaObjectRecord,
+  type MediaPurpose,
+  type MediaVariantMap,
+  type ResolveMediaUrlResponse,
+} from '@/lib/media/types';
+import {
+  buildPublicVariantMap,
+  isApprovedMediaVariant,
+  PRIVATE_MEDIA_CACHE_CONTROL,
+  PUBLIC_MEDIA_CACHE_CONTROL,
+  resolvePublicVariantUrl,
+} from '@/lib/media/variants';
+
+export type MediaServiceResult<T> =
+  | { ok: true; httpStatus: number; data: T; cacheControl?: string }
+  | { ok: false; httpStatus: number; error: MediaErrorResponse };
+
+export interface MediaUsageQuotaSnapshot {
+  activeObjectCount: number;
+  activeTotalBytes: number;
+  recentAuthorizations: number;
+}
+
+export interface MediaRepository {
+  findById(mediaId: string): Promise<MediaObjectRecord | null>;
+  findByOwnerAndClientRequestId(
+    ownerId: string,
+    clientRequestId: string
+  ): Promise<MediaObjectRecord | null>;
+  getUserQuotaUsage(ownerId: string, windowSeconds: number): Promise<MediaUsageQuotaSnapshot>;
+  createPendingMedia(input: {
+    id: string;
+    ownerId: string;
+    provider: MediaObjectRecord['provider'];
+    bucket: string;
+    objectKey: string;
+    purpose: MediaPurpose;
+    visibility: MediaObjectRecord['visibility'];
+    mimeType: AllowedMediaImageMime;
+    expectedByteSize: number;
+    clientRequestId: string;
+    entityType: MediaEntityType | null;
+    entityId: string | null;
+    uploadExpiresAt: string;
+  }): Promise<MediaObjectRecord>;
+  markProcessing(mediaId: string): Promise<boolean>;
+  markReady(input: {
+    mediaId: string;
+    byteSize: number;
+    width: number;
+    height: number;
+    orientation: number;
+    sha256Checksum: string;
+    exifStripped: boolean;
+    variants: MediaVariantMap;
+    finalizedAt: string;
+  }): Promise<MediaObjectRecord>;
+  markFailed(mediaId: string, failureCode: string): Promise<void>;
+  markDeleted(mediaId: string, deletedAt: string): Promise<void>;
+  markPendingDeleteAndEnqueue(input: {
+    mediaId: string;
+    provider: MediaObjectRecord['provider'];
+    bucket: string;
+    objectKey: string;
+    reason: MediaDeletionReason;
+    lastErrorCode?: string | null;
+  }): Promise<void>;
+  claimDeletionJobs(limit: number, leaseSeconds: number): Promise<MediaDeletionOutboxRecord[]>;
+  completeDeletionJob(jobId: string, succeeded: boolean, errorCode?: string | null): Promise<void>;
+  listExpiredPendingUploads(nowIso: string, limit: number): Promise<MediaObjectRecord[]>;
+  attachMediaToEntity?(input: {
+    record: MediaObjectRecord;
+    actorId: string;
+    canonicalUrl: string;
+    caption?: string | null;
+    photoType?: 'cabinet' | 'atmosphere' | 'entrance' | 'other';
+    cabinetId?: string | null;
+  }): Promise<void>;
+}
+
+export interface MediaDeliveryConfig {
+  publicBaseUrl: string | null;
+  imagesTransformEnabled: boolean;
+  imagesTransformBaseUrl: string | null;
+  uploadTtlSeconds: number;
+  signedReadTtlSeconds: number;
+}
+
+export interface MediaServiceDeps {
+  repository: MediaRepository;
+  provider: MediaStorageProvider;
+  delivery: MediaDeliveryConfig;
+  processor?: MediaImageProcessor;
+  now?: () => Date;
+  generateId?: () => string;
+}
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function err(
+  httpStatus: number,
+  code: MediaApiErrorCode,
+  message: string,
+  retryable = false
+): MediaServiceResult<never> {
+  return {
+    ok: false,
+    httpStatus,
+    error: { code, error: message, retryable },
+  };
+}
+
+function isModOrAdmin(actor: AuthGuardProfile | null): boolean {
+  return actor !== null && (actor.role === 'moderator' || actor.role === 'admin');
+}
+
+function resolveEntityTypeForPurpose(purpose: MediaPurpose): MediaEntityType {
+  if (purpose === 'avatar') return 'profile';
+  if (purpose === 'report_media') return 'problem_report';
+  return 'venue';
+}
+
+export class MediaService {
+  private readonly repo: MediaRepository;
+  private readonly provider: MediaStorageProvider;
+  private readonly delivery: MediaDeliveryConfig;
+  private readonly processor: MediaImageProcessor;
+  private readonly now: () => Date;
+  private readonly generateId: () => string;
+
+  constructor(deps: MediaServiceDeps) {
+    this.repo = deps.repository;
+    this.provider = deps.provider;
+    this.delivery = deps.delivery;
+    this.processor = deps.processor ?? new LocalSafeImageProcessor();
+    this.now = deps.now ?? (() => new Date());
+    this.generateId = deps.generateId ?? (() => crypto.randomUUID());
+  }
+
+  async authorizeUpload(
+    actor: AuthGuardProfile | null,
+    input: {
+      purpose: MediaPurpose;
+      mimeType: string;
+      byteSize: number;
+      clientRequestId: string;
+      entityId?: string | null;
+    }
+  ): Promise<MediaServiceResult<AuthorizeUploadResponse>> {
+    if (!actor) {
+      return err(401, 'UNAUTHENTICATED', 'Sign in to upload media.');
+    }
+    if (actor.is_banned) {
+      return err(403, 'SUSPENDED', 'Your account is suspended and cannot upload media.');
+    }
+
+    if (!['venue_photo', 'avatar', 'report_media'].includes(input.purpose)) {
+      return err(400, 'VALIDATION_ERROR', 'Unsupported media purpose.');
+    }
+
+    const normalizedMime = input.mimeType.trim().toLowerCase();
+    if (!(MEDIA_ALLOWED_IMAGE_MIMES as readonly string[]).includes(normalizedMime)) {
+      return err(
+        400,
+        'VALIDATION_ERROR',
+        'Unsupported media MIME type or byte size exceeds policy limit.'
+      );
+    }
+    const mimeType = normalizedMime as AllowedMediaImageMime;
+
+    const maxBytes = MEDIA_PURPOSE_MAX_BYTES[input.purpose];
+    if (!Number.isInteger(input.byteSize) || input.byteSize <= 0 || input.byteSize > maxBytes) {
+      return err(
+        400,
+        'VALIDATION_ERROR',
+        'Unsupported media MIME type or byte size exceeds policy limit.'
+      );
+    }
+
+    if (!UUID_REGEX.test(input.clientRequestId)) {
+      return err(400, 'VALIDATION_ERROR', 'clientRequestId must be a valid UUID.');
+    }
+
+    let entityType: MediaEntityType | null = null;
+    let entityId: string | null = null;
+    if (input.purpose === 'avatar') {
+      if (input.entityId && input.entityId !== actor.id) {
+        return err(403, 'FORBIDDEN', 'You can only upload an avatar for your own account.');
+      }
+      entityType = 'profile';
+      entityId = actor.id;
+    } else if (input.entityId) {
+      if (!UUID_REGEX.test(input.entityId)) {
+        return err(400, 'VALIDATION_ERROR', 'entityId must be a valid UUID.');
+      }
+      entityType = resolveEntityTypeForPurpose(input.purpose);
+      entityId = input.entityId;
+    }
+
+    const now = this.now();
+
+    // Idempotent retry for matching clientRequestId (only while pending & unexpired)
+    const existing = await this.repo.findByOwnerAndClientRequestId(actor.id, input.clientRequestId);
+    if (existing) {
+      if (existing.purpose !== input.purpose || existing.mimeType !== mimeType) {
+        return err(
+          409,
+          'CONFLICT',
+          'clientRequestId was already used for a different media payload.'
+        );
+      }
+      if (existing.status === 'pending_upload' && new Date(existing.uploadExpiresAt) > now) {
+        const remainingSeconds = Math.max(
+          60,
+          Math.floor((new Date(existing.uploadExpiresAt).getTime() - now.getTime()) / 1000)
+        );
+        const grant = await this.provider.createPresignedUpload({
+          objectKey: existing.objectKey,
+          contentType: existing.mimeType,
+          contentLength: existing.expectedByteSize,
+          expiresInSeconds: Math.min(this.delivery.uploadTtlSeconds, remainingSeconds),
+          now,
+        });
+        return {
+          ok: true,
+          httpStatus: 201,
+          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          data: {
+            mediaId: existing.id,
+            objectKey: existing.objectKey,
+            provider: existing.provider,
+            purpose: existing.purpose,
+            visibility: existing.visibility,
+            status: 'pending_upload',
+            maxBytes,
+            upload: grant,
+          },
+        };
+      }
+      return err(
+        409,
+        'CONFLICT',
+        'Upload authorization for this clientRequestId is already finalized or expired.'
+      );
+    }
+
+    // Per-user rate & storage quota enforcement
+    const quota = await this.repo.getUserQuotaUsage(
+      actor.id,
+      MEDIA_USER_QUOTA_LIMITS.authorizationWindowSeconds
+    );
+    if (quota.recentAuthorizations >= MEDIA_USER_QUOTA_LIMITS.maxAuthorizationsPerWindow) {
+      return err(
+        429,
+        'RATE_LIMITED',
+        'Too many upload requests. Wait a few minutes before uploading again.',
+        true
+      );
+    }
+    if (
+      quota.activeObjectCount >= MEDIA_USER_QUOTA_LIMITS.maxActiveObjectsPerUser ||
+      quota.activeTotalBytes + input.byteSize > MEDIA_USER_QUOTA_LIMITS.maxActiveBytesPerUser
+    ) {
+      return err(
+        429,
+        'RATE_LIMITED',
+        'Account media storage quota reached. Delete unused photos before uploading more.',
+        false
+      );
+    }
+
+    const mediaId = this.generateId().toLowerCase();
+    const objectKey = buildOpaqueMediaObjectKey({
+      purpose: input.purpose,
+      mediaId,
+      mimeType,
+      now,
+    });
+    const visibility = MEDIA_PURPOSE_VISIBILITY[input.purpose];
+    const uploadGrant = await this.provider.createPresignedUpload({
+      objectKey,
+      contentType: mimeType,
+      contentLength: input.byteSize,
+      expiresInSeconds: this.delivery.uploadTtlSeconds,
+      now,
+    });
+
+    const record = await this.repo.createPendingMedia({
+      id: mediaId,
+      ownerId: actor.id,
+      provider: this.provider.providerName,
+      bucket: this.provider.bucket,
+      objectKey,
+      purpose: input.purpose,
+      visibility,
+      mimeType,
+      expectedByteSize: input.byteSize,
+      clientRequestId: input.clientRequestId,
+      entityType,
+      entityId,
+      uploadExpiresAt: uploadGrant.expiresAt,
+    });
+
+    return {
+      ok: true,
+      httpStatus: 201,
+      cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+      data: {
+        mediaId: record.id,
+        objectKey: record.objectKey,
+        provider: record.provider,
+        purpose: record.purpose,
+        visibility: record.visibility,
+        status: 'pending_upload',
+        maxBytes,
+        upload: uploadGrant,
+      },
+    };
+  }
+
+  async completeUpload(
+    actor: AuthGuardProfile | null,
+    mediaId: string,
+    options?: {
+      caption?: string | null;
+      photoType?: 'cabinet' | 'atmosphere' | 'entrance' | 'other';
+      cabinetId?: string | null;
+    }
+  ): Promise<MediaServiceResult<CompleteUploadResponse>> {
+    if (!actor) {
+      return err(401, 'UNAUTHENTICATED', 'Sign in to complete media upload.');
+    }
+    if (actor.is_banned) {
+      return err(403, 'SUSPENDED', 'Your account is suspended and cannot finalize media.');
+    }
+    if (!UUID_REGEX.test(mediaId)) {
+      return err(400, 'VALIDATION_ERROR', 'Invalid mediaId.');
+    }
+
+    const record = await this.repo.findById(mediaId);
+    if (!record) {
+      return err(404, 'NOT_FOUND', 'Media record was not found.');
+    }
+    if (record.ownerId !== actor.id) {
+      return err(403, 'FORBIDDEN', 'You do not own this media object.');
+    }
+    if (!isValidOpaqueObjectKey(record.objectKey)) {
+      return err(400, 'VALIDATION_ERROR', 'Invalid media object key.');
+    }
+
+    // Idempotent duplicate completion for already-finalized ready assets
+    if (record.status === 'ready' && record.deletionStatus === 'active') {
+      return {
+        ok: true,
+        httpStatus: 200,
+        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        data: await this.buildCompleteResponse(record, true),
+      };
+    }
+
+    if (record.status === 'deleted' || record.status === 'pending_delete') {
+      return err(409, 'CONFLICT', 'Media object has already been deleted.');
+    }
+    if (record.status === 'failed') {
+      return err(
+        409,
+        'CONFLICT',
+        'This upload failed verification. Request a new upload authorization.'
+      );
+    }
+
+    const now = this.now();
+    if (new Date(record.uploadExpiresAt) <= now) {
+      await this.repo.markPendingDeleteAndEnqueue({
+        mediaId: record.id,
+        provider: record.provider,
+        bucket: record.bucket,
+        objectKey: record.objectKey,
+        reason: 'expired_pending',
+        lastErrorCode: 'UPLOAD_EXPIRED',
+      });
+      return err(
+        410,
+        'UPLOAD_EXPIRED',
+        'Upload authorization has expired. Request a new upload authorization.',
+        true
+      );
+    }
+
+    // Guard against concurrent double-finalization
+    const acquired = await this.repo.markProcessing(record.id);
+    if (!acquired) {
+      const latest = await this.repo.findById(record.id);
+      if (latest && latest.status === 'ready') {
+        return {
+          ok: true,
+          httpStatus: 200,
+          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          data: await this.buildCompleteResponse(latest, true),
+        };
+      }
+      return err(409, 'CONFLICT', 'Media upload is already being processed.', true);
+    }
+
+    const maxBytes = MEDIA_PURPOSE_MAX_BYTES[record.purpose];
+
+    try {
+      const head = await this.provider.headObject(record.objectKey);
+      if (!head) {
+        await this.repo.markFailed(record.id, 'OBJECT_NOT_FOUND');
+        return err(404, 'NOT_FOUND', 'Uploaded media object was not found in storage.');
+      }
+      if (head.contentLength <= 0 || head.contentLength > maxBytes) {
+        await this.failAndScheduleCleanup(record, 'OVERSIZED');
+        return err(
+          400,
+          'VALIDATION_ERROR',
+          'Unsupported media MIME type or byte size exceeds policy limit.'
+        );
+      }
+
+      const rawBytes = await this.provider.getObjectBytes(record.objectKey, maxBytes);
+      if (!rawBytes) {
+        await this.repo.markFailed(record.id, 'OBJECT_NOT_FOUND');
+        return err(404, 'NOT_FOUND', 'Uploaded media object was not found in storage.');
+      }
+
+      const processed = await this.processor.processImage({
+        bytes: rawBytes,
+        claimedMimeType: record.mimeType,
+        maxBytes,
+      });
+
+      if (!processed.ok) {
+        await this.failAndScheduleCleanup(record, processed.code);
+        return err(400, 'VALIDATION_ERROR', processed.message);
+      }
+
+      // Overwrite stored source object with EXIF/GPS-stripped bytes whenever metadata was present
+      if (processed.data.metadataRemoved) {
+        await this.provider.putObject({
+          objectKey: record.objectKey,
+          body: processed.data.sanitizedBytes,
+          contentType: processed.data.mimeType,
+          cacheControl:
+            record.visibility === 'public'
+              ? PUBLIC_MEDIA_CACHE_CONTROL
+              : PRIVATE_MEDIA_CACHE_CONTROL,
+        });
+      }
+
+      const variants = buildPublicVariantMap({
+        objectKey: record.objectKey,
+        purpose: record.purpose,
+        visibility: record.visibility,
+        publicBaseUrl: this.delivery.publicBaseUrl,
+        imagesTransformEnabled: this.delivery.imagesTransformEnabled,
+        imagesTransformBaseUrl: this.delivery.imagesTransformBaseUrl,
+        sourceWidth: processed.data.width,
+        sourceHeight: processed.data.height,
+      });
+
+      const finalized = await this.repo.markReady({
+        mediaId: record.id,
+        byteSize: processed.data.byteSize,
+        width: processed.data.width,
+        height: processed.data.height,
+        orientation: processed.data.orientation,
+        sha256Checksum: processed.data.sha256Checksum,
+        exifStripped: processed.data.exifStripped,
+        variants,
+        finalizedAt: now.toISOString(),
+      });
+
+      const response = await this.buildCompleteResponse(finalized, false);
+
+      if (this.repo.attachMediaToEntity && response.canonicalUrl) {
+        await this.repo.attachMediaToEntity({
+          record: finalized,
+          actorId: actor.id,
+          canonicalUrl: response.canonicalUrl,
+          caption: options?.caption ?? null,
+          photoType: options?.photoType,
+          cabinetId: options?.cabinetId ?? null,
+        });
+      }
+
+      return {
+        ok: true,
+        httpStatus: 200,
+        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        data: response,
+      };
+    } catch (caught) {
+      if (caught instanceof MediaProviderError) {
+        await this.repo.markFailed(record.id, caught.code);
+        return err(
+          caught.httpStatus && caught.httpStatus >= 400 ? caught.httpStatus : 502,
+          caught.code === 'RATE_LIMITED' ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
+          caught.message,
+          caught.retryable
+        );
+      }
+      await this.repo.markFailed(record.id, 'PROCESSING_ERROR');
+      return err(500, 'INTERNAL_ERROR', 'Could not finalize uploaded media.', true);
+    }
+  }
+
+  async resolveMediaUrl(
+    actor: AuthGuardProfile | null,
+    mediaId: string,
+    requestedVariant: string | null | undefined
+  ): Promise<MediaServiceResult<ResolveMediaUrlResponse>> {
+    if (!UUID_REGEX.test(mediaId)) {
+      return err(400, 'VALIDATION_ERROR', 'Invalid mediaId.');
+    }
+
+    const variant: MediaImageVariant =
+      requestedVariant == null || requestedVariant === ''
+        ? 'card'
+        : isApprovedMediaVariant(requestedVariant)
+          ? requestedVariant
+          : (null as unknown as MediaImageVariant);
+
+    if (!variant) {
+      return err(
+        400,
+        'VALIDATION_ERROR',
+        'Variant must be one of the approved presets: thumb, card, or detail.'
+      );
+    }
+
+    const record = await this.repo.findById(mediaId);
+    if (!record || record.status !== 'ready' || record.deletionStatus !== 'active') {
+      return err(404, 'NOT_FOUND', 'Media asset is unavailable.');
+    }
+
+    if (record.visibility === 'private') {
+      if (!actor) {
+        return err(403, 'FORBIDDEN', 'Private media access denied.');
+      }
+      if (record.ownerId !== actor.id && !isModOrAdmin(actor)) {
+        return err(403, 'FORBIDDEN', 'Private media access denied.');
+      }
+      const signed = await this.provider.createPresignedDownload({
+        objectKey: record.objectKey,
+        expiresInSeconds: this.delivery.signedReadTtlSeconds,
+        responseCacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        now: this.now(),
+      });
+      return {
+        ok: true,
+        httpStatus: 200,
+        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        data: {
+          mediaId: record.id,
+          variant,
+          visibility: 'private',
+          url: signed.url,
+          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          expiresAt: signed.expiresAt,
+        },
+      };
+    }
+
+    const publicUrl =
+      record.variants[variant] ??
+      resolvePublicVariantUrl(
+        {
+          objectKey: record.objectKey,
+          purpose: record.purpose,
+          visibility: record.visibility,
+          publicBaseUrl: this.delivery.publicBaseUrl,
+          imagesTransformEnabled: this.delivery.imagesTransformEnabled,
+          imagesTransformBaseUrl: this.delivery.imagesTransformBaseUrl,
+          sourceWidth: record.width,
+          sourceHeight: record.height,
+        },
+        variant
+      );
+
+    if (!publicUrl) {
+      return err(
+        400,
+        'VALIDATION_ERROR',
+        `Variant "${variant}" is not approved for ${record.purpose} media.`
+      );
+    }
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      cacheControl: 'public, max-age=300',
+      data: {
+        mediaId: record.id,
+        variant,
+        visibility: 'public',
+        url: publicUrl,
+        cacheControl: PUBLIC_MEDIA_CACHE_CONTROL,
+      },
+    };
+  }
+
+  async deleteMedia(
+    actor: AuthGuardProfile | null,
+    mediaId: string,
+    reasonOverride?: MediaDeletionReason
+  ): Promise<MediaServiceResult<DeleteMediaResponse>> {
+    if (!actor) {
+      return err(401, 'UNAUTHENTICATED', 'Sign in to delete media.');
+    }
+    if (actor.is_banned) {
+      return err(403, 'SUSPENDED', 'Your account is suspended and cannot delete media.');
+    }
+    if (!UUID_REGEX.test(mediaId)) {
+      return err(400, 'VALIDATION_ERROR', 'Invalid mediaId.');
+    }
+
+    const record = await this.repo.findById(mediaId);
+    if (!record) {
+      return err(404, 'NOT_FOUND', 'Media record was not found.');
+    }
+
+    const isOwner = record.ownerId === actor.id;
+    const isMod = isModOrAdmin(actor);
+    if (!isOwner && !isMod) {
+      return err(403, 'FORBIDDEN', 'You do not own this media object.');
+    }
+
+    if (record.deletionStatus === 'deleted' || record.status === 'deleted') {
+      return {
+        ok: true,
+        httpStatus: 200,
+        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        data: {
+          mediaId: record.id,
+          deletionStatus: 'deleted',
+          retryable: false,
+          idempotentReplay: true,
+        },
+      };
+    }
+
+    const reason: MediaDeletionReason = reasonOverride ?? (isOwner ? 'user_delete' : 'mod_delete');
+
+    try {
+      const outcome = await this.provider.deleteObject(record.objectKey);
+      if (outcome.deleted) {
+        await this.repo.markDeleted(record.id, this.now().toISOString());
+        return {
+          ok: true,
+          httpStatus: 200,
+          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          data: {
+            mediaId: record.id,
+            deletionStatus: 'deleted',
+            retryable: false,
+            idempotentReplay: outcome.alreadyMissing,
+          },
+        };
+      }
+    } catch (caught) {
+      const errCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
+      await this.repo.markPendingDeleteAndEnqueue({
+        mediaId: record.id,
+        provider: record.provider,
+        bucket: record.bucket,
+        objectKey: record.objectKey,
+        reason,
+        lastErrorCode: errCode,
+      });
+      // Never claim deletion succeeded while the object may remain in storage
+      return {
+        ok: true,
+        httpStatus: 202,
+        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        data: {
+          mediaId: record.id,
+          deletionStatus: 'queued',
+          retryable: true,
+          idempotentReplay: false,
+        },
+      };
+    }
+
+    await this.repo.markPendingDeleteAndEnqueue({
+      mediaId: record.id,
+      provider: record.provider,
+      bucket: record.bucket,
+      objectKey: record.objectKey,
+      reason,
+      lastErrorCode: 'DELETE_UNCONFIRMED',
+    });
+    return {
+      ok: true,
+      httpStatus: 202,
+      cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+      data: {
+        mediaId: record.id,
+        deletionStatus: 'queued',
+        retryable: true,
+        idempotentReplay: false,
+      },
+    };
+  }
+
+  /**
+   * Drains durable deletion outbox jobs safely and idempotently.
+   */
+  async processDeletionOutboxBatch(
+    limit = 25,
+    leaseSeconds = 60
+  ): Promise<{ claimed: number; completed: number; retried: number }> {
+    const jobs = await this.repo.claimDeletionJobs(limit, leaseSeconds);
+    let completed = 0;
+    let retried = 0;
+
+    for (const job of jobs) {
+      try {
+        await this.provider.deleteObject(job.objectKey);
+        await this.repo.completeDeletionJob(job.id, true, null);
+        completed += 1;
+      } catch (caught) {
+        const errorCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
+        await this.repo.completeDeletionJob(job.id, false, errorCode);
+        retried += 1;
+      }
+    }
+
+    return { claimed: jobs.length, completed, retried };
+  }
+
+  /**
+   * Sweeps expired unfinalized uploads into durable outbox cleanup so abandoned uploads cannot orphan blobs.
+   */
+  async sweepExpiredPendingUploads(limit = 50): Promise<{ swept: number }> {
+    const expired = await this.repo.listExpiredPendingUploads(this.now().toISOString(), limit);
+    for (const record of expired) {
+      await this.repo.markPendingDeleteAndEnqueue({
+        mediaId: record.id,
+        provider: record.provider,
+        bucket: record.bucket,
+        objectKey: record.objectKey,
+        reason: 'expired_pending',
+        lastErrorCode: 'UPLOAD_EXPIRED',
+      });
+    }
+    return { swept: expired.length };
+  }
+
+  private async failAndScheduleCleanup(record: MediaObjectRecord, code: string): Promise<void> {
+    await this.repo.markFailed(record.id, code);
+    try {
+      await this.provider.deleteObject(record.objectKey);
+      await this.repo.markDeleted(record.id, this.now().toISOString());
+    } catch {
+      await this.repo.markPendingDeleteAndEnqueue({
+        mediaId: record.id,
+        provider: record.provider,
+        bucket: record.bucket,
+        objectKey: record.objectKey,
+        reason: 'failed_processing',
+        lastErrorCode: code,
+      });
+    }
+  }
+
+  private async buildCompleteResponse(
+    record: MediaObjectRecord,
+    idempotentReplay: boolean
+  ): Promise<CompleteUploadResponse> {
+    if (record.visibility === 'private') {
+      const signed = await this.provider.createPresignedDownload({
+        objectKey: record.objectKey,
+        expiresInSeconds: this.delivery.signedReadTtlSeconds,
+        responseCacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        now: this.now(),
+      });
+      return {
+        mediaId: record.id,
+        status: 'ready',
+        visibility: 'private',
+        purpose: record.purpose,
+        mimeType: record.mimeType,
+        byteSize: record.byteSize ?? record.expectedByteSize,
+        width: record.width ?? 1,
+        height: record.height ?? 1,
+        exifStripped: record.exifStripped,
+        canonicalUrl: signed.url,
+        variants: {},
+        expiresAt: signed.expiresAt,
+        idempotentReplay,
+      };
+    }
+
+    const publicBase = this.delivery.publicBaseUrl?.replace(/\/+$/, '') ?? null;
+    const canonicalUrl = publicBase
+      ? `${publicBase}/${record.objectKey}`
+      : (record.variants.detail ?? record.variants.card ?? record.variants.thumb ?? null);
+
+    return {
+      mediaId: record.id,
+      status: 'ready',
+      visibility: 'public',
+      purpose: record.purpose,
+      mimeType: record.mimeType,
+      byteSize: record.byteSize ?? record.expectedByteSize,
+      width: record.width ?? 1,
+      height: record.height ?? 1,
+      exifStripped: record.exifStripped,
+      canonicalUrl,
+      variants: record.variants,
+      idempotentReplay,
+    };
+  }
+}
