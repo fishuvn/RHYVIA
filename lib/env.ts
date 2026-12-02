@@ -8,6 +8,8 @@ export interface PublicEnv {
   mapStyleUrl: string;
   customMapStyleUrl: string | null;
   siteUrl: string;
+  supportUrl: string | null;
+  supportEmail: string | null;
 }
 
 function cleanString(value: string | undefined): string | null {
@@ -26,6 +28,8 @@ function defaultPublicEnvSource(): Record<string, string | undefined> {
     NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
     NEXT_PUBLIC_MAP_STYLE_URL: process.env.NEXT_PUBLIC_MAP_STYLE_URL,
     NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,
+    NEXT_PUBLIC_SUPPORT_URL: process.env.NEXT_PUBLIC_SUPPORT_URL,
+    NEXT_PUBLIC_SUPPORT_EMAIL: process.env.NEXT_PUBLIC_SUPPORT_EMAIL,
   };
 }
 
@@ -38,6 +42,8 @@ export function getPublicEnv(source?: Record<string, string | undefined>): Publi
     mapStyleUrl: customMapStyleUrl ?? DEFAULT_MAP_STYLE_URL,
     customMapStyleUrl,
     siteUrl: cleanString(env.NEXT_PUBLIC_SITE_URL) ?? DEFAULT_SITE_URL,
+    supportUrl: cleanString(env.NEXT_PUBLIC_SUPPORT_URL),
+    supportEmail: cleanString(env.NEXT_PUBLIC_SUPPORT_EMAIL),
   };
 }
 

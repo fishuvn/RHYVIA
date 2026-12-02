@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { Card } from '@/components/ui/Card';
+import { SupportContactBlock } from '@/components/legal/SupportContactBlock';
 
 export const metadata: Metadata = {
   title: 'Account Deletion & Data Retention — RHYVIA',
@@ -100,6 +101,23 @@ export default function AccountDeleteInfoPage() {
               once completed.
             </li>
           </ul>
+        </Card>
+
+        <Card className="p-6">
+          <h2 className="font-display text-lg font-semibold text-ink">
+            Related Policies &amp; Support
+          </h2>
+          <div className="mt-3">
+            <SupportContactBlock />
+          </div>
+          <div className="mt-4 flex flex-wrap gap-4 text-sm">
+            <Link href="/privacy" className="font-medium text-cobalt underline underline-offset-2">
+              Privacy Policy
+            </Link>
+            <Link href="/terms" className="font-medium text-cobalt underline underline-offset-2">
+              Terms of Service
+            </Link>
+          </div>
         </Card>
       </div>
     </main>

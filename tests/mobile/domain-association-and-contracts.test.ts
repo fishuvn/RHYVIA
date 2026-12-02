@@ -60,6 +60,13 @@ describe('Domain association validation (AASA & Digital Asset Links)', () => {
     ];
     expect(validateAssetLinksDocument(validAssetLinks, 'production')).toEqual({ valid: true, issues: [] });
   });
+
+  it('serves both .well-known association assets with explicit application/json Content-Type headers in next.config.ts', () => {
+    const nextConfigText = fs.readFileSync(path.join(ROOT, 'next.config.ts'), 'utf8');
+    expect(nextConfigText).toContain('/.well-known/apple-app-site-association');
+    expect(nextConfigText).toContain('/.well-known/assetlinks.json');
+    expect(nextConfigText).toContain('application/json; charset=utf-8');
+  });
 });
 
 describe('proxy.ts matcher safety for .well-known exclusions', () => {
