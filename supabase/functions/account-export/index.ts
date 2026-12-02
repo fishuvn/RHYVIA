@@ -120,12 +120,35 @@ Deno.serve(async (req: Request): Promise<Response> => {
               .eq('user_id', userId)
               .order('last_seen_at', { ascending: false })
               .limit(EXPORT_ROW_LIMIT),
+            adminClient
+              .from('cabinet_confirmations')
+              .select('*')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(EXPORT_ROW_LIMIT),
+            adminClient
+              .from('content_flags')
+              .select('*')
+              .eq('reporter_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(EXPORT_ROW_LIMIT),
           ]);
 
           for (const res of results) {
             if (res.error) {
               throw new Error('EXPORT_QUERY_FAILED');
             }
+          }
+
+          // Optional M8 media_objects export (graceful skip if 202612020003 not applied)
+          const mediaRes = await adminClient
+            .from('media_objects')
+            .select('id, purpose, visibility, mime_type, byte_size, width, height, status, deletion_status, created_at')
+            .eq('owner_id', userId)
+            .order('created_at', { ascending: false })
+            .limit(EXPORT_ROW_LIMIT);
+          if (mediaRes.error && mediaRes.error.code !== '42P01' && mediaRes.error.code !== 'PGRST205') {
+            throw new Error('EXPORT_QUERY_FAILED');
           }
 
           const [
@@ -139,26 +162,60 @@ Deno.serve(async (req: Request): Promise<Response> => {
             notificationsRes,
             prefsRes,
             devicesRes,
+            confirmationsRes,
+            flagsRes,
           ] = results;
+
+          const problemReports = (reportsRes.data as Record<string, unknown>[] | null) ?? [];
+          const venueChangeRequests = (requestsRes.data as Record<string, unknown>[] | null) ?? [];
+          const venuePhotos = (photosRes.data as Record<string, unknown>[] | null) ?? [];
+          const mediaObjects = (mediaRes.data as Record<string, unknown>[] | null) ?? [];
+          const cabinetConfirmations = (confirmationsRes.data as Record<string, unknown>[] | null) ?? [];
+          const contentFlags = (flagsRes.data as Record<string, unknown>[] | null) ?? [];
+          const forumThreads = (threadsRes.data as Record<string, unknown>[] | null) ?? [];
+          const forumPosts = (postsRes.data as Record<string, unknown>[] | null) ?? [];
+          const forumVotes = (votesRes.data as Record<string, unknown>[] | null) ?? [];
+          const notifications = (notificationsRes.data as Record<string, unknown>[] | null) ?? [];
+          const registeredDevices =
+            (devicesRes.data as Array<{
+              platform: string;
+              provider: string;
+              environment: string;
+              app_version: string;
+              last_seen_at: string;
+            }> | null) ?? [];
+
+          const truncatedTables = Object.entries({
+            problemReports,
+            venueChangeRequests,
+            venuePhotos,
+            mediaObjects,
+            cabinetConfirmations,
+            contentFlags,
+            forumThreads,
+            forumPosts,
+            forumVotes,
+            notifications,
+            registeredDevices,
+          })
+            .filter(([, rows]) => rows.length >= EXPORT_ROW_LIMIT)
+            .map(([name]) => name);
 
           return {
             profile: (profileRes.data as Record<string, unknown> | null) ?? null,
-            problemReports: (reportsRes.data as Record<string, unknown>[] | null) ?? [],
-            venueChangeRequests: (requestsRes.data as Record<string, unknown>[] | null) ?? [],
-            venuePhotos: (photosRes.data as Record<string, unknown>[] | null) ?? [],
-            forumThreads: (threadsRes.data as Record<string, unknown>[] | null) ?? [],
-            forumPosts: (postsRes.data as Record<string, unknown>[] | null) ?? [],
-            forumVotes: (votesRes.data as Record<string, unknown>[] | null) ?? [],
-            notifications: (notificationsRes.data as Record<string, unknown>[] | null) ?? [],
+            problemReports,
+            venueChangeRequests,
+            venuePhotos,
+            mediaObjects,
+            cabinetConfirmations,
+            contentFlags,
+            forumThreads,
+            forumPosts,
+            forumVotes,
+            notifications,
             notificationPreferences: (prefsRes.data as Record<string, unknown> | null) ?? null,
-            registeredDevices:
-              (devicesRes.data as Array<{
-                platform: string;
-                provider: string;
-                environment: string;
-                app_version: string;
-                last_seen_at: string;
-              }> | null) ?? [],
+            registeredDevices,
+            truncatedTables,
           };
         },
       },

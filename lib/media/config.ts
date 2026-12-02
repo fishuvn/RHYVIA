@@ -96,11 +96,13 @@ export function validateCloudflareR2Config(
 
   const accountId = clean(source.CLOUDFLARE_R2_ACCOUNT_ID);
   const bucket = clean(source.CLOUDFLARE_R2_BUCKET);
+  const privateBucket = clean(source.CLOUDFLARE_R2_PRIVATE_BUCKET);
   const accessKeyId = clean(source.CLOUDFLARE_R2_ACCESS_KEY_ID);
   const secretAccessKey = clean(source.CLOUDFLARE_R2_SECRET_ACCESS_KEY);
 
   if (!accountId) missing.push('CLOUDFLARE_R2_ACCOUNT_ID');
   if (!bucket) missing.push('CLOUDFLARE_R2_BUCKET');
+  if (!privateBucket) missing.push('CLOUDFLARE_R2_PRIVATE_BUCKET');
   if (!accessKeyId) missing.push('CLOUDFLARE_R2_ACCESS_KEY_ID');
   if (!secretAccessKey) missing.push('CLOUDFLARE_R2_SECRET_ACCESS_KEY');
 
@@ -120,13 +122,20 @@ export function validateCloudflareR2Config(
     };
   }
 
-  const privateBucketRaw = clean(source.CLOUDFLARE_R2_PRIVATE_BUCKET);
-  const privateBucket = privateBucketRaw ?? bucket!;
-  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(privateBucket)) {
+  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(privateBucket!)) {
     return {
       ok: false,
       missing: ['CLOUDFLARE_R2_PRIVATE_BUCKET'],
       message: 'CLOUDFLARE_R2_PRIVATE_BUCKET must be a valid S3/R2 bucket name (3-63 chars, alphanumeric and hyphens).',
+    };
+  }
+
+  if (privateBucket!.toLowerCase() === bucket!.toLowerCase()) {
+    return {
+      ok: false,
+      missing: ['CLOUDFLARE_R2_PRIVATE_BUCKET'],
+      message:
+        'CLOUDFLARE_R2_PRIVATE_BUCKET must be a dedicated private bucket distinct from CLOUDFLARE_R2_BUCKET.',
     };
   }
 
@@ -169,7 +178,7 @@ export function validateCloudflareR2Config(
       provider: 'cloudflare_r2',
       accountId: accountId!,
       bucket: bucket!,
-      privateBucket,
+      privateBucket: privateBucket!,
       accessKeyId: accessKeyId!,
       secretAccessKey: secretAccessKey!,
       endpoint,

@@ -155,9 +155,20 @@ export async function executeAccountDeletion(
     }
   }
 
-  // Clear dangling venue_photos / problem_reports media references whose blobs were just deleted
+  // Clear dangling venue_photos / problem_reports media references whose blobs were just deleted (fail closed)
   if (deps.clearDanglingMediaReferences) {
-    await deps.clearDanglingMediaReferences(caller.id);
+    try {
+      await deps.clearDanglingMediaReferences(caller.id);
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: 'PARTIAL_STORAGE_CLEANUP',
+        message: 'Media references could not be cleared yet. Please retry account deletion shortly.',
+        retryable: true,
+        failedStoragePaths: [`media_references/${caller.id}/*`],
+      };
+    }
   }
 
   await deps.deleteUserPushTokens(caller.id);
@@ -188,12 +199,16 @@ export interface AccountExportData {
   problemReports: Record<string, unknown>[];
   venueChangeRequests: Record<string, unknown>[];
   venuePhotos: Record<string, unknown>[];
+  mediaObjects?: Record<string, unknown>[];
+  cabinetConfirmations?: Record<string, unknown>[];
+  contentFlags?: Record<string, unknown>[];
   forumThreads: Record<string, unknown>[];
   forumPosts: Record<string, unknown>[];
   forumVotes: Record<string, unknown>[];
   notifications: Record<string, unknown>[];
   notificationPreferences: Record<string, unknown> | null;
   registeredDevices: ExportedDeviceRecord[];
+  truncatedTables?: string[];
 }
 
 export interface AccountExportDeps {

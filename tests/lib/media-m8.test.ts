@@ -421,6 +421,7 @@ describe('M8 Media Config, Opaque Keys, SSRF & Variant Policy', () => {
       expect(res.missing).toEqual([
         'CLOUDFLARE_R2_ACCOUNT_ID',
         'CLOUDFLARE_R2_BUCKET',
+        'CLOUDFLARE_R2_PRIVATE_BUCKET',
         'CLOUDFLARE_R2_ACCESS_KEY_ID',
         'CLOUDFLARE_R2_SECRET_ACCESS_KEY',
       ]);
@@ -431,6 +432,7 @@ describe('M8 Media Config, Opaque Keys, SSRF & Variant Policy', () => {
     const res = validateCloudflareR2Config({
       CLOUDFLARE_R2_ACCOUNT_ID: 'acc123',
       CLOUDFLARE_R2_BUCKET: 'rhyvia-media-staging',
+      CLOUDFLARE_R2_PRIVATE_BUCKET: 'rhyvia-media-private-staging',
       CLOUDFLARE_R2_ACCESS_KEY_ID: 'ak',
       CLOUDFLARE_R2_SECRET_ACCESS_KEY: 'sk',
       CLOUDFLARE_R2_PUBLIC_BASE_URL: 'https://169.254.169.254',
@@ -440,6 +442,7 @@ describe('M8 Media Config, Opaque Keys, SSRF & Variant Policy', () => {
     const credEndpoint = validateCloudflareR2Config({
       CLOUDFLARE_R2_ACCOUNT_ID: 'acc123',
       CLOUDFLARE_R2_BUCKET: 'rhyvia-media-staging',
+      CLOUDFLARE_R2_PRIVATE_BUCKET: 'rhyvia-media-private-staging',
       CLOUDFLARE_R2_ACCESS_KEY_ID: 'ak',
       CLOUDFLARE_R2_SECRET_ACCESS_KEY: 'sk',
       CLOUDFLARE_R2_ENDPOINT: 'https://user:pass@evil.example.com',

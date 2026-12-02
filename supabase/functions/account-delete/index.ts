@@ -155,7 +155,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
             .neq('deletion_status', 'deleted');
           // Gracefully skip if M8 migration 202612020003 has not been applied yet
           if (listErr) {
-            if (listErr.code === '42P01') return { queuedCount: 0 };
+            if (listErr.code === '42P01' || listErr.code === 'PGRST205') return { queuedCount: 0 };
             throw listErr;
           }
           const rows = (ownedMedia ?? []) as Array<{
@@ -166,13 +166,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
           }>;
           if (rows.length === 0) return { queuedCount: 0 };
 
-          await adminClient
+          const { error: markErr } = await adminClient
             .from('media_objects')
             .update({ status: 'pending_delete', deletion_status: 'queued' })
             .in(
               'id',
               rows.map((r) => r.id)
             );
+          if (markErr) throw markErr;
 
           const outboxRows = rows.map((r) => ({
             media_object_id: r.id,
@@ -189,11 +190,28 @@ Deno.serve(async (req: Request): Promise<Response> => {
           return { queuedCount: rows.length };
         },
         clearDanglingMediaReferences: async (userId) => {
-          await adminClient.from('venue_photos').delete().eq('uploaded_by', userId);
-          await adminClient
+          const { error: photoErr } = await adminClient
+            .from('venue_photos')
+            .delete()
+            .eq('uploaded_by', userId);
+          if (photoErr) throw photoErr;
+
+          const { error: reportErr } = await adminClient
             .from('problem_reports')
-            .update({ media_url: null, media_type: null })
+            .update({ media_url: null, media_type: null, media_id: null })
             .eq('reporter_id', userId);
+          if (reportErr) {
+            // Backward compatibility if M8 migration adding problem_reports.media_id is absent
+            if (reportErr.code === '42703' || reportErr.code === 'PGRST204') {
+              const { error: fallbackErr } = await adminClient
+                .from('problem_reports')
+                .update({ media_url: null, media_type: null })
+                .eq('reporter_id', userId);
+              if (fallbackErr) throw fallbackErr;
+            } else {
+              throw reportErr;
+            }
+          }
         },
         deleteUserPushTokens: async (userId) => {
           const { error } = await adminClient.from('device_push_tokens').delete().eq('user_id', userId);

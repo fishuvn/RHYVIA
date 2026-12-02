@@ -132,7 +132,11 @@ function err(
 }
 
 function isModOrAdmin(actor: AuthGuardProfile | null): boolean {
-  return actor !== null && (actor.role === 'moderator' || actor.role === 'admin');
+  return (
+    actor !== null &&
+    !actor.is_banned &&
+    (actor.role === 'moderator' || actor.role === 'admin')
+  );
 }
 
 function resolveEntityTypeForPurpose(purpose: MediaPurpose): MediaEntityType {
@@ -235,7 +239,11 @@ export class MediaService {
     // Idempotent retry for matching clientRequestId (only while pending & unexpired)
     const existing = await this.repo.findByOwnerAndClientRequestId(actor.id, input.clientRequestId);
     if (existing) {
-      if (existing.purpose !== input.purpose || existing.mimeType !== mimeType) {
+      if (
+        existing.purpose !== input.purpose ||
+        existing.mimeType !== mimeType ||
+        existing.byteSize !== input.byteSize
+      ) {
         return err(
           409,
           'CONFLICT',
@@ -572,7 +580,7 @@ export class MediaService {
     }
 
     if (record.visibility === 'private') {
-      if (!actor) {
+      if (!actor || actor.is_banned) {
         return err(403, 'FORBIDDEN', 'Private media access denied.');
       }
       if (record.ownerId !== actor.id && !isModOrAdmin(actor)) {

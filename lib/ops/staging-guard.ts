@@ -54,6 +54,9 @@ const OPERATION_SQL_FILES: Record<StagingOperation, readonly string[]> = {
     'supabase/migrations/202612010001_mobile_readiness.sql',
     'supabase/migrations/202612010002_notifications_v1.sql',
     'supabase/migrations/202612020001_m3_venue_discovery.sql',
+    'supabase/migrations/202612020002_harden_rpc_execute_grants.sql',
+    'supabase/migrations/202612020003_m8_media_infrastructure.sql',
+    'supabase/migrations/202612030001_gate_e1_security_hardening.sql',
     'supabase/seed.sql',
   ],
   'rollback-m3': ['supabase/rollbacks/20261202_m3_venue_discovery_down.sql'],
@@ -62,6 +65,9 @@ const OPERATION_SQL_FILES: Record<StagingOperation, readonly string[]> = {
     'supabase/migrations/202612010001_mobile_readiness.sql',
     'supabase/migrations/202612010002_notifications_v1.sql',
     'supabase/migrations/202612020001_m3_venue_discovery.sql',
+    'supabase/migrations/202612020002_harden_rpc_execute_grants.sql',
+    'supabase/migrations/202612020003_m8_media_infrastructure.sql',
+    'supabase/migrations/202612030001_gate_e1_security_hardening.sql',
   ],
 };
 

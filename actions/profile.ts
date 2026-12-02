@@ -226,6 +226,46 @@ export async function updateProfileAvatarAction(input: {
     return fail('UNCONFIGURED', 'Supabase is not configured.');
   }
 
+  const { data: mediaRecord, error: mediaErr } = await supabase
+    .from('media_objects')
+    .select('id, owner_id, purpose, status, deletion_status, variants')
+    .eq('id', parsed.data.mediaId)
+    .maybeSingle<{
+      id: string;
+      owner_id: string | null;
+      purpose: string;
+      status: string;
+      deletion_status: string;
+      variants?: Record<string, string> | null;
+    }>();
+
+  if (mediaErr) {
+    return mapSupabaseActionError('updateProfileAvatarAction', mediaErr, 'Could not verify avatar media.');
+  }
+  if (!mediaRecord || mediaRecord.owner_id !== guard.data.id) {
+    return fail('FORBIDDEN', 'You can only assign avatar media that you own.');
+  }
+  if (
+    mediaRecord.purpose !== 'avatar' ||
+    mediaRecord.status !== 'ready' ||
+    mediaRecord.deletion_status !== 'active'
+  ) {
+    return fail('VALIDATION_ERROR', 'Avatar media must be finalized and active before assignment.');
+  }
+
+  const verifiedVariants = Object.values(mediaRecord.variants ?? {}).filter(
+    (v): v is string => typeof v === 'string' && v.length > 0
+  );
+  const canonicalAvatarUrl =
+    mediaRecord.variants?.thumb ??
+    mediaRecord.variants?.card ??
+    (verifiedVariants.includes(parsed.data.avatarUrl) ? parsed.data.avatarUrl : null) ??
+    (verifiedVariants.length === 0 ? parsed.data.avatarUrl : null);
+
+  if (!canonicalAvatarUrl || !isSafeMediaHttpsUrl(canonicalAvatarUrl)) {
+    return fail('VALIDATION_ERROR', 'Avatar URL does not match verified media record.');
+  }
+
   const { data: current } = await supabase
     .from('profiles')
     .select('avatar_media_id')
@@ -235,8 +275,8 @@ export async function updateProfileAvatarAction(input: {
   const { error } = await supabase
     .from('profiles')
     .update({
-      avatar_url: parsed.data.avatarUrl,
-      avatar_media_id: parsed.data.mediaId,
+      avatar_url: canonicalAvatarUrl,
+      avatar_media_id: mediaRecord.id,
     })
     .eq('id', guard.data.id);
 
@@ -244,7 +284,7 @@ export async function updateProfileAvatarAction(input: {
     return mapSupabaseActionError('updateProfileAvatarAction', error, 'Could not save avatar.');
   }
 
-  if (current?.avatar_media_id && current.avatar_media_id !== parsed.data.mediaId) {
+  if (current?.avatar_media_id && current.avatar_media_id !== mediaRecord.id) {
     const configured = createConfiguredMediaService();
     if (configured.ok) {
       await configured.service.deleteMedia(guard.data, current.avatar_media_id, 'replace');
@@ -253,7 +293,7 @@ export async function updateProfileAvatarAction(input: {
 
   revalidatePath('/profile');
   revalidatePath('/', 'layout');
-  return ok({ avatarUrl: parsed.data.avatarUrl });
+  return ok({ avatarUrl: canonicalAvatarUrl });
 }
 
 export async function removeProfileAvatarAction(): Promise<ActionResult<{ removed: boolean }>> {

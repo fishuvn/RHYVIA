@@ -33,11 +33,11 @@ import {
   submitCabinetChangeRequestAction,
   submitVenueUpdateRequestAction,
 } from '@/actions/venue-changes';
-import { uploadReportMediaFile } from '@/lib/media/upload';
+import { uploadMediaWithM8Lifecycle } from '@/lib/media/client';
 import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
 import { buildCabinetDiffPayload, type DraftCabinetInput } from '@/lib/venues/cabinet-diff';
 import type { VenueDetailBundle } from '@/lib/data/venue-detail';
-import type { CabinetCondition, PaymentType, ReportMediaType } from '@/lib/types/database';
+import type { CabinetCondition, PaymentType } from '@/lib/types/database';
 import { cn, formatRelativeTime } from '@/lib/utils';
 
 type TabKey = 'cabinets' | 'reports' | 'updates' | 'forum';
@@ -76,8 +76,7 @@ export function VenueDetailClient({
   const [reportSeverity, setReportSeverity] = useState('medium');
   const [reportTitle, setReportTitle] = useState('');
   const [reportDescription, setReportDescription] = useState('');
-  const [reportMediaUrl, setReportMediaUrl] = useState<string | null>(null);
-  const [reportMediaType, setReportMediaType] = useState<ReportMediaType | null>(null);
+  const [reportMediaId, setReportMediaId] = useState<string | null>(null);
   const [reportMediaUploading, setReportMediaUploading] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -131,10 +130,13 @@ export function VenueDetailClient({
     setReportError(null);
     setReportMediaUploading(true);
     try {
-      const res = await uploadReportMediaFile(file);
+      const res = await uploadMediaWithM8Lifecycle({
+        file,
+        purpose: 'report_media',
+        entityId: venue.id,
+      });
       if (res.ok) {
-        setReportMediaUrl(res.url);
-        setReportMediaType(res.mediaType);
+        setReportMediaId(res.media.mediaId);
       } else {
         setReportError(res.message);
       }
@@ -148,8 +150,7 @@ export function VenueDetailClient({
     setReportTitle('');
     setReportDescription('');
     setReportCabinetId('');
-    setReportMediaUrl(null);
-    setReportMediaType(null);
+    setReportMediaId(null);
     setReportError(null);
   };
 
@@ -167,8 +168,7 @@ export function VenueDetailClient({
         severity: reportSeverity,
         title: reportTitle,
         description: reportDescription,
-        mediaUrl: reportMediaUrl,
-        mediaType: reportMediaType,
+        mediaId: reportMediaId,
       });
       if (res.ok) {
         setReportModalOpen(false);
@@ -1116,37 +1116,20 @@ export function VenueDetailClient({
           </div>
 
           <div>
-            <FieldLabel htmlFor="rep-media">Photo or Video Evidence (optional)</FieldLabel>
-            {reportMediaUrl && reportMediaType ? (
-              <div className="rounded-lg border border-line bg-ground p-3 space-y-2.5">
-                {reportMediaType === 'video' ? (
-                  <video
-                    controls
-                    preload="metadata"
-                    src={reportMediaUrl}
-                    className="max-h-52 w-full rounded-md bg-subtle"
-                  />
-                ) : (
-                  /* eslint-disable-next-line @next/next/no-img-element */
-                  <img
-                    src={reportMediaUrl}
-                    alt="Problem report attachment preview"
-                    referrerPolicy="no-referrer"
-                    className="max-h-52 w-full rounded-md object-contain bg-subtle"
-                  />
-                )}
+            <FieldLabel htmlFor="rep-media">Private Photo Evidence (optional)</FieldLabel>
+            {reportMediaId ? (
+              <div className="rounded-lg border border-line bg-ground p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-xs text-ink-secondary">
                   <span className="inline-flex items-center gap-1.5">
                     <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
-                    Attached {reportMediaType}
+                    Private photo attached (EXIF stripped, visible only to you and moderators)
                   </span>
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
                     onClick={() => {
-                      setReportMediaUrl(null);
-                      setReportMediaType(null);
+                      setReportMediaId(null);
                     }}
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1163,14 +1146,14 @@ export function VenueDetailClient({
                   <Upload className="h-4 w-4 text-ink-muted shrink-0" aria-hidden="true" />
                   <span>
                     {reportMediaUploading
-                      ? 'Uploading attachment...'
-                      : 'Attach photo (<= 8 MB) or short video (MP4/WebM/MOV <= 25 MB)'}
+                      ? 'Uploading private photo...'
+                      : 'Attach private photo (JPEG/PNG/WebP/AVIF <= 8 MB)'}
                   </span>
                 </span>
                 <input
                   id="rep-media"
                   type="file"
-                  accept="image/jpeg,image/png,image/webp,image/avif,video/mp4,video/webm,video/quicktime"
+                  accept="image/jpeg,image/png,image/webp,image/avif"
                   disabled={reportMediaUploading || isPending}
                   onChange={handleReportMediaChange}
                   className="sr-only"

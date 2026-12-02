@@ -55,9 +55,17 @@ DROP FUNCTION IF EXISTS public.search_nearby_venues(double precision, double pre
 -- -----------------------------------------------------------------------------
 -- 3. Drop RLS helper functions (after policies are removed with tables or explicitly)
 -- -----------------------------------------------------------------------------
--- Break circular FK before dropping tables
+-- Break circular & cross-module FKs (drop triggers referencing media columns first)
+DROP TRIGGER IF EXISTS trg_profiles_enqueue_avatar_replace ON public.profiles;
+DROP TRIGGER IF EXISTS trg_venue_photos_enqueue_media_delete ON public.venue_photos;
 ALTER TABLE IF EXISTS public.venue_change_requests
   DROP CONSTRAINT IF EXISTS fk_venue_change_requests_base_revision;
+ALTER TABLE IF EXISTS public.profiles
+  DROP COLUMN IF EXISTS avatar_media_id;
+ALTER TABLE IF EXISTS public.venue_photos
+  DROP COLUMN IF EXISTS media_id;
+ALTER TABLE IF EXISTS public.problem_reports
+  DROP COLUMN IF EXISTS media_id;
 
 -- -----------------------------------------------------------------------------
 -- 4. Drop tables in strict reverse dependency order
@@ -101,8 +109,13 @@ DROP TABLE IF EXISTS public.games;
 DROP TABLE IF EXISTS public.profiles;
 
 -- -----------------------------------------------------------------------------
--- 5. Drop RLS helpers & trigger functions
+-- 5. Drop storage.objects policies, RLS helpers & trigger functions
 -- -----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "rhyvia_media_public_read" ON storage.objects;
+DROP POLICY IF EXISTS "rhyvia_media_auth_upload_own_folder" ON storage.objects;
+DROP POLICY IF EXISTS "rhyvia_media_delete_own_or_mod" ON storage.objects;
+DROP POLICY IF EXISTS "rhyvia_report_media_authorized_read" ON storage.objects;
+
 DROP FUNCTION IF EXISTS public.is_admin();
 DROP FUNCTION IF EXISTS public.is_mod_or_admin();
 DROP FUNCTION IF EXISTS public.is_not_banned();

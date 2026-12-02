@@ -13,7 +13,8 @@ export async function GET(request: Request) {
       );
     }
 
-    const includeFacets = searchParams.get('includeFacets') === '1';
+    const includeFacetsParam = searchParams.get('includeFacets');
+    const includeFacets = includeFacetsParam === '1' || includeFacetsParam === 'true';
 
     const [result, facets] = await Promise.all([
       searchSongs(parsed.data),
