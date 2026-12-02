@@ -2,7 +2,7 @@ name: RHYVIA Web & Shared Contracts CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, staging, 'feature/**']
   push:
     branches: [main]
 
