@@ -135,6 +135,7 @@ export interface OutboxDrainBatchResult {
   completed: number;
   retried: number;
   routingRejected?: number;
+  completionErrors?: number;
 }
 
 const UUID_REGEX =
@@ -212,7 +213,7 @@ export class MediaService {
   }
 
   /**
-   * Returns the exact storage scope (provider + owned buckets) registered on this runtime.
+   * Returns the primary storage scope (provider + owned buckets) registered on this runtime.
    * Used to scope outbox claiming and expired-upload sweeps so staging and production workers
    * sharing one Supabase database never claim or mutate each other's buckets.
    */
@@ -220,11 +221,31 @@ export class MediaService {
     const provider = this.provider.providerName;
     const buckets: string[] = [];
     for (const route of this.storageRoutes.values()) {
-      if (route.providerName === provider && !buckets.includes(route.bucket)) {
-        buckets.push(route.bucket);
+      const bucket = route.bucket.trim();
+      if (route.providerName === provider && bucket && !buckets.includes(bucket)) {
+        buckets.push(bucket);
       }
     }
     return { provider, buckets };
+  }
+
+  /**
+   * Returns all owned storage scopes grouped by providerName, including any explicitly
+   * registered `additionalProviders` (e.g., an operator-authorized legacy supabase_storage
+   * cleanup worker running alongside cloudflare_r2).
+   */
+  getOwnedStorageScopes(): MediaStorageScope[] {
+    const grouped = new Map<MediaProviderName, string[]>();
+    for (const route of this.storageRoutes.values()) {
+      const bucket = route.bucket.trim();
+      if (!bucket) continue;
+      const list = grouped.get(route.providerName) ?? [];
+      if (!list.includes(bucket)) {
+        list.push(bucket);
+      }
+      grouped.set(route.providerName, list);
+    }
+    return [...grouped.entries()].map(([provider, buckets]) => ({ provider, buckets }));
   }
 
   /**
@@ -261,7 +282,7 @@ export class MediaService {
       );
     }
 
-    if (matched.providerName !== cleanProvider || matched.bucket !== cleanBucket) {
+    if (matched.providerName !== cleanProvider || matched.bucket.trim() !== cleanBucket) {
       throw new MediaProviderError(
         'PROVIDER_MISMATCH',
         'Resolved storage route does not match the requested provider and bucket identity.',
@@ -349,7 +370,7 @@ export class MediaService {
       if (
         existing.purpose !== input.purpose ||
         existing.mimeType !== mimeType ||
-        existing.byteSize !== input.byteSize
+        existing.expectedByteSize !== input.byteSize
       ) {
         return err(
           409,
@@ -927,19 +948,51 @@ export class MediaService {
 
   /**
    * Drains durable deletion outbox jobs safely and idempotently.
-   * Claims strictly within this runtime's owned (provider, buckets) scope and
+   * Claims strictly within this runtime's owned (provider, buckets) scope(s) and
    * validates exact deterministic routing before issuing any storage DELETE.
-   * Never falls back to a default provider or treats a wrong-bucket 404 as deleted.
+   * Separates object deletion from database completion so a DB completion failure
+   * never misclassifies an already-deleted object as DELETE_FAILED or strands
+   * remaining claimed jobs in the batch.
    */
   async processDeletionOutboxBatch(
     limit = 25,
     leaseSeconds = 60
   ): Promise<OutboxDrainBatchResult> {
-    const scope = this.getOwnedStorageScope();
-    const jobs = await this.repo.claimDeletionJobs(limit, leaseSeconds, scope);
+    const scopes = this.getOwnedStorageScopes();
+    const jobs: MediaDeletionOutboxRecord[] = [];
+    let remaining = limit;
+
+    for (const scope of scopes) {
+      if (remaining <= 0) break;
+      const batch = await this.repo.claimDeletionJobs(remaining, leaseSeconds, scope);
+      jobs.push(...batch);
+      remaining -= batch.length;
+    }
+
     let completed = 0;
     let retried = 0;
     let routingRejected = 0;
+    let completionErrors = 0;
+
+    const recordCompletion = async (
+      jobId: string,
+      succeeded: boolean,
+      errorCode: string | null
+    ): Promise<boolean> => {
+      try {
+        await this.repo.completeDeletionJob(jobId, succeeded, errorCode);
+        return true;
+      } catch (caught) {
+        if (
+          caught instanceof MediaProviderError &&
+          (caught.code === 'AUTH_ERROR' || caught.code === 'UNCONFIGURED')
+        ) {
+          throw caught;
+        }
+        completionErrors += 1;
+        return false;
+      }
+    };
 
     for (const job of jobs) {
       let jobStorage: MediaStorageProvider;
@@ -948,58 +1001,74 @@ export class MediaService {
       } catch (caught) {
         const errorCode =
           caught instanceof MediaProviderError ? caught.code : 'UNKNOWN_BUCKET';
-        await this.repo.completeDeletionJob(job.id, false, errorCode);
-        retried += 1;
         routingRejected += 1;
+        const persisted = await recordCompletion(job.id, false, errorCode);
+        if (persisted) retried += 1;
         continue;
       }
 
+      // 1. Execute remote object deletion independently from DB completion
+      let deleteSucceeded = false;
+      let deleteErrorCode: string | null = null;
       try {
         const outcome = await jobStorage.deleteObject(job.objectKey);
-        if (!outcome.deleted) {
-          await this.repo.completeDeletionJob(job.id, false, 'DELETE_UNCONFIRMED');
-          retried += 1;
-          continue;
+        if (outcome.deleted) {
+          deleteSucceeded = true;
+        } else {
+          deleteErrorCode = 'DELETE_UNCONFIRMED';
         }
-        await this.repo.completeDeletionJob(job.id, true, null);
-        completed += 1;
       } catch (caught) {
-        const errorCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
-        await this.repo.completeDeletionJob(job.id, false, errorCode);
-        retried += 1;
+        deleteErrorCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
+      }
+
+      // 2. Persist job completion independently; transient single-job DB completion
+      //    errors do not misreport a succeeded deletion as DELETE_FAILED or abort
+      //    remaining claimed jobs in the batch.
+      const persisted = await recordCompletion(job.id, deleteSucceeded, deleteErrorCode);
+      if (persisted) {
+        if (deleteSucceeded) completed += 1;
+        else retried += 1;
       }
     }
 
-    return routingRejected > 0
-      ? { claimed: jobs.length, completed, retried, routingRejected }
-      : { claimed: jobs.length, completed, retried };
+    return {
+      claimed: jobs.length,
+      completed,
+      retried,
+      ...(routingRejected > 0 ? { routingRejected } : {}),
+      ...(completionErrors > 0 ? { completionErrors } : {}),
+    };
   }
 
   /**
    * Sweeps expired unfinalized uploads strictly within this runtime's owned
-   * (provider, buckets) scope so staging and production never sweep each other's uploads.
+   * (provider, buckets) scope(s) so staging and production never sweep each other's uploads.
    */
   async sweepExpiredPendingUploads(limit = 50): Promise<{ swept: number }> {
-    const scope = this.getOwnedStorageScope();
-    const expired = await this.repo.listExpiredPendingUploads(
-      this.now().toISOString(),
-      limit,
-      scope
-    );
+    const scopes = this.getOwnedStorageScopes();
+    const nowIso = this.now().toISOString();
     let swept = 0;
-    for (const record of expired) {
-      if (!this.canRouteStorage(record.provider, record.bucket)) {
-        continue;
+    let remaining = limit;
+
+    for (const scope of scopes) {
+      if (remaining <= 0) break;
+      const expired = await this.repo.listExpiredPendingUploads(nowIso, remaining, scope);
+      for (const record of expired) {
+        if (!this.canRouteStorage(record.provider, record.bucket)) {
+          continue;
+        }
+        await this.repo.markPendingDeleteAndEnqueue({
+          mediaId: record.id,
+          provider: record.provider,
+          bucket: record.bucket,
+          objectKey: record.objectKey,
+          reason: 'expired_pending',
+          lastErrorCode: 'UPLOAD_EXPIRED',
+        });
+        swept += 1;
+        remaining -= 1;
+        if (remaining <= 0) break;
       }
-      await this.repo.markPendingDeleteAndEnqueue({
-        mediaId: record.id,
-        provider: record.provider,
-        bucket: record.bucket,
-        objectKey: record.objectKey,
-        reason: 'expired_pending',
-        lastErrorCode: 'UPLOAD_EXPIRED',
-      });
-      swept += 1;
     }
     return { swept };
   }

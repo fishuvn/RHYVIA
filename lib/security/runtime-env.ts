@@ -56,45 +56,102 @@ const PRODUCTION_HOSTNAMES = new Set<string>([
 export function resolveAppEnvironment(
   env: Record<string, string | undefined> = process.env
 ): RhyviaAppEnvironment {
-  const explicit = (clean(env.RHYVIA_APP_ENV) || clean(env.NEXT_PUBLIC_APP_ENV)).toLowerCase();
-  if (explicit) {
-    if (
-      explicit === 'production' ||
-      explicit === 'staging' ||
-      explicit === 'development' ||
-      explicit === 'test'
-    ) {
-      return explicit;
-    }
-    // Fail closed on unrecognized non-empty app env values (never silently treat as production)
-    return 'staging';
-  }
+  const siteHost = parseOriginHostname(clean(env.NEXT_PUBLIC_SITE_URL));
+  const vercelProdHost = parseOriginHostname(clean(env.VERCEL_PROJECT_PRODUCTION_URL));
+  const vercelHost = parseOriginHostname(clean(env.VERCEL_URL));
+  const candidateHosts = [siteHost, vercelProdHost, vercelHost].filter((h): h is string =>
+    Boolean(h)
+  );
 
-  const candidateHosts = [
-    parseOriginHostname(clean(env.NEXT_PUBLIC_SITE_URL)),
-    parseOriginHostname(clean(env.VERCEL_PROJECT_PRODUCTION_URL)),
-    parseOriginHostname(clean(env.VERCEL_URL)),
-  ].filter((h): h is string => Boolean(h));
-
-  // Staging hostnames take precedence even if Vercel sets VERCEL_ENV=production on a separate staging project
+  // 1. Any known staging hostname ALWAYS fails closed to 'staging', regardless of
+  //    VERCEL_ENV=production or a conflicting RHYVIA_APP_ENV / NEXT_PUBLIC_APP_ENV.
   if (candidateHosts.some((host) => STAGING_HOSTNAMES.has(host))) {
     return 'staging';
   }
 
-  const siteHost = parseOriginHostname(clean(env.NEXT_PUBLIC_SITE_URL));
-  const vercelProdHost = parseOriginHostname(clean(env.VERCEL_PROJECT_PRODUCTION_URL));
-  if (
-    (siteHost && PRODUCTION_HOSTNAMES.has(siteHost)) ||
-    (vercelProdHost && PRODUCTION_HOSTNAMES.has(vercelProdHost))
-  ) {
+  const vercelEnv = clean(env.VERCEL_ENV).toLowerCase();
+  const nodeEnv = clean(env.NODE_ENV).toLowerCase();
+  const serverExplicit = clean(env.RHYVIA_APP_ENV).toLowerCase();
+  const publicExplicit = clean(env.NEXT_PUBLIC_APP_ENV).toLowerCase();
+
+  // 2. Trusted server-only RHYVIA_APP_ENV (fail closed on malformed or conflicting signals)
+  if (serverExplicit) {
+    if (
+      serverExplicit !== 'production' &&
+      serverExplicit !== 'staging' &&
+      serverExplicit !== 'development' &&
+      serverExplicit !== 'test'
+    ) {
+      return 'staging';
+    }
+    if (serverExplicit === 'production') {
+      // Conflicting non-production Vercel or local development runtime -> fail closed to 'staging'
+      if (
+        vercelEnv === 'preview' ||
+        vercelEnv === 'development' ||
+        nodeEnv === 'development' ||
+        (vercelProdHost && !PRODUCTION_HOSTNAMES.has(vercelProdHost)) ||
+        (siteHost && !PRODUCTION_HOSTNAMES.has(siteHost))
+      ) {
+        return 'staging';
+      }
+      return 'production';
+    }
+    return serverExplicit;
+  }
+
+  // 3. Trusted Vercel deployment environment takes precedence over VERCEL_PROJECT_PRODUCTION_URL
+  //    and NEXT_PUBLIC_SITE_URL (Vercel injects VERCEL_PROJECT_PRODUCTION_URL=rhyvia.app on
+  //    every Preview deployment of the production project!).
+  if (vercelEnv) {
+    if (vercelEnv === 'preview') return 'staging';
+    if (vercelEnv === 'development') return 'development';
+    if (vercelEnv === 'production') {
+      // Fail closed if NEXT_PUBLIC_APP_ENV declares non-production or host is unrecognized
+      if (publicExplicit && publicExplicit !== 'production') {
+        return 'staging';
+      }
+      if (vercelProdHost && !PRODUCTION_HOSTNAMES.has(vercelProdHost)) {
+        return 'staging';
+      }
+      if (siteHost && !PRODUCTION_HOSTNAMES.has(siteHost)) {
+        return 'staging';
+      }
+      if (
+        (vercelProdHost && PRODUCTION_HOSTNAMES.has(vercelProdHost)) ||
+        (siteHost && PRODUCTION_HOSTNAMES.has(siteHost))
+      ) {
+        return 'production';
+      }
+      // Ambiguous VERCEL_ENV=production without recognized production hostname -> fail closed
+      return 'staging';
+    }
+    // Unrecognized VERCEL_ENV -> fail closed
+    return 'staging';
+  }
+
+  // 4. Local development / test runtimes take precedence over NEXT_PUBLIC_SITE_URL and
+  //    NEXT_PUBLIC_APP_ENV (e.g., local `vercel env pull` carrying production URLs).
+  if (nodeEnv === 'development') return 'development';
+  if (nodeEnv === 'test') return 'test';
+
+  // 5. Untrusted NEXT_PUBLIC_APP_ENV can only downgrade or fail closed, never promote to 'production'
+  if (publicExplicit && publicExplicit !== 'production') {
+    if (
+      publicExplicit === 'staging' ||
+      publicExplicit === 'development' ||
+      publicExplicit === 'test'
+    ) {
+      return publicExplicit;
+    }
+    return 'staging';
+  }
+
+  // 6. Non-Vercel production Node host with verified production NEXT_PUBLIC_SITE_URL
+  if (siteHost && PRODUCTION_HOSTNAMES.has(siteHost)) {
     return 'production';
   }
 
-  const vercelEnv = clean(env.VERCEL_ENV).toLowerCase();
-  if (vercelEnv === 'preview') return 'staging';
-  if (vercelEnv === 'production') return 'production';
-
-  if (clean(env.NODE_ENV).toLowerCase() === 'test') return 'test';
   return 'development';
 }
 
@@ -113,7 +170,7 @@ export function getProtectedProductionBuckets(
 }
 
 /**
- * Prevents any non-production runtime (`staging` or local `development`) from
+ * Prevents any non-production runtime (`staging`, `development`, or `test`) from
  * binding media uploads/deletions to protected production R2 buckets when
  * sharing one Supabase database.
  */
@@ -122,7 +179,7 @@ export function assertBucketsSafeForRuntime(
   env: Record<string, string | undefined> = process.env
 ): RuntimeGuardResult {
   const appEnv = resolveAppEnvironment(env);
-  if (appEnv === 'production' || appEnv === 'test') {
+  if (appEnv === 'production') {
     return { ok: true, appEnv };
   }
 
@@ -141,16 +198,16 @@ export function assertBucketsSafeForRuntime(
 }
 
 /**
- * Fails closed for internal media outbox-drain worker execution in non-production
- * (`staging` and `development`) runtimes. Because media_deletion_outbox lives in the
- * shared Supabase database, non-production runtimes must NOT drain outbox jobs unless
+ * Fails closed for internal media outbox-drain worker execution in any non-production
+ * (`staging`, `development`, or `test`) runtime. Because media_deletion_outbox lives in
+ * the shared Supabase database, non-production runtimes must NOT drain outbox jobs unless
  * explicitly opted in AND bound strictly to non-production buckets.
  */
 export function verifyOutboxWorkerEnvironment(
   env: Record<string, string | undefined> = process.env
 ): RuntimeGuardResult {
   const appEnv = resolveAppEnvironment(env);
-  if (appEnv === 'production' || appEnv === 'test') {
+  if (appEnv === 'production') {
     return { ok: true, appEnv };
   }
 

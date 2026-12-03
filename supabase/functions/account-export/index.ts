@@ -66,6 +66,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const originGuard = evaluateAccountLifecycleOriginGuard({
     origin: req.headers.get('Origin'),
+    referer: req.headers.get('Referer'),
     userId: user.id,
     blockedOriginsRaw: Deno.env.get('RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS'),
     allowedTestUserIdsRaw: Deno.env.get('RHYVIA_STAGING_TEST_USER_IDS'),

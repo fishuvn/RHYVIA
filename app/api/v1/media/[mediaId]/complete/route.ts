@@ -32,7 +32,7 @@ export async function POST(
   const configured = createConfiguredMediaService();
   if (!configured.ok) {
     return NextResponse.json(
-      { code: 'UNCONFIGURED', error: configured.message, retryable: false },
+      { code: configured.code, error: configured.message, retryable: false },
       { status: 503, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
     );
   }

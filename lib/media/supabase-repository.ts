@@ -446,7 +446,39 @@ export class SupabaseMediaRepository implements MediaRepository {
       p_error_code: errorCode ?? null,
     });
     if (error) {
-      throw new Error(`Failed to complete media deletion job: ${error.message}`);
+      if (error.code === 'PGRST202' || error.code === '42883') {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          `Outbox completion RPC missing or incompatible: ${error.message}`,
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      if (error.code === '42501') {
+        throw new MediaProviderError(
+          'AUTH_ERROR',
+          `Outbox completion forbidden by database role guard: ${error.message}`,
+          { retryable: false, httpStatus: 403 }
+        );
+      }
+      if (error.code === 'P0002') {
+        throw new MediaProviderError(
+          'NOT_FOUND',
+          `Outbox job was not found during completion: ${error.message}`,
+          { retryable: false, httpStatus: 404 }
+        );
+      }
+      if (error.code === '22023') {
+        throw new MediaProviderError(
+          'UNKNOWN_BUCKET',
+          `Rejected outbox completion parameters: ${error.message}`,
+          { retryable: false, httpStatus: 400 }
+        );
+      }
+      throw new MediaProviderError(
+        'PROVIDER_ERROR',
+        `Failed to complete media deletion job: ${error.message}`,
+        { retryable: true, httpStatus: 503 }
+      );
     }
   }
 
@@ -474,7 +506,28 @@ export class SupabaseMediaRepository implements MediaRepository {
       .in('bucket', cleanBuckets)
       .limit(limit);
 
-    if (error || !Array.isArray(data)) return [];
+    if (error) {
+      if (error.code === '42501') {
+        throw new MediaProviderError(
+          'AUTH_ERROR',
+          `Expired pending upload query forbidden: ${error.message}`,
+          { retryable: false, httpStatus: 403 }
+        );
+      }
+      if (error.code === '42P01' || error.code === 'PGRST205') {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          `Media schema unavailable during expired upload sweep: ${error.message}`,
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      throw new MediaProviderError(
+        'PROVIDER_ERROR',
+        `Failed to list expired pending uploads: ${error.message}`,
+        { retryable: true, httpStatus: 503 }
+      );
+    }
+    if (!Array.isArray(data)) return [];
     return (data as MediaObjectRow[]).map(mapMediaRow);
   }
 
@@ -518,18 +571,19 @@ export class SupabaseMediaRepository implements MediaRepository {
 
 export function createConfiguredMediaService():
   | { ok: true; service: MediaService }
-  | { ok: false; message: string } {
+  | { ok: false; code: 'UNCONFIGURED' | 'PRODUCTION_BUCKET_COLLISION'; message: string } {
   const admin = createMediaAdminSupabaseClient();
   if (!admin) {
     return {
       ok: false,
+      code: 'UNCONFIGURED',
       message: 'Media service requires server Supabase configuration (NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY).',
     };
   }
 
   const r2Validation = validateCloudflareR2Config();
   if (!r2Validation.ok) {
-    return { ok: false, message: r2Validation.message };
+    return { ok: false, code: 'UNCONFIGURED', message: r2Validation.message };
   }
 
   const bucketGuard = assertBucketsSafeForRuntime([
@@ -537,7 +591,7 @@ export function createConfiguredMediaService():
     r2Validation.config.privateBucket,
   ]);
   if (!bucketGuard.ok) {
-    return { ok: false, message: bucketGuard.error };
+    return { ok: false, code: 'PRODUCTION_BUCKET_COLLISION', message: bucketGuard.error };
   }
 
   const publicProvider = new CloudflareR2Provider(r2Validation.config);

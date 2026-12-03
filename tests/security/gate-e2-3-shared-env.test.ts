@@ -1,8 +1,14 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { validateCloudflareR2Config } from '@/lib/media/config';
 import { MediaProviderError, type MediaStorageProvider } from '@/lib/media/provider';
 import { MediaService, type MediaRepository } from '@/lib/media/service';
-import { SupabaseMediaRepository } from '@/lib/media/supabase-repository';
+import {
+  createConfiguredMediaService,
+  SupabaseMediaRepository,
+} from '@/lib/media/supabase-repository';
 import type {
   MediaDeletionOutboxRecord,
   MediaObjectRecord,
@@ -19,6 +25,7 @@ import {
   verifyOutboxWorkerEnvironment,
 } from '@/lib/security/runtime-env';
 import { POST as outboxDrainPost } from '@/app/api/v1/media/internal/outbox-drain/route';
+import { GET as mediaUrlGet } from '@/app/api/v1/media/[mediaId]/url/route';
 import {
   buildPrivacySafePushPayload,
   dispatchClaimedBatch,
@@ -27,7 +34,11 @@ import {
   resolvePushDryRunMode,
   type ClaimedDelivery,
 } from '@/lib/mobile/push-dispatch';
-import { evaluateAccountLifecycleOriginGuard } from '@/lib/mobile/account-lifecycle';
+import {
+  enqueueMediaDeletionsIdempotently,
+  evaluateAccountLifecycleOriginGuard,
+  executeAccountDeletion,
+} from '@/lib/mobile/account-lifecycle';
 
 const USER_A = { id: '11111111-1111-4111-8111-111111111111', role: 'user' as const, is_banned: false };
 
@@ -177,12 +188,12 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   async claimDeletionJobs(
     limit: number,
     _leaseSeconds: number,
-    scope?: MediaStorageScope
+    scope: MediaStorageScope
   ): Promise<MediaDeletionOutboxRecord[]> {
     const claimed: MediaDeletionOutboxRecord[] = [];
     for (const job of this.outbox.values()) {
       if (job.status !== 'pending' || claimed.length >= limit) continue;
-      if (scope && !this.ignoreClaimScope) {
+      if (!this.ignoreClaimScope) {
         if (job.provider !== scope.provider || !scope.buckets.includes(job.bucket)) {
           continue;
         }
@@ -224,12 +235,12 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   async listExpiredPendingUploads(
     nowIso: string,
     limit: number,
-    scope?: MediaStorageScope
+    scope: MediaStorageScope
   ): Promise<MediaObjectRecord[]> {
     return [...this.records.values()]
       .filter((r) => {
         if (r.status !== 'pending_upload' || r.uploadExpiresAt > nowIso) return false;
-        if (scope && !this.ignoreSweepScope) {
+        if (!this.ignoreSweepScope) {
           return r.provider === scope.provider && scope.buckets.includes(r.bucket);
         }
         return true;
@@ -590,6 +601,7 @@ describe('Gate E2.3 — R-01 Deterministic Media Storage Routing & Outbox Isolat
     ).rejects.toMatchObject({
       code: 'UNCONFIGURED',
       httpStatus: 503,
+      retryable: false,
       message: expect.stringContaining('OUTBOX_BUCKET_SCOPING_MIGRATION_REQUIRED'),
     });
 
@@ -1187,5 +1199,492 @@ describe('Gate E2.3.3 — E2.3.2 NO-GO Remediation Regression Tests', () => {
 
     const stagingPayload = buildPrivacySafePushPayload(delivery, 'HTTPS://STAGING.RHYVIA.APP/');
     expect(stagingPayload.canonicalUrl).toBe('https://staging.rhyvia.app/forum/99');
+  });
+});
+
+describe('Gate E2.3.5 — E2.3.4 Independent Review Remediation Regression Tests', () => {
+  const envSnapshot: Record<string, string | undefined> = {};
+  const ENV_KEYS = [
+    'NODE_ENV',
+    'RHYVIA_APP_ENV',
+    'NEXT_PUBLIC_APP_ENV',
+    'NEXT_PUBLIC_SITE_URL',
+    'NEXT_PUBLIC_SUPABASE_URL',
+    'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'VERCEL_ENV',
+    'VERCEL_URL',
+    'VERCEL_PROJECT_PRODUCTION_URL',
+    'RHYVIA_MEDIA_WORKER_SECRET',
+    'RHYVIA_MEDIA_WORKER_REQUIRE_HMAC',
+    'RHYVIA_MEDIA_WORKER_ALLOW_STAGING',
+    'CLOUDFLARE_R2_ACCOUNT_ID',
+    'CLOUDFLARE_R2_ACCESS_KEY_ID',
+    'CLOUDFLARE_R2_SECRET_ACCESS_KEY',
+    'CLOUDFLARE_R2_BUCKET',
+    'CLOUDFLARE_R2_PRIVATE_BUCKET',
+  ];
+
+  beforeEach(() => {
+    resetWorkerReplayCacheForTests();
+    for (const k of ENV_KEYS) envSnapshot[k] = process.env[k];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const k of ENV_KEYS) {
+      if (envSnapshot[k] === undefined) delete process.env[k];
+      else process.env[k] = envSnapshot[k];
+    }
+  });
+
+  it('NEW-H1 & NEW-M1: Vercel Preview, local dev pull, test runtime, conflicting signals, and NEXT_PUBLIC_APP_ENV all fail closed', () => {
+    // 1. Vercel PR Preview on production project injects VERCEL_PROJECT_PRODUCTION_URL='rhyvia.app'
+    expect(
+      resolveAppEnvironment({
+        VERCEL_ENV: 'preview',
+        VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia.app',
+        VERCEL_URL: 'rhyvia-git-pr5-team.vercel.app',
+      })
+    ).toBe('staging');
+
+    // 2. Conflicting RHYVIA_APP_ENV='production' + VERCEL_ENV='preview' -> fail closed to 'staging'
+    expect(
+      resolveAppEnvironment({
+        RHYVIA_APP_ENV: 'production',
+        VERCEL_ENV: 'preview',
+        VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia.app',
+      })
+    ).toBe('staging');
+
+    // 3. Local dev shell after `vercel env pull` (NODE_ENV=development + prod SITE_URL) -> 'development'
+    expect(
+      resolveAppEnvironment({
+        NODE_ENV: 'development',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia.app',
+      })
+    ).toBe('development');
+
+    // 4. Conflicting RHYVIA_APP_ENV='production' + staging hostname -> fail closed to 'staging'
+    expect(
+      resolveAppEnvironment({
+        RHYVIA_APP_ENV: 'production',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia-staging.vercel.app',
+      })
+    ).toBe('staging');
+
+    // 5. VERCEL_ENV='production' on unrecognized host -> fail closed to 'staging'
+    expect(
+      resolveAppEnvironment({
+        VERCEL_ENV: 'production',
+        VERCEL_PROJECT_PRODUCTION_URL: 'unrecognized-deploy.vercel.app',
+      })
+    ).toBe('staging');
+
+    // 6. Legitimate Vercel production deployment -> 'production'
+    expect(
+      resolveAppEnvironment({
+        VERCEL_ENV: 'production',
+        VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia.app',
+      })
+    ).toBe('production');
+
+    // 7. NEW-M1: NEXT_PUBLIC_APP_ENV='production' MUST NOT override staging hostname or test/dev server env
+    expect(
+      resolveAppEnvironment({
+        NEXT_PUBLIC_APP_ENV: 'production',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia-staging.vercel.app',
+      })
+    ).toBe('staging');
+    expect(
+      resolveAppEnvironment({
+        NEXT_PUBLIC_APP_ENV: 'production',
+        NODE_ENV: 'test',
+      })
+    ).toBe('test');
+
+    // 8. NEW-M1: appEnv === 'test' MUST NOT bypass bucket collision or worker guards
+    const testBucketGuard = assertBucketsSafeForRuntime(['rhyvia', 'rhyvia-media-private'], {
+      NODE_ENV: 'test',
+    });
+    expect(testBucketGuard.ok).toBe(false);
+    if (!testBucketGuard.ok) {
+      expect(testBucketGuard.status).toBe(503);
+      expect(testBucketGuard.code).toBe('PRODUCTION_BUCKET_COLLISION');
+    }
+
+    const testWorkerGuard = verifyOutboxWorkerEnvironment({ NODE_ENV: 'test' });
+    expect(testWorkerGuard.ok).toBe(false);
+    if (!testWorkerGuard.ok) {
+      expect(testWorkerGuard.status).toBe(403);
+      expect(testWorkerGuard.code).toBe('STAGING_WORKER_DISABLED');
+    }
+  });
+
+  it('NEW-M3: processDeletionOutboxBatch separates deleteObject from completeDeletionJob, continues remaining claimed jobs, and classifies completion SQLSTATEs', async () => {
+    const repo = new SharedInMemoryMediaRepository();
+    const key1 = 'm/vp/2026/12/11111111-1111-4111-8111-111111111111/src.png';
+    const key2 = 'm/vp/2026/12/11111111-1111-4111-8111-111111111112/src.png';
+    const prodPub = makeBucketProvider('cloudflare_r2', 'rhyvia', { existingKeys: [key1, key2] });
+    const prodPriv = makeBucketProvider('cloudflare_r2', 'rhyvia-media-private');
+    const prodSvc = makeService(repo, prodPub, prodPriv);
+
+    repo.outbox.set('job-1', {
+      id: 'job-1',
+      mediaObjectId: null,
+      provider: 'cloudflare_r2',
+      bucket: 'rhyvia',
+      objectKey: key1,
+      reason: 'user_delete',
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: 3,
+      nextAttemptAt: new Date(0).toISOString(),
+      leaseExpiresAt: null,
+      lastErrorCode: null,
+    });
+    repo.outbox.set('job-2', {
+      id: 'job-2',
+      mediaObjectId: null,
+      provider: 'cloudflare_r2',
+      bucket: 'rhyvia',
+      objectKey: key2,
+      reason: 'user_delete',
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: 3,
+      nextAttemptAt: new Date(0).toISOString(),
+      leaseExpiresAt: null,
+      lastErrorCode: null,
+    });
+
+    const completionCalls: Array<{ jobId: string; succeeded: boolean; errorCode?: string | null }> = [];
+    const origComplete = repo.completeDeletionJob.bind(repo);
+    vi.spyOn(repo, 'completeDeletionJob').mockImplementation(async (jobId, succeeded, errorCode) => {
+      completionCalls.push({ jobId, succeeded, errorCode });
+      if (jobId === 'job-1') {
+        throw new MediaProviderError('PROVIDER_ERROR', 'Transient DB blip', {
+          retryable: true,
+          httpStatus: 503,
+        });
+      }
+      return origComplete(jobId, succeeded, errorCode);
+    });
+
+    const batch = await prodSvc.processDeletionOutboxBatch(10, 60);
+    // Job 1 deleted from R2, DB completion threw transient error -> MUST NOT call completeDeletionJob(job-1, false, 'DELETE_FAILED')!
+    // Job 2 MUST still execute and complete cleanly!
+    expect(batch).toEqual({ claimed: 2, completed: 1, retried: 0, completionErrors: 1 });
+    expect(completionCalls).toEqual([
+      { jobId: 'job-1', succeeded: true, errorCode: null },
+      { jobId: 'job-2', succeeded: true, errorCode: null },
+    ]);
+    expect(repo.outbox.get('job-2')?.status).toBe('completed');
+
+    // Verify SupabaseMediaRepository.completeDeletionJob maps SQLSTATEs to MediaProviderError
+    for (const [sqlstate, expectedCode, expectedStatus, expectedRetryable] of [
+      ['42501', 'AUTH_ERROR', 403, false],
+      ['P0002', 'NOT_FOUND', 404, false],
+      ['22023', 'UNKNOWN_BUCKET', 400, false],
+      ['42883', 'UNCONFIGURED', 503, false],
+      ['08006', 'PROVIDER_ERROR', 503, true],
+    ] as const) {
+      const rpcSpy = vi.fn().mockResolvedValue({
+        data: null,
+        error: { code: sqlstate, message: `SQL ${sqlstate}` },
+      });
+      const fakeAdmin = { rpc: rpcSpy } as unknown as ConstructorParameters<typeof SupabaseMediaRepository>[0];
+      const supaRepo = new SupabaseMediaRepository(fakeAdmin);
+      await expect(supaRepo.completeDeletionJob('job-x', true, null)).rejects.toMatchObject({
+        code: expectedCode,
+        httpStatus: expectedStatus,
+        retryable: expectedRetryable,
+      });
+    }
+  });
+
+  it('NEW-M4: SupabaseMediaRepository.listExpiredPendingUploads throws MediaProviderError on DB error instead of silently returning []', async () => {
+    const limitSpy = vi.fn().mockResolvedValue({
+      data: null,
+      error: { code: '08006', message: 'connection failure' },
+    });
+    const fakeAdmin = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            lte: () => ({
+              eq: () => ({
+                in: () => ({
+                  limit: limitSpy,
+                }),
+              }),
+            }),
+          }),
+        }),
+      }),
+    } as unknown as ConstructorParameters<typeof SupabaseMediaRepository>[0];
+    const supaRepo = new SupabaseMediaRepository(fakeAdmin);
+
+    await expect(
+      supaRepo.listExpiredPendingUploads('2026-12-03T12:00:00.000Z', 25, {
+        provider: 'cloudflare_r2',
+        buckets: ['rhyvia'],
+      })
+    ).rejects.toMatchObject({
+      code: 'PROVIDER_ERROR',
+      httpStatus: 503,
+      retryable: true,
+    });
+  });
+
+  it('NEW-M5: createConfiguredMediaService and non-worker media routes preserve PRODUCTION_BUCKET_COLLISION code', async () => {
+    process.env.RHYVIA_APP_ENV = 'staging';
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'anon-key-placeholder';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-secret-placeholder';
+    process.env.CLOUDFLARE_R2_ACCOUNT_ID = 'acct123456';
+    process.env.CLOUDFLARE_R2_ACCESS_KEY_ID = 'ak123456';
+    process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY = 'sk-placeholder';
+    process.env.CLOUDFLARE_R2_BUCKET = 'rhyvia';
+    process.env.CLOUDFLARE_R2_PRIVATE_BUCKET = 'rhyvia-media-private-staging';
+
+    const configured = createConfiguredMediaService();
+    expect(configured.ok).toBe(false);
+    if (!configured.ok) {
+      expect(configured).toMatchObject({ code: 'PRODUCTION_BUCKET_COLLISION' });
+    }
+
+    const res = await mediaUrlGet(
+      new Request('https://rhyvia-staging.vercel.app/api/v1/media/22222222-2222-4222-8222-222222222222/url'),
+      { params: Promise.resolve({ mediaId: '22222222-2222-4222-8222-222222222222' }) }
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({
+      code: 'PRODUCTION_BUCKET_COLLISION',
+      retryable: false,
+    });
+  });
+
+  it('PRE-M6: account-delete outbox enqueue handles partial 23505 duplicates idempotently and fails closed on non-23505 DB errors before auth.users deletion', async () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../supabase/functions/account-delete/index.ts'),
+      'utf8'
+    );
+    expect(src).not.toMatch(/\.from\('media_deletion_outbox'\)\s*\.insert\(outboxRows\)/);
+    expect(src).toContain('enqueueMediaDeletionsIdempotently');
+
+    const ownedRows = [
+      { id: 'm1', provider: 'cloudflare_r2', bucket: 'rhyvia', object_key: 'm/vp/1/src.png' },
+      { id: 'm2', provider: 'cloudflare_r2', bucket: 'rhyvia-media-private', object_key: 'm/rm/2/src.png' },
+      { id: 'm3', provider: 'cloudflare_r2', bucket: 'rhyvia', object_key: 'm/av/3/src.png' },
+    ];
+
+    // 1. Partial duplicate: m1 already has an active outbox job (23505) -> m2 and m3 MUST still be queued!
+    const insertedKeys: string[] = [];
+    const markedIds: string[] = [];
+    const partialRes = await enqueueMediaDeletionsIdempotently(ownedRows, {
+      markMediaPendingDelete: async (ids) => {
+        markedIds.push(...ids);
+      },
+      insertOutboxRow: async (row) => {
+        if (row.media_object_id === 'm1') {
+          return { error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
+        }
+        insertedKeys.push(row.object_key);
+        return { error: null };
+      },
+    });
+    expect(markedIds).toEqual(['m1', 'm2', 'm3']);
+    expect(insertedKeys).toEqual(['m/rm/2/src.png', 'm/av/3/src.png']);
+    expect(partialRes).toEqual({ queuedCount: 2, alreadyQueuedCount: 1 });
+
+    // 2. Real DB/transaction failure (non-23505) on m2 MUST throw and abort executeAccountDeletion BEFORE deleteAuthUser
+    const deleteAuthUser = vi.fn();
+    const deleteOutcome = await executeAccountDeletion(
+      {
+        getProfileRole: vi.fn().mockResolvedValue({ role: 'user', is_banned: false }),
+        countOtherActiveAdmins: vi.fn().mockResolvedValue(1),
+        listUserStoragePaths: vi.fn().mockResolvedValue([]),
+        removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
+        enqueueOwnedMediaDeletions: async () => {
+          const res = await enqueueMediaDeletionsIdempotently(ownedRows, {
+            markMediaPendingDelete: async () => {},
+            insertOutboxRow: async (row) => {
+              if (row.media_object_id === 'm1') {
+                return { error: { code: '23505', message: 'already queued' } };
+              }
+              if (row.media_object_id === 'm2') {
+                return { error: { code: '40001', message: 'serialization failure' } };
+              }
+              return { error: null };
+            },
+          });
+          return { queuedCount: res.queuedCount + res.alreadyQueuedCount };
+        },
+        deleteUserPushTokens: vi.fn().mockResolvedValue(undefined),
+        deleteAuthUser,
+      },
+      { id: USER_A.id, email: 'a@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+    expect(deleteOutcome.ok).toBe(false);
+    if (!deleteOutcome.ok) {
+      expect(deleteOutcome.status).toBe(502);
+      expect(deleteOutcome.code).toBe('PARTIAL_STORAGE_CLEANUP');
+      expect(deleteOutcome.retryable).toBe(true);
+    }
+    expect(deleteAuthUser).not.toHaveBeenCalled();
+  });
+
+  it('NEW-L2: evaluateAccountLifecycleOriginGuard falls back to Referer and normalizes default :443 port', () => {
+    const refererBlocked = evaluateAccountLifecycleOriginGuard({
+      origin: null,
+      referer: 'https://rhyvia-staging.vercel.app/profile/settings?tab=danger',
+      userId: 'real-prod-user',
+      blockedOriginsRaw: 'https://rhyvia-staging.vercel.app',
+      allowedTestUserIdsRaw: '',
+    } as Parameters<typeof evaluateAccountLifecycleOriginGuard>[0]);
+    expect(refererBlocked.allowed).toBe(false);
+    expect(refererBlocked.code).toBe('STAGING_ACCOUNT_ACTION_BLOCKED');
+
+    const portBlocked = evaluateAccountLifecycleOriginGuard({
+      origin: 'https://rhyvia-staging.vercel.app:443',
+      userId: 'real-prod-user',
+      blockedOriginsRaw: 'https://rhyvia-staging.vercel.app',
+      allowedTestUserIdsRaw: '',
+    });
+    expect(portBlocked.allowed).toBe(false);
+    expect(portBlocked.code).toBe('STAGING_ACCOUNT_ACTION_BLOCKED');
+  });
+
+  it('NEW-L3: authorizeUpload pending replay uses expectedByteSize when byteSize is null, and R2 config rejects uppercase bucket names', async () => {
+    const repo = new SharedInMemoryMediaRepository();
+    const stagingPublic = makeBucketProvider('cloudflare_r2', 'rhyvia-media-staging');
+    const stagingPrivate = makeBucketProvider('cloudflare_r2', 'rhyvia-media-private-staging');
+    const stagingService = makeService(repo, stagingPublic, stagingPrivate);
+
+    // Real DB pending_upload rows have byteSize = null and expectedByteSize = requested size
+    const pendingWithNullByteSize = makeMediaRecord({
+      id: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1',
+      bucket: 'rhyvia',
+      objectKey: 'm/av/2026/12/dddddddd-dddd-4ddd-8ddd-ddddddddddd1/src.png',
+      purpose: 'avatar',
+      visibility: 'public',
+      mimeType: 'image/png',
+      expectedByteSize: 1024,
+      byteSize: null,
+      status: 'pending_upload',
+      clientRequestId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      uploadExpiresAt: '2026-12-03T13:00:00.000Z',
+    });
+    repo.records.set(pendingWithNullByteSize.id, pendingWithNullByteSize);
+
+    const authReplay = await stagingService.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 1024,
+      clientRequestId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+    });
+    expect(authReplay.ok).toBe(false);
+    if (!authReplay.ok) {
+      expect(authReplay.httpStatus).toBe(409);
+      expect(authReplay.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+
+    const upperCfg = validateCloudflareR2Config({
+      CLOUDFLARE_R2_ACCOUNT_ID: 'acct123456',
+      CLOUDFLARE_R2_ACCESS_KEY_ID: 'ak123456',
+      CLOUDFLARE_R2_SECRET_ACCESS_KEY: 'sk123456',
+      CLOUDFLARE_R2_BUCKET: 'RHYVIA-STAGING',
+      CLOUDFLARE_R2_PRIVATE_BUCKET: 'rhyvia-media-private-staging',
+    });
+    expect(upperCfg.ok).toBe(false);
+  });
+
+  it('NEW-L4 & NEW-L5: multi-provider additionalProviders claim/sweep scopes, 42883/transient claim errors, and concurrent-race ready-private replay', async () => {
+    const repo = new SharedInMemoryMediaRepository();
+    const r2Pub = makeBucketProvider('cloudflare_r2', 'rhyvia', { existingKeys: [] });
+    const r2Priv = makeBucketProvider('cloudflare_r2', 'rhyvia-media-private', { existingKeys: [] });
+    const legacySupa = makeBucketProvider('supabase_storage', 'report-media', {
+      existingKeys: ['u1/legacy.jpg'],
+    });
+
+    const multiSvc = new MediaService({
+      repository: repo,
+      provider: r2Pub,
+      privateProvider: r2Priv,
+      additionalProviders: [legacySupa],
+      delivery: {
+        publicBaseUrl: 'https://media.rhyvia.app',
+        imagesTransformEnabled: false,
+        imagesTransformBaseUrl: null,
+        uploadTtlSeconds: 300,
+        signedReadTtlSeconds: 300,
+      },
+      now: () => new Date('2026-12-03T12:00:00.000Z'),
+    });
+
+    repo.outbox.set('job-supa-multi', {
+      id: 'job-supa-multi',
+      mediaObjectId: null,
+      provider: 'supabase_storage',
+      bucket: 'report-media',
+      objectKey: 'u1/legacy.jpg',
+      reason: 'account_delete',
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: 3,
+      nextAttemptAt: new Date(0).toISOString(),
+      leaseExpiresAt: null,
+      lastErrorCode: null,
+    });
+
+    const multiDrain = await multiSvc.processDeletionOutboxBatch(10, 60);
+    expect(multiDrain).toEqual({ claimed: 1, completed: 1, retried: 0 });
+    expect(legacySupa.deletedKeys).toEqual(['u1/legacy.jpg']);
+
+    // Verify 42883 -> non-retryable 503 UNCONFIGURED, transient -> retryable 503 PROVIDER_ERROR
+    for (const [code, expCode, expRetryable] of [
+      ['42883', 'UNCONFIGURED', false],
+      ['08006', 'PROVIDER_ERROR', true],
+    ] as const) {
+      const rpcSpy = vi.fn().mockResolvedValue({ data: null, error: { code, message: `err ${code}` } });
+      const supaRepo = new SupabaseMediaRepository(
+        { rpc: rpcSpy } as unknown as ConstructorParameters<typeof SupabaseMediaRepository>[0]
+      );
+      await expect(
+        supaRepo.claimDeletionJobs(5, 60, { provider: 'cloudflare_r2', buckets: ['rhyvia'] })
+      ).rejects.toMatchObject({ code: expCode, httpStatus: 503, retryable: expRetryable });
+    }
+
+    // Verify outbox-drain HTTP 503 PRODUCTION_BUCKET_COLLISION when staging opts into worker with prod bucket
+    const secret = 'gate-e2-3-5-collision-secret-32chars!';
+    const ts = String(Math.floor(Date.now() / 1000));
+    const idem = 'idem-e2-3-5-bucket-collision';
+    const pathname = '/api/v1/media/internal/outbox-drain';
+    const sig = computeWorkerHmacSignature(secret, ts, 'POST', pathname, idem);
+
+    process.env.RHYVIA_APP_ENV = 'staging';
+    process.env.RHYVIA_MEDIA_WORKER_SECRET = secret;
+    process.env.RHYVIA_MEDIA_WORKER_REQUIRE_HMAC = 'true';
+    process.env.RHYVIA_MEDIA_WORKER_ALLOW_STAGING = 'true';
+    process.env.CLOUDFLARE_R2_BUCKET = 'rhyvia';
+    process.env.CLOUDFLARE_R2_PRIVATE_BUCKET = 'rhyvia-media-private-staging';
+
+    const collisionRes = await outboxDrainPost(
+      new Request(`https://rhyvia-staging.vercel.app${pathname}`, {
+        method: 'POST',
+        headers: {
+          'x-rhyvia-worker-timestamp': ts,
+          'x-rhyvia-worker-signature': sig,
+          'x-rhyvia-worker-idempotency-key': idem,
+        },
+      })
+    );
+    expect(collisionRes.status).toBe(503);
+    expect(await collisionRes.json()).toMatchObject({
+      code: 'PRODUCTION_BUCKET_COLLISION',
+      retryable: false,
+    });
   });
 });
