@@ -40,6 +40,7 @@ export function buildContentSecurityPolicy(
     'https://tiles.openfreemap.org',
     'https://*.r2.cloudflarestorage.com',
     'https://*.r2.dev',
+    'https://challenges.cloudflare.com',
   ]);
 
   const imgSources = new Set<string>(["'self'", 'data:', 'blob:', 'https:']);
@@ -69,8 +70,9 @@ export function buildContentSecurityPolicy(
     "form-action 'self'",
     "frame-ancestors 'none'",
     "object-src 'none'",
-    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com",
     "style-src 'self' 'unsafe-inline'",
+    "frame-src 'self' https://challenges.cloudflare.com",
     "font-src 'self' data: https://tiles.openfreemap.org",
     `img-src ${Array.from(imgSources).join(' ')}`,
     `connect-src ${Array.from(connectSources).join(' ')}`,

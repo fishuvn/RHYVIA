@@ -241,7 +241,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       {
         error: `Query must be between ${MIN_QUERY_LENGTH} and ${MAX_QUERY_LENGTH} characters.`,
       },
-      { status: 400 }
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 
@@ -254,6 +254,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       {
         status: 429,
         headers: {
+          'Cache-Control': 'no-store',
           'Retry-After': String(rateCheck.retryAfterSec),
         },
       }
@@ -292,7 +293,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     if (!upstreamResponse.ok) {
       return NextResponse.json(
         { error: 'Geocoder upstream service returned an error.' },
-        { status: 502 }
+        { status: 502, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -304,7 +305,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     ) {
       return NextResponse.json(
         { error: 'Geocoder returned an invalid payload.' },
-        { status: 502 }
+        { status: 502, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -322,11 +323,14 @@ export async function GET(request: Request): Promise<NextResponse> {
     );
   } catch (error) {
     if (isAbortError(error)) {
-      return NextResponse.json({ error: 'Geocoder request timed out' }, { status: 504 });
+      return NextResponse.json(
+        { error: 'Geocoder request timed out' },
+        { status: 504, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
     return NextResponse.json(
       { error: 'Failed to reach geocoder service.' },
-      { status: 502 }
+      { status: 502, headers: { 'Cache-Control': 'no-store' } }
     );
   } finally {
     clearTimeout(timeoutId);

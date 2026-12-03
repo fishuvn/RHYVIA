@@ -356,6 +356,7 @@ export async function listForumThreads(
     .select(
       `
         id,
+        author_id,
         title,
         body,
         is_pinned,
@@ -364,7 +365,6 @@ export async function listForumThreads(
         reply_count,
         last_activity_at,
         created_at,
-        profiles!forum_threads_author_id_fkey(id, username, display_name, role),
         forum_categories(id, slug, name),
         venues(id, slug, name, city, country_code),
         games(id, slug, name, short_name, accent_color)
@@ -429,6 +429,7 @@ export async function listForumThreads(
 
   type RawThreadRow = {
     id: string;
+    author_id: string | null;
     title: string;
     body: string;
     is_pinned: boolean;
@@ -437,14 +438,36 @@ export async function listForumThreads(
     reply_count: number;
     last_activity_at: string;
     created_at: string;
-    profiles: ForumAuthorSummary | ForumAuthorSummary[] | null;
     forum_categories: ForumCategorySummary | ForumCategorySummary[] | null;
     venues: ForumVenueSummary | ForumVenueSummary[] | null;
     games: ForumGameSummary | ForumGameSummary[] | null;
   };
 
-  let items: ForumThreadListItem[] = (rows as unknown as RawThreadRow[]).map((row) => {
-    const author = unwrapRelation(row.profiles) ?? makeDeletedAuthorSummary();
+  const typedRows = rows as unknown as RawThreadRow[];
+  const authorIds = Array.from(
+    new Set(typedRows.map((r) => r.author_id).filter((id): id is string => Boolean(id)))
+  ).slice(0, 100);
+  const authorMap = new Map<string, ForumAuthorSummary>();
+  if (authorIds.length > 0) {
+    const { data: publicProfiles } = await supabase.rpc('get_public_profiles', {
+      p_user_ids: authorIds,
+    });
+    for (const p of (publicProfiles ?? []) as Array<{
+      id: string;
+      username: string;
+      display_name: string | null;
+    }>) {
+      authorMap.set(p.id, {
+        id: p.id,
+        username: p.username,
+        display_name: p.display_name,
+        role: 'user',
+      });
+    }
+  }
+
+  let items: ForumThreadListItem[] = typedRows.map((row) => {
+    const author = (row.author_id ? authorMap.get(row.author_id) : null) ?? makeDeletedAuthorSummary();
     return {
       id: row.id,
       title: row.title,
@@ -567,6 +590,7 @@ export async function getForumThreadDetail(
         .select(
           `
           id,
+          author_id,
           title,
           body,
           is_pinned,
@@ -576,7 +600,6 @@ export async function getForumThreadDetail(
           last_activity_at,
           created_at,
           updated_at,
-          profiles!forum_threads_author_id_fkey(id, username, display_name, role),
           forum_categories(id, slug, name),
           venues(id, slug, name, city, country_code),
           games(id, slug, name, short_name, accent_color)
@@ -595,8 +618,7 @@ export async function getForumThreadDetail(
           body,
           is_hidden,
           created_at,
-          updated_at,
-          profiles!forum_posts_author_id_fkey(id, username, display_name, role)
+          updated_at
         `
         )
         .eq('thread_id', threadId)
@@ -624,6 +646,7 @@ export async function getForumThreadDetail(
 
   type RawThreadDetail = {
     id: string;
+    author_id: string | null;
     title: string;
     body: string;
     is_pinned: boolean;
@@ -633,7 +656,6 @@ export async function getForumThreadDetail(
     last_activity_at: string;
     created_at: string;
     updated_at: string;
-    profiles: ForumAuthorSummary | ForumAuthorSummary[] | null;
     forum_categories: ForumCategorySummary | ForumCategorySummary[] | null;
     venues: ForumVenueSummary | ForumVenueSummary[] | null;
     games: ForumGameSummary | ForumGameSummary[] | null;
@@ -648,11 +670,36 @@ export async function getForumThreadDetail(
     is_hidden: boolean;
     created_at: string;
     updated_at: string;
-    profiles: ForumAuthorSummary | ForumAuthorSummary[] | null;
   };
 
   const rawThread = threadRes.data as unknown as RawThreadDetail;
   const rawPosts = (postsRes.data ?? []) as unknown as RawPostRow[];
+
+  const detailAuthorIds = Array.from(
+    new Set(
+      [rawThread.author_id, ...rawPosts.map((p) => p.author_id)].filter(
+        (id): id is string => typeof id === 'string' && id.length > 0
+      )
+    )
+  ).slice(0, 100);
+  const detailAuthorMap = new Map<string, ForumAuthorSummary>();
+  if (detailAuthorIds.length > 0) {
+    const { data: publicProfiles } = await supabase.rpc('get_public_profiles', {
+      p_user_ids: detailAuthorIds,
+    });
+    for (const p of (publicProfiles ?? []) as Array<{
+      id: string;
+      username: string;
+      display_name: string | null;
+    }>) {
+      detailAuthorMap.set(p.id, {
+        id: p.id,
+        username: p.username,
+        display_name: p.display_name,
+        role: 'user',
+      });
+    }
+  }
 
   const postIds = rawPosts.map((p) => p.id);
   const postVoteCounts = new Map<string, number>();
@@ -698,7 +745,8 @@ export async function getForumThreadDetail(
     updated_at: post.updated_at,
     vote_count: postVoteCounts.get(post.id) ?? 0,
     user_has_voted: postUserVotes.has(post.id),
-    author: unwrapRelation(post.profiles) ?? makeDeletedAuthorSummary(),
+    author:
+      (post.author_id ? detailAuthorMap.get(post.author_id) : null) ?? makeDeletedAuthorSummary(),
   }));
 
   const nestedPosts = buildReplyTree(flatPosts);
@@ -718,7 +766,9 @@ export async function getForumThreadDetail(
       last_activity_at: rawThread.last_activity_at,
       created_at: rawThread.created_at,
       updated_at: rawThread.updated_at,
-      author: unwrapRelation(rawThread.profiles) ?? makeDeletedAuthorSummary(),
+      author:
+        (rawThread.author_id ? detailAuthorMap.get(rawThread.author_id) : null) ??
+        makeDeletedAuthorSummary(),
       category: unwrapRelation(rawThread.forum_categories),
       venue: unwrapRelation(rawThread.venues),
       game: unwrapRelation(rawThread.games),

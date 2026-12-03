@@ -68,3 +68,22 @@ jobs:
 
       - name: Run Chromium MapLibre Discovery E2E Tests
         run: npm run test:e2e
+
+  pg-and-postgrest-security:
+    name: PostgreSQL & PostgREST Privacy Tests
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run PostgreSQL Privilege, RLS & Rollback Suite
+        run: node scripts/test-pg-security.mjs
+
+      - name: Run Direct PostgREST HTTP Privacy Suite (7 Roles)
+        run: node scripts/test-postgrest-privacy.mjs

@@ -25,8 +25,14 @@ BEGIN;
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 
 -- -----------------------------------------------------------------------------
--- 2. Drop all application RPCs (core + M0 mobile readiness + notifications + M8 media)
+-- 2. Drop all application RPCs (core + M0 mobile readiness + notifications + M8 media + Gate E2.1 Shield)
 -- -----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.cabinet_has_open_high_report(uuid);
+DROP FUNCTION IF EXISTS public.venue_open_report_count(uuid);
+DROP FUNCTION IF EXISTS public.get_public_venue_revisions(uuid, integer);
+DROP FUNCTION IF EXISTS public.get_recent_public_problem_reports(integer);
+DROP FUNCTION IF EXISTS public.get_public_venue_problem_reports(uuid, integer);
+DROP FUNCTION IF EXISTS public.get_public_profiles(uuid[]);
 DROP FUNCTION IF EXISTS public.complete_media_deletion_job(uuid, boolean, text);
 DROP FUNCTION IF EXISTS public.claim_media_deletion_jobs(integer, integer);
 DROP FUNCTION IF EXISTS public.complete_notification_delivery(uuid, text, text, timestamptz, boolean);
@@ -116,6 +122,7 @@ DROP POLICY IF EXISTS "rhyvia_media_auth_upload_own_folder" ON storage.objects;
 DROP POLICY IF EXISTS "rhyvia_media_delete_own_or_mod" ON storage.objects;
 DROP POLICY IF EXISTS "rhyvia_report_media_authorized_read" ON storage.objects;
 
+DROP FUNCTION IF EXISTS public.is_flaggable_problem_report(uuid);
 DROP FUNCTION IF EXISTS public.is_admin();
 DROP FUNCTION IF EXISTS public.is_mod_or_admin();
 DROP FUNCTION IF EXISTS public.is_not_banned();

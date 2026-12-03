@@ -245,8 +245,17 @@ try {
     'mod_upsert_song',
     'set_user_ban',
     'mod_upsert_game',
+    'is_flaggable_problem_report',
   ]);
-  const publicDefiner = new Set(['is_mod_or_admin']);
+  const publicDefiner = new Set([
+    'is_mod_or_admin',
+    'get_public_profiles',
+    'get_public_venue_problem_reports',
+    'get_recent_public_problem_reports',
+    'get_public_venue_revisions',
+    'venue_open_report_count',
+    'cabinet_has_open_high_report',
+  ]);
 
   const expectedClassified = new Set([...serviceOnly, ...authOrModOnly, ...publicDefiner]);
 
@@ -388,7 +397,7 @@ try {
       (SELECT count(*) FROM public.games) +
       (SELECT count(*) FROM public.forum_threads) +
       (SELECT count(*) FROM public.forum_posts) +
-      (SELECT count(*) FROM public.problem_reports) +
+      (SELECT count(*) FROM public.get_recent_public_problem_reports(10)) +
       (SELECT count(*) FROM public.songs) +
       (SELECT count(*) FROM public.song_charts) +
       (SELECT count(*) FROM public.get_venues_in_bounds(35.0, 139.0, 36.0, 140.0)) +
@@ -540,6 +549,76 @@ try {
     COMMIT;
   `);
   assert.equal(Number(clearedCount), 1, 'service_role must be able to clear problem_reports.media_url during account deletion');
+
+  // Verify Gate E2.1 Shield Direct PostgREST Privacy RLS across all roles:
+  // anon, ordinary authenticated (User B vs User A), banned user, banned mod, mod, admin
+  console.log('[pg-security] Testing Gate E2.1 Shield role-based privacy RLS & bounded public RPCs...');
+  const BANNED_USER = '11111111-1111-4111-8111-111111111105';
+  const BANNED_MOD = '11111111-1111-4111-8111-111111111106';
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+      ('${BANNED_USER}', 'banned@example.com', '{"preferred_username":"banneduser"}'),
+      ('${BANNED_MOD}', 'bannedmod@example.com', '{"preferred_username":"bannedmod"}');
+    UPDATE public.profiles SET is_banned = true WHERE id = '${BANNED_USER}';
+    UPDATE public.profiles SET role = 'moderator', is_banned = true WHERE id = '${BANNED_MOD}';
+  `);
+
+  // 1) anon: 0 rows on profiles; permission denied on problem_reports & venue_revisions
+  const anonProfiles = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(anonProfiles), 0, 'anon must see 0 rows in public.profiles');
+  const anonReportsErr = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.problem_reports; ROLLBACK;`, { expectFail: true });
+  assert.match(anonReportsErr, /permission denied/i, 'anon must be denied direct SELECT on public.problem_reports');
+  const anonRevsErr = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.venue_revisions; ROLLBACK;`, { expectFail: true });
+  assert.match(anonRevsErr, /permission denied/i, 'anon must be denied direct SELECT on public.venue_revisions');
+
+  // 2) ordinary authenticated User B: ONLY own profile, 0 rows of User A's problem_reports
+  const userBProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(userBProfiles), 1, 'Ordinary authenticated user must see ONLY their own row in public.profiles');
+  const userBSeesUserAReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(userBSeesUserAReports), 0, 'Ordinary authenticated user must see 0 rows of another user problem_reports');
+  const userASeesOwnReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_A}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(userASeesOwnReports), 1, 'Authenticated reporter must still see their own problem_reports');
+
+  // 3) banned user & banned moderator: ONLY own profile, 0 rows of User A's reports
+  const bannedModProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${BANNED_MOD}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(bannedModProfiles), 1, 'Banned moderator must see ONLY their own row in public.profiles');
+  const bannedModReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${BANNED_MOD}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(bannedModReports), 0, 'Banned moderator must NOT see other users problem_reports');
+
+  // 4) non-banned moderator & admin: authorized full access
+  const modProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${MOD_U}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.ok(Number(modProfiles) >= 6, `Non-banned moderator should read all profiles, got ${modProfiles}`);
+  const modReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${MOD_U}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(modReports), 1, 'Non-banned moderator must see open problem_reports');
+  const adminProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${ADMIN_U}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.ok(Number(adminProfiles) >= 6, `Non-banned admin should read all profiles, got ${adminProfiles}`);
+
+  // 5) Bounded public-read RPCs omit sensitive columns (role, is_banned, reporter_id, media_id, resolved_by)
+  const pubProfileJson = psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_profiles(ARRAY['${USER_A}'::uuid, '${MOD_U}'::uuid]) t; ROLLBACK;`);
+  const pubProfiles = JSON.parse(pubProfileJson);
+  assert.equal(pubProfiles.length, 2, 'get_public_profiles must return requested public profiles');
+  for (const row of pubProfiles) {
+    assert.equal('role' in row, false, 'get_public_profiles must NOT expose role');
+    assert.equal('is_banned' in row, false, 'get_public_profiles must NOT expose is_banned');
+  }
+  const pubReportJson = psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_venue_problem_reports((SELECT id FROM public.venues WHERE slug = 'test-arcade'), 40) t; ROLLBACK;`);
+  const pubReports = JSON.parse(pubReportJson);
+  assert.equal(pubReports.length, 1, 'get_public_venue_problem_reports must return non-dismissed operational report');
+  for (const row of pubReports) {
+    assert.equal('reporter_id' in row, false, 'get_public_venue_problem_reports must NOT expose reporter_id');
+    assert.equal('media_id' in row, false, 'get_public_venue_problem_reports must NOT expose media_id');
+    assert.equal('media_url' in row, false, 'get_public_venue_problem_reports must NOT expose media_url');
+    assert.equal('resolved_by' in row, false, 'get_public_venue_problem_reports must NOT expose resolved_by');
+  }
+
+  // 6) Paired Gate E2.1 down-migration + forward re-apply test
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_shield_privacy_rls_down.sql'), 'utf8'));
+  const anonAfterDown = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.ok(Number(anonAfterDown) >= 6, 'Paired down-migration must cleanly revert profiles policy');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612040001_gate_e2_shield_privacy_rls.sql'), 'utf8'));
+  const anonAfterReapply = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(anonAfterReapply), 0, 'Forward re-apply of 202612040001 must restore anon=0 on profiles');
+  console.log('[pg-security] PASS: Gate E2.1 Shield role-based privacy RLS, public RPCs, and paired down/re-apply verified.');
 
   // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
   // and re-applying all migrations + seed restores full schema & RLS cleanly.

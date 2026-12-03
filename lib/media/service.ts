@@ -480,18 +480,18 @@ export class MediaService {
         return err(400, 'VALIDATION_ERROR', processed.message);
       }
 
-      // Overwrite stored source object with EXIF/GPS-stripped bytes whenever metadata was present
-      if (processed.data.metadataRemoved) {
-        await recordStorage.putObject({
-          objectKey: record.objectKey,
-          body: processed.data.sanitizedBytes,
-          contentType: processed.data.mimeType,
-          cacheControl:
-            record.visibility === 'public'
-              ? PUBLIC_MEDIA_CACHE_CONTROL
-              : PRIVATE_MEDIA_CACHE_CONTROL,
-        });
-      }
+      // Always persist validated sanitized bytes with explicit authoritative Content-Type
+      // and Cache-Control (resolves F-C05: guarantees immutable public caching and private
+      // no-store metadata even on EXIF-free uploads).
+      await recordStorage.putObject({
+        objectKey: record.objectKey,
+        body: processed.data.sanitizedBytes,
+        contentType: processed.data.mimeType,
+        cacheControl:
+          record.visibility === 'public'
+            ? PUBLIC_MEDIA_CACHE_CONTROL
+            : PRIVATE_MEDIA_CACHE_CONTROL,
+      });
 
       const variants = buildPublicVariantMap({
         objectKey: record.objectKey,

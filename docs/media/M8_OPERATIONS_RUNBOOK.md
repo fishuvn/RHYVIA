@@ -43,17 +43,31 @@ M8 intentionally creates **zero** external Cloudflare resources. Before approvin
 
 ---
 
-## 3. Routine Background Operations
+## 3. Routine Background Operations & Production Cron Specification
 
-### A. Durable Deletion Outbox Worker
-- **RPCs (service_role only)**: `public.claim_media_deletion_jobs(25, 60)` (`FOR UPDATE SKIP LOCKED`) and `public.complete_media_deletion_job(job_id, succeeded, error_code)`.
-- **Schedule**: Run every **5 minutes** via scheduled worker (`MediaService.processDeletionOutboxBatch(25, 60)`).
-- **Retry Policy**: Exponential backoff `min(3600s, 2^attempts * 15s)` up to `max_attempts = 8`, then transitions to `status = 'dead_letter'` and `media_objects.deletion_status = 'failed'`.
+> **Status**: Application-side worker endpoints and replay guards are implemented and tested; **live scheduler provisioning (Cloudflare Workers Cron or external cron runner) is deferred to the separately approved Gate E4/E6 provisioning step.**
 
-### B. Expired Pending Upload Sweeper (Orphan Prevention)
-- **Method**: `MediaService.sweepExpiredPendingUploads(50)`.
-- **Schedule**: Run every **15 minutes**.
-- **Behavior**: Finds `media_objects` with `status = 'pending_upload'` and `upload_expires_at <= now()`, transitions them to `pending_delete` / `queued`, and inserts idempotent `media_deletion_outbox` rows (`reason = 'expired_pending'`). Handles clients that uploaded bytes to R2 and disconnected before calling `/complete`.
+### A. Durable Deletion Outbox Worker & Expired Upload Sweeper
+- **Endpoint**: `POST https://rhyvia.app/api/v1/media/internal/outbox-drain` (`GET` returns `405 Method Not Allowed`; `Cache-Control: private, no-store`).
+- **Recommended Schedule**: Every **5 minutes** (`*/5 * * * *`) — each invocation runs `sweepExpiredPendingUploads(sweepLimit=50)` followed by `processDeletionOutboxBatch(drainLimit=25, leaseSeconds=60)` within a bounded `maxDurationMs=20000` execution budget.
+- **Required Secrets & Authentication**:
+  - `RHYVIA_MEDIA_WORKER_SECRET` (>= 16 chars; >= 32 random bytes recommended in production), passed via `X-Rhyvia-Media-Worker-Secret`.
+  - **Recommended Production Replay Protection (`RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=true`)**:
+    - `X-Rhyvia-Worker-Timestamp`: Unix epoch seconds (must be within ±300s of server time).
+    - `X-Rhyvia-Worker-Idempotency-Key`: unique per scheduled tick (e.g., `outbox-2026-12-03T08:05Z`).
+    - `X-Rhyvia-Worker-Signature`: `sha256=<hex(HMAC-SHA256(secret, "${timestamp}.POST./api/v1/media/internal/outbox-drain.${idempotencyKey}"))>`.
+  - Optional `CRON_SECRET` (`Authorization: Bearer <CRON_SECRET>`) is supported only when `RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=false`.
+- **RPCs (service_role only)**: `public.claim_media_deletion_jobs(25, 60)` (`FOR UPDATE SKIP LOCKED` + lease) and `public.complete_media_deletion_job(job_id, succeeded, error_code)`.
+- **Retry & Dead-Letter Policy**: Exponential backoff `min(3600s, 2^attempts * 15s)` up to `max_attempts = 8`, then transitions to `status = 'dead_letter'` and `media_objects.deletion_status = 'failed'`.
+- **Missed or Duplicate Invocation Safety**:
+  - Duplicate concurrent ticks cannot double-claim jobs because `claim_media_deletion_jobs` locks rows with `FOR UPDATE SKIP LOCKED` and leases them for `leaseSeconds`; signed duplicate ticks within 300s are also rejected with `409 WORKER_REPLAY`.
+  - Missed ticks catch up automatically across subsequent 5-minute runs without losing expired pending uploads (`sweepExpiredPendingUploads` is idempotent).
+- **Observability (Zero Secrets / Zero PII)**: Every successful run logs one structured JSON line (`event: "media_outbox_drain"`, `requestId`, `authMode`, `durationMs`, `swept`, `claimed`, `completed`, `retried`, `deadLettered`, `budgetExhausted`).
+
+### B. Push Notification Dispatch Worker (Dry-Run Until Gate E6)
+- **Endpoint**: `POST https://<prod-supabase-ref>.supabase.co/functions/v1/dispatch-push`
+- **Recommended Schedule**: Every **5 minutes** (`*/5 * * * *`) once enabled in Gate E6.
+- **Required Secrets**: `RHYVIA_PUSH_WEBHOOK_SECRET` via `X-Rhyvia-Webhook-Secret`; keep `PUSH_DRY_RUN=true` until Gate E6 live push approval.
 
 ---
 

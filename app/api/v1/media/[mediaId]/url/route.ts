@@ -27,12 +27,21 @@ export async function GET(
   if (!result.ok) {
     return NextResponse.json(result.error, {
       status: result.httpStatus,
-      headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL },
+      headers: {
+        'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL,
+        Vary: 'Authorization, Cookie',
+      },
     });
   }
 
+  const cacheControl = result.cacheControl ?? PRIVATE_MEDIA_CACHE_CONTROL;
+  const isPrivate = cacheControl.toLowerCase().includes('private') || cacheControl.toLowerCase().includes('no-store');
+
   return NextResponse.json(result.data, {
     status: result.httpStatus,
-    headers: { 'Cache-Control': result.cacheControl ?? PRIVATE_MEDIA_CACHE_CONTROL },
+    headers: {
+      'Cache-Control': cacheControl,
+      ...(isPrivate ? { Vary: 'Authorization, Cookie' } : {}),
+    },
   });
 }
