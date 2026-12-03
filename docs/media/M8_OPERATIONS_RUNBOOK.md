@@ -57,7 +57,7 @@ M8 intentionally creates **zero** external Cloudflare resources. Before approvin
     - `X-Rhyvia-Worker-Idempotency-Key`: unique per scheduled tick (e.g., `outbox-2026-12-03T08:05Z`).
     - `X-Rhyvia-Worker-Signature`: `sha256=<hex(HMAC-SHA256(secret, "${timestamp}.POST./api/v1/media/internal/outbox-drain.${idempotencyKey}"))>`.
   - Optional `CRON_SECRET` (`Authorization: Bearer <CRON_SECRET>`) is supported only when `RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=false`.
-- **RPCs (service_role only)**: `public.claim_media_deletion_jobs(25, 60)` (`FOR UPDATE SKIP LOCKED` + lease) and `public.complete_media_deletion_job(job_id, succeeded, error_code)`.
+- **RPCs (service_role only)**: `public.claim_media_deletion_jobs(p_limit, p_lease_seconds, p_provider, p_allowed_buckets)` (strictly scoped `FOR UPDATE SKIP LOCKED` + lease; rejects NULL/empty/invalid/mixed-environment scope fail-closed) and `public.complete_media_deletion_job(job_id, succeeded, error_code)`.
 - **Retry & Dead-Letter Policy**: Exponential backoff `min(3600s, 2^attempts * 15s)` up to `max_attempts = 8`, then transitions to `status = 'dead_letter'` and `media_objects.deletion_status = 'failed'`.
 - **Missed or Duplicate Invocation Safety**:
   - Duplicate concurrent ticks cannot double-claim jobs because `claim_media_deletion_jobs` locks rows with `FOR UPDATE SKIP LOCKED` and leases them for `leaseSeconds`; signed duplicate ticks within 300s are also rejected with `409 WORKER_REPLAY`.

@@ -509,7 +509,7 @@ try {
   //    F-B11 private report-media bucket, and F-DB03 full rollback + restore
   // -------------------------------------------------------------------------
   for (const m8Stmt of [
-    'SELECT * FROM public.claim_media_deletion_jobs(5, 60);',
+    "SELECT * FROM public.claim_media_deletion_jobs(5, 60, 'cloudflare_r2', ARRAY['rhyvia']);",
     "SELECT public.complete_media_deletion_job('00000000-0000-4000-8000-000000000001'::uuid, true, NULL);",
   ]) {
     for (const role of ['anon', 'authenticated']) {
@@ -621,9 +621,9 @@ try {
   console.log('[pg-security] PASS: Gate E2.1 Shield role-based privacy RLS, public RPCs, and paired down/re-apply verified.');
 
   // -------------------------------------------------------------------------
-  // 4d. Gate E2.3: Bucket-scoped outbox claiming & paired down/re-apply
+  // 4d. Gate E2.3 / E2.3.1: Fail-closed bucket-scoped outbox claiming & rollback
   // -------------------------------------------------------------------------
-  console.log('[pg-security] Testing Gate E2.3 bucket-scoped outbox claiming (R-01)...');
+  console.log('[pg-security] Testing Gate E2.3.1 fail-closed bucket-scoped outbox claiming (R-01)...');
   psql(`
     INSERT INTO public.media_deletion_outbox (provider, bucket, object_key, reason, status)
     VALUES
@@ -632,14 +632,28 @@ try {
       ('supabase_storage', 'report-media', 'legacy/u1/report.jpg', 'account_delete', 'pending');
   `);
 
-  // Empty bucket allowlist must fail closed (0 rows)
-  const emptyClaimCount = psql(`
-    BEGIN;
-    SET LOCAL ROLE service_role;
-    SELECT count(*) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[]::text[]);
-    COMMIT;
-  `);
-  assert.equal(Number(emptyClaimCount), 0, 'Empty bucket allowlist must claim 0 outbox rows');
+  // Every unscoped / NULL / empty / invalid / unauthorized / mixed-environment claim MUST FAIL even as service_role!
+  const invalidServiceClaims = [
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60);", /does not exist/i, '2-arg unscoped call must not exist'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, NULL, ARRAY['rhyvia']);", /OUTBOX_PROVIDER_REQUIRED/i, 'NULL provider must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, '   ', ARRAY['rhyvia']);", /OUTBOX_PROVIDER_REQUIRED/i, 'Blank provider must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'aws_s3', ARRAY['rhyvia']);", /INVALID_OUTBOX_PROVIDER/i, 'Invalid provider must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', NULL);", /OUTBOX_BUCKETS_REQUIRED/i, 'NULL bucket allowlist must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[]::text[]);", /OUTBOX_BUCKETS_REQUIRED/i, 'Empty bucket allowlist must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['*']);", /INVALID_OUTBOX_BUCKET/i, 'Wildcard bucket must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[NULL::text]);", /INVALID_OUTBOX_BUCKET/i, 'NULL bucket element must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['../rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Path traversal bucket must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'supabase_storage', ARRAY['rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Unauthorized bucket for supabase_storage must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed staging + production buckets must fail'],
+  ];
+  for (const [sqlStmt, pattern, label] of invalidServiceClaims) {
+    const err = psql(`BEGIN; SET LOCAL ROLE service_role; ${sqlStmt} ROLLBACK;`, { expectFail: true });
+    assert.match(err, pattern, `${label} — got: ${err}`);
+  }
+
+  // Confirm 0 rows were claimed or had attempts incremented across all rejected calls
+  const allStillPending = psql(`SELECT count(*) FROM public.media_deletion_outbox WHERE status = 'pending' AND attempts = 0;`);
+  assert.equal(Number(allStillPending), 3, 'All 3 outbox rows must remain pending with attempts=0 after rejected calls');
 
   // Staging worker claims ONLY staging bucket; production & legacy rows remain untouched (attempts=0, status=pending)
   const stagingClaimJson = psql(`
@@ -675,14 +689,28 @@ try {
   `);
   assert.equal(Number(untouchedLegacy), 1, 'Legacy supabase_storage outbox row must never be claimed by R2 workers');
 
-  // Paired Gate E2.3 down-migration + forward re-apply test
-  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql'), 'utf8'));
-  const downSigExists = psql(`
-    SELECT count(*) FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public' AND p.proname = 'claim_media_deletion_jobs' AND p.pronargs = 2;
+  // Explicit scoped supabase_storage claim works for authorized legacy bucket 'report-media'
+  const legacyClaimJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'supabase_storage', ARRAY['report-media']) t;
+    COMMIT;
   `);
-  assert.equal(Number(downSigExists), 1, 'Paired Gate E2.3 down-migration must restore 2-arg claim_media_deletion_jobs');
+  const legacyClaimed = JSON.parse(legacyClaimJson);
+  assert.equal(legacyClaimed.length, 1, 'Scoped supabase_storage claim must return legacy report-media job');
+  assert.equal(legacyClaimed[0].provider, 'supabase_storage');
+  assert.equal(legacyClaimed[0].bucket, 'report-media');
+
+  // Paired Gate E2.3 down-migration: non-destructive AND fails closed on unscoped 2-arg calls!
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql'), 'utf8'));
+  const rowsPreservedAfterDown = psql(`SELECT count(*) FROM public.media_deletion_outbox;`);
+  assert.equal(Number(rowsPreservedAfterDown), 3, 'Paired down-migration must preserve all outbox rows');
+  const downUnscopedErr = psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.claim_media_deletion_jobs(25, 60); ROLLBACK;`, { expectFail: true });
+  assert.match(downUnscopedErr, /OUTBOX_UNSCOPED_CLAIM_DISABLED/i, 'Paired down-migration must refuse unscoped 2-arg claims fail-closed');
+  const downScopedErr = psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia']); ROLLBACK;`, { expectFail: true });
+  assert.match(downScopedErr, /does not exist/i, '4-arg signature must be dropped during rollback');
+
+  // Forward re-apply restores fail-closed 4-arg scoped claiming cleanly
   psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql'), 'utf8'));
   const upSigExists = psql(`
     SELECT count(*) FROM pg_proc p
@@ -690,7 +718,7 @@ try {
     WHERE n.nspname = 'public' AND p.proname = 'claim_media_deletion_jobs' AND p.pronargs = 4;
   `);
   assert.equal(Number(upSigExists), 1, 'Forward re-apply of 202612040002 must restore 4-arg claim_media_deletion_jobs');
-  console.log('[pg-security] PASS: Gate E2.3 bucket-scoped outbox claiming & paired down/re-apply verified.');
+  console.log('[pg-security] PASS: Gate E2.3.1 fail-closed outbox claiming, invalid-scope rejections & paused rollback verified.');
 
   // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
   // and re-applying all migrations + seed restores full schema & RLS cleanly.

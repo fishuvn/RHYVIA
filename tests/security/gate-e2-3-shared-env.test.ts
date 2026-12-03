@@ -586,6 +586,20 @@ describe('Gate E2.3 — R-01 Deterministic Media Storage Routing & Outbox Isolat
       p_allowed_buckets: ['rhyvia-media-staging'],
     });
   });
+
+  it('rejects empty or missing scope in SupabaseMediaRepository.claimDeletionJobs before invoking RPC', async () => {
+    const rpcSpy = vi.fn();
+    const fakeAdmin = { rpc: rpcSpy } as unknown as ConstructorParameters<typeof SupabaseMediaRepository>[0];
+    const repo = new SupabaseMediaRepository(fakeAdmin);
+
+    await expect(
+      repo.claimDeletionJobs(10, 60, { provider: 'cloudflare_r2', buckets: [] })
+    ).rejects.toMatchObject({
+      code: 'UNKNOWN_BUCKET',
+      message: expect.stringContaining('OUTBOX_SCOPE_REQUIRED'),
+    });
+    expect(rpcSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe('Gate E2.3 — R-03 Shared-Environment Worker & Edge Function Safeguards', () => {

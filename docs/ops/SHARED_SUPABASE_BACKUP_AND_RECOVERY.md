@@ -97,7 +97,7 @@ Verify every backup design and quarterly backup artifact against a **local dispo
 ### Scenario A — Bad Migration (Gate E2.1 or Gate E2.3)
 1. **Pause writes / announce brief maintenance** (disable public write actions or enable Vercel maintenance mode).
 2. **Apply ONLY the paired non-destructive down-migration** for the failing migration:
-   - Gate E2.3 outbox scoping: `supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql`
+   - Gate E2.3 outbox scoping: `supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql` (drops the 4-arg scoped RPC and installs a fail-closed paused stub raising `OUTBOX_UNSCOPED_CLAIM_DISABLED` — **never** restores an unscoped cross-environment claim path; re-apply `202612040002` to resume scoped draining)
    - Gate E2.1 privacy RLS: `supabase/rollbacks/20261204_gate_e2_shield_privacy_rls_down.sql`
 3. Roll back the Vercel deployment to the prior known-good commit.
 4. **Never** run `supabase/rollback.sql` or `supabase db reset`.

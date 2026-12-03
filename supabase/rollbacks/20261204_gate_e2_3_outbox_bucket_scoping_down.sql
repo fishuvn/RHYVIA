@@ -1,9 +1,20 @@
 -- =============================================================================
 -- RHYVIA Paired Down-Migration: 202612040002_gate_e2_3_outbox_bucket_scoping.sql
 -- =============================================================================
--- Reverts public.claim_media_deletion_jobs to the 2-argument signature from
--- 202612030001_gate_e1_security_hardening.sql. Non-destructive; preserves all
--- outbox and media_objects rows.
+-- Non-destructive rollback for Gate E2.3 outbox bucket-scoped claiming.
+--
+-- SECURITY INVARIANT (Gate E2.3.1):
+--   This rollback MUST NEVER silently restore an unsafe unscoped 2-argument
+--   claim_media_deletion_jobs() path against the shared staging/production
+--   Supabase database (dfngybicrsbgbdwcefin).
+--
+-- Instead, it drops the 4-argument scoped RPC and installs a fail-closed
+-- 2-argument paused stub that refuses unscoped claims with
+-- OUTBOX_UNSCOPED_CLAIM_DISABLED (SQLSTATE 55000) while preserving all
+-- media_deletion_outbox and media_objects rows intact.
+--
+-- To resume outbox draining after rollback, re-apply
+-- supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql.
 -- =============================================================================
 
 BEGIN;
@@ -23,8 +34,6 @@ SET search_path = public, extensions, pg_temp
 AS $$
 DECLARE
   v_active_role text := COALESCE(current_setting('role', true), '');
-  v_limit integer := LEAST(GREATEST(COALESCE(p_limit, 25), 1), 100);
-  v_lease integer := LEAST(GREATEST(COALESCE(p_lease_seconds, 120), 30), 900);
 BEGIN
   IF NOT (
     v_active_role = 'service_role'
@@ -33,23 +42,8 @@ BEGIN
     RAISE EXCEPTION 'FORBIDDEN' USING ERRCODE = '42501';
   END IF;
 
-  RETURN QUERY
-  WITH candidates AS (
-    SELECT id
-      FROM public.media_deletion_outbox
-     WHERE (status = 'pending' AND next_attempt_at <= now())
-        OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= now())
-     ORDER BY next_attempt_at ASC, created_at ASC
-     LIMIT v_limit
-     FOR UPDATE SKIP LOCKED
-  )
-  UPDATE public.media_deletion_outbox o
-     SET status = 'processing',
-         attempts = o.attempts + 1,
-         lease_expires_at = now() + make_interval(secs => v_lease)
-    FROM candidates c
-   WHERE o.id = c.id
-  RETURNING o.*;
+  RAISE EXCEPTION 'OUTBOX_UNSCOPED_CLAIM_DISABLED: Unscoped outbox claiming is permanently disabled on shared Supabase. Re-apply 202612040002_gate_e2_3_outbox_bucket_scoping.sql to resume scoped claiming.'
+    USING ERRCODE = '55000';
 END;
 $$;
 

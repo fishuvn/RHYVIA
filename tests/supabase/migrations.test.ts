@@ -644,15 +644,23 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       expect(fullRollback).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
     }
 
-    // Gate E2.3 bucket-scoped outbox claiming migration + paired non-destructive down-migration
+    // Gate E2.3 / E2.3.1 fail-closed bucket-scoped outbox claiming migration + non-destructive paused down-migration
     const e23 = readSql('supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql');
     const e23Down = readSql('supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql');
-    expect(e23).toContain('p_provider text DEFAULT NULL');
-    expect(e23).toContain('p_allowed_buckets text[] DEFAULT NULL');
-    expect(e23).toContain('bucket = ANY(p_allowed_buckets)');
+    expect(e23).not.toMatch(/p_provider\s+text\s+DEFAULT\s+NULL/i);
+    expect(e23).not.toMatch(/p_allowed_buckets\s+text\[\]\s+DEFAULT\s+NULL/i);
+    expect(e23).toContain('OUTBOX_PROVIDER_REQUIRED');
+    expect(e23).toContain('INVALID_OUTBOX_PROVIDER');
+    expect(e23).toContain('OUTBOX_BUCKETS_REQUIRED');
+    expect(e23).toContain('INVALID_OUTBOX_BUCKET');
+    expect(e23).toContain('MIXED_ENVIRONMENT_BUCKETS');
+    expect(e23).toContain('AND provider = v_provider');
+    expect(e23).toContain('AND bucket = ANY(v_buckets)');
     expect(e23).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(e23).toMatch(/GRANT EXECUTE ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) TO service_role;/i);
     expect(e23Down).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
+    expect(e23Down).toContain('OUTBOX_UNSCOPED_CLAIM_DISABLED');
+    expect(e23Down).not.toMatch(/FOR UPDATE SKIP LOCKED/i);
     expect(e23Down).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(fullRollback).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
   });

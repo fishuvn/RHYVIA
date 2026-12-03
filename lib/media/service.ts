@@ -89,7 +89,7 @@ export interface MediaRepository {
   claimDeletionJobs(
     limit: number,
     leaseSeconds: number,
-    scope?: MediaStorageScope
+    scope: MediaStorageScope
   ): Promise<MediaDeletionOutboxRecord[]>;
   completeDeletionJob(jobId: string, succeeded: boolean, errorCode?: string | null): Promise<void>;
   listExpiredPendingUploads(

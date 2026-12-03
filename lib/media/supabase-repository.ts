@@ -374,26 +374,30 @@ export class SupabaseMediaRepository implements MediaRepository {
   async claimDeletionJobs(
     limit: number,
     leaseSeconds: number,
-    scope?: MediaStorageScope
+    scope: MediaStorageScope
   ): Promise<MediaDeletionOutboxRecord[]> {
-    if (scope && scope.buckets.length === 0) {
-      return [];
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!cleanProvider || cleanBuckets.length === 0) {
+      throw new MediaProviderError(
+        'UNKNOWN_BUCKET',
+        'OUTBOX_SCOPE_REQUIRED: claimDeletionJobs requires an explicit provider and at least one bucket.',
+        { retryable: false, httpStatus: 400 }
+      );
     }
 
-    const params: Record<string, unknown> = {
+    const params = {
       p_limit: limit,
       p_lease_seconds: leaseSeconds,
+      p_provider: cleanProvider,
+      p_allowed_buckets: cleanBuckets,
     };
-    if (scope) {
-      params.p_provider = scope.provider;
-      params.p_allowed_buckets = [...scope.buckets];
-    }
 
     const { data, error } = await this.admin.rpc('claim_media_deletion_jobs', params);
     if (error) {
       // Fail closed if shared DB has not yet applied 202612040002 bucket-scoping RPC signature.
       // Never silently fall back to unscoped claiming across shared staging/production buckets.
-      if (scope && (error.code === 'PGRST202' || error.code === '42883')) {
+      if (error.code === 'PGRST202' || error.code === '42883') {
         throw new MediaProviderError(
           'UNCONFIGURED',
           'OUTBOX_BUCKET_SCOPING_MIGRATION_REQUIRED: Apply migration 202612040002_gate_e2_3_outbox_bucket_scoping.sql before running scoped outbox-drain.',
