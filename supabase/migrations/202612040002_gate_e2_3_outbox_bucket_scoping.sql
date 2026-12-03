@@ -121,11 +121,12 @@ BEGIN
         RAISE EXCEPTION 'INVALID_OUTBOX_BUCKET: bucket "%" does not match strict R2 bucket syntax.', v_bucket
           USING ERRCODE = '22023';
       END IF;
+      -- Exhaustive classification (Gate E2.3.5 NEW-M2): any valid R2 bucket not explicitly
+      -- tagged as a non-production environment is classified as production (fail closed).
       IF v_bucket IN ('rhyvia-media-staging', 'rhyvia-media-private-staging')
-         OR v_bucket ~ '(^|-)(staging|preview|dev|test)(-|$)' THEN
+         OR v_bucket ~ '(^|-)(staging|stg|preview|dev|development|test|local|sandbox|qa|uat)(-|$)' THEN
         v_has_staging_r2 := true;
-      END IF;
-      IF v_bucket IN ('rhyvia', 'rhyvia-media-private') THEN
+      ELSE
         v_has_prod_r2 := true;
       END IF;
     END IF;
@@ -193,6 +194,11 @@ BEGIN
     RAISE EXCEPTION 'FORBIDDEN' USING ERRCODE = '42501';
   END IF;
 
+  IF p_succeeded IS NULL THEN
+    RAISE EXCEPTION 'OUTBOX_SUCCEEDED_REQUIRED: p_succeeded must not be NULL.'
+      USING ERRCODE = '22023';
+  END IF;
+
   SELECT * INTO v_job
     FROM public.media_deletion_outbox
    WHERE id = p_job_id
@@ -200,6 +206,12 @@ BEGIN
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'OUTBOX_JOB_NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
+
+  -- Terminal state guard (Gate E2.3.5 NEW-L1): never regress an already-completed job
+  -- back to pending or dead_letter on delayed/duplicate worker callbacks.
+  IF v_job.status = 'completed' THEN
+    RETURN v_job;
   END IF;
 
   IF p_succeeded THEN

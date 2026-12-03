@@ -656,18 +656,26 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(e23).toContain('MIXED_ENVIRONMENT_BUCKETS');
     expect(e23).toContain('array_ndims(p_allowed_buckets) IS DISTINCT FROM 1');
     expect(e23).toContain('cardinality(p_allowed_buckets)');
-    expect(e23).toContain("v_bucket ~ '(^|-)(staging|preview|dev|test)(-|$)'");
+    expect(e23).toContain("v_bucket ~ '(^|-)(staging|stg|preview|dev|development|test|local|sandbox|qa|uat)(-|$)'");
+    expect(e23).toMatch(/ELSE\s+v_has_prod_r2 := true;/i);
     expect(e23).toContain('AND provider = v_provider');
     expect(e23).toContain('AND bucket = ANY(v_buckets)');
     expect(e23).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(e23).toMatch(/GRANT EXECUTE ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) TO service_role;/i);
-    // H-1: Repaired complete_media_deletion_job writes valid status = 'completed' and never references non-existent completed_at or invalid 'succeeded'
+    // H-1 & NEW-L1: Repaired complete_media_deletion_job writes valid status = 'completed', rejects NULL p_succeeded, guards terminal 'completed'
     expect(e23).toMatch(/CREATE OR REPLACE FUNCTION public\.complete_media_deletion_job\(/i);
+    expect(e23).toContain('OUTBOX_SUCCEEDED_REQUIRED');
+    expect(e23).toContain("IF v_job.status = 'completed' THEN");
     expect(e23).toContain("SET status = 'completed'");
     expect(e23).not.toContain("SET status = 'succeeded'");
     expect(e23).not.toContain('completed_at = now()');
     expect(e23).toMatch(/REVOKE ALL ON FUNCTION public\.complete_media_deletion_job\(uuid,\s*boolean,\s*text\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(e23).toMatch(/GRANT EXECUTE ON FUNCTION public\.complete_media_deletion_job\(uuid,\s*boolean,\s*text\) TO service_role;/i);
+    // NEW-H2: Post-restore ACL re-hardening script revokes anon table SELECT and enforces least-privilege on all 42 definers
+    const postRestoreAcls = readSql('supabase/ops/post_restore_reapply_acls.sql');
+    expect(postRestoreAcls).toMatch(/REVOKE SELECT ON TABLE public\.problem_reports FROM anon;/i);
+    expect(postRestoreAcls).toMatch(/REVOKE SELECT ON TABLE public\.venue_revisions FROM anon;/i);
+    expect(postRestoreAcls).toContain('UNCLASSIFIED_SECURITY_DEFINER');
     expect(e23Down).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
     expect(e23Down).toContain('OUTBOX_UNSCOPED_CLAIM_DISABLED');
     expect(e23Down).not.toMatch(/FOR UPDATE SKIP LOCKED/i);

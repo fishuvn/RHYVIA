@@ -34,7 +34,7 @@
 - Use a dedicated **read-only PostgreSQL backup role** (or read-only session transaction) and keep connection strings strictly masked in CI secrets; never print connection strings, dumps, or row contents to workflow logs.
 
 ### 3.2 Logical Dump Scope & Artifact Layout
-1. **Schema + Data Dump (Custom Format, Compressed — Preserving Security ACLs):**
+1. **Schema + Data Dump (Custom Format, Compressed):**
    ```bash
    pg_dump \
      --format=custom \
@@ -46,7 +46,9 @@
      --file="rhyvia_${TIMESTAMP_UTC}.dump" \
      "$SUPABASE_BACKUP_DB_URL"
    ```
-   *(Important: **Do NOT pass `--no-acl`** to `pg_dump` or `pg_restore`. Omitting `--no-acl` preserves all `REVOKE`/`GRANT` hardening DDL from `202612020002`, `202612030001`, `202612040001`, and `202612040002` — including `REVOKE SELECT ON public.problem_reports, public.venue_revisions FROM anon` and `REVOKE EXECUTE FROM PUBLIC` on all 42 `SECURITY DEFINER` RPCs. Exclude `supabase_migrations` only if restoring over a pre-migrated target; keep `supabase_migrations.schema_migrations` in a separate metadata dump so migration lineage is auditable.)*
+   > **Critical PostgreSQL `ALTER DEFAULT PRIVILEGES` Hazard (Gate E2.3.5 / NEW-H2):**  
+   > Do **NOT** pass `--no-acl` — **AND** do **NOT** assume omitting `--no-acl` alone preserves least-privilege `REVOKE` rules on a hosted Supabase target! PostgreSQL `pg_dump` computes ACL deltas against PostgreSQL's built-in defaults (`acldefault()`), **not** Supabase's `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES / EXECUTE ON FUNCTIONS TO anon, authenticated, service_role`. Consequently, `pg_dump` emits **zero** `REVOKE ... FROM anon` / `REVOKE ... FROM authenticated` statements. After **every** logical `pg_restore`, you **MUST** immediately execute [`supabase/ops/post_restore_reapply_acls.sql`](../../supabase/ops/post_restore_reapply_acls.sql) and verify effective privileges before opening traffic.  
+   > *(Exclude `supabase_migrations` only if restoring over a pre-migrated target; keep `supabase_migrations.schema_migrations` in a separate metadata dump so migration lineage is auditable.)*
 2. **Integrity & Encryption:**
    ```bash
    sha256sum "rhyvia_${TIMESTAMP_UTC}.dump" > "rhyvia_${TIMESTAMP_UTC}.sha256"
@@ -79,15 +81,33 @@ A PostgreSQL `pg_dump` alone is **not** a complete disaster recovery backup. Eac
 
 Verify every backup design and quarterly backup artifact against a **local disposable PostgreSQL container** — **never** against `dfngybicrsbgbdwcefin`:
 
-1. Start an ephemeral container (`postgis/postgis:17-3.5-alpine` or `postgis/postgis:16-3.4-alpine`) on localhost.
+1. Start an ephemeral container (`postgis/postgis:17-3.5-alpine` or `postgis/postgis:16-3.4-alpine`) on localhost and create a dedicated target database (`CREATE DATABASE restore_verify;`).
 2. Decrypt the `.dump.age` artifact locally into an ephemeral tmpfs/scratch directory (`chmod 700`) and verify its SHA-256 checksum matches `.sha256`.
-3. Install Supabase role/schema shims (`anon`, `authenticated`, `service_role`, `extensions`) if restoring into vanilla Postgres.
-4. Run `pg_restore --no-owner --exit-on-error --dbname="$LOCAL_TEST_DB_URL" rhyvia_YYYYMMDD.dump` (never pass `--no-acl` so security `REVOKE`/`GRANT` privileges are restored faithfully).
-5. Verify invariants:
+3. Prepare Supabase-compatible roles, extensions, and `public` schema in `restore_verify`:
+   - Create required Supabase roles: `anon`, `authenticated`, `service_role`, `authenticator`, `supabase_admin`, `supabase_auth_admin`, `supabase_storage_admin`, `dashboard_user` (plus `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES / SEQUENCES / EXECUTE ON FUNCTIONS TO postgres, anon, authenticated, service_role` to faithfully test Supabase's default-privilege hazard).
+   - Install required extensions in the `extensions` schema:
+     ```sql
+     CREATE SCHEMA IF NOT EXISTS extensions;
+     CREATE EXTENSION IF NOT EXISTS postgis SCHEMA extensions;
+     CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA extensions;
+     CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions;
+     GRANT USAGE ON SCHEMA extensions TO anon, authenticated, service_role;
+     ```
+   - Keep the pre-existing `public` schema (and its Supabase `ALTER DEFAULT PRIVILEGES`) intact by filtering the `SCHEMA - public` entry out of the restore TOC list so `pg_restore --exit-on-error` never aborts on `ERROR: schema "public" already exists`:
+     ```bash
+     pg_restore -l rhyvia_YYYYMMDD.dump | grep -vE '^[0-9]+; [0-9]+ [0-9]+ SCHEMA - public ' > rhyvia_restore.list
+     ```
+     *(If restoring into an existing hosted target where `auth` and `storage` schemas already exist, filter `SCHEMA - (public|auth|storage) ` similarly or scope restore to `--schema=public`.)*
+4. Restore and **immediately re-harden least-privilege ACLs**:
+   ```bash
+   pg_restore --no-owner --exit-on-error -L rhyvia_restore.list --dbname="$LOCAL_TEST_DB_URL" rhyvia_YYYYMMDD.dump
+   psql -v ON_ERROR_STOP=1 "$LOCAL_TEST_DB_URL" -f supabase/ops/post_restore_reapply_acls.sql
+   ```
+5. Verify **effective** security and data invariants (never check `PUBLIC` alone — always verify `anon`, `authenticated`, and `service_role`):
    - All 24 `public.*` tables exist with `relrowsecurity = true`.
    - Row counts for `profiles`, `venues`, `venue_cabinets`, `games`, `forum_categories`, `media_objects`, and `media_deletion_outbox` match the manifest recorded at dump time.
-   - All `SECURITY DEFINER` RPCs retain pinned `search_path = public, extensions, pg_temp` and least-privilege `EXECUTE` grants (`PUBLIC` revoked on all 42 definers; `service_role`-only on worker/trigger RPCs).
-   - Direct `SELECT` on `public.problem_reports` and `public.venue_revisions` remains revoked from `anon`.
+   - `SELECT has_table_privilege('anon', 'public.problem_reports', 'SELECT')` returns `false` and `SELECT has_table_privilege('anon', 'public.venue_revisions', 'SELECT')` returns `false`.
+   - All 42 `SECURITY DEFINER` RPCs retain pinned `search_path = public, extensions, pg_temp`, `has_function_privilege('public', p.oid, 'EXECUTE') = false`, `has_function_privilege('service_role', p.oid, 'EXECUTE') = true`, `anon`/`authenticated` `EXECUTE = false` on all 17 service-only RPCs (including `claim_media_deletion_jobs(integer, integer, text, text[])` and `complete_media_deletion_job(uuid, boolean, text)`), and `anon` `EXECUTE = false` on all 18 auth/mod-only RPCs (including `set_user_ban`).
 6. Securely remove the decrypted `.dump` file and destroy the ephemeral container (`docker rm -f`).
 
 ---
@@ -108,7 +128,7 @@ Verify every backup design and quarterly backup artifact against a **local dispo
    - Keep `PUSH_DRY_RUN=true` on `dispatch-push`.
 2. **Inspect damage read-only** (`--read-only` SQL counts) and identify the latest verified encrypted `.dump.age` snapshot prior to corruption.
 3. **Dry-run restore locally first** in disposable Postgres to extract affected tables or validate full restore SQL.
-4. **Execute targeted table/row recovery** (preferred when only a subset of rows/tables was impacted) OR full restore during a maintenance window with explicit owner sign-off.
+4. **Execute targeted table/row recovery** (preferred when only a subset of rows/tables was impacted) OR full restore during a maintenance window with explicit owner sign-off, followed **immediately** by `psql -v ON_ERROR_STOP=1 "$DB_URL" -f supabase/ops/post_restore_reapply_acls.sql` before restoring traffic.
 5. **Post-recovery reconciliation:**
    - Reconcile `media_objects` against live R2 keys before re-enabling `outbox-drain`.
    - Verify `auth.users` <-> `public.profiles` 1:1 integrity.
