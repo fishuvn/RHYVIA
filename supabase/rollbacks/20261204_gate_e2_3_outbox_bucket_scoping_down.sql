@@ -13,6 +13,10 @@
 -- OUTBOX_UNSCOPED_CLAIM_DISABLED (SQLSTATE 55000) while preserving all
 -- media_deletion_outbox and media_objects rows intact.
 --
+-- It intentionally leaves the repaired public.complete_media_deletion_job()
+-- function intact (never reverting to the broken 202612030001 body that
+-- referenced non-existent completed_at and invalid status = 'succeeded').
+--
 -- To resume outbox draining after rollback, re-apply
 -- supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql.
 -- =============================================================================

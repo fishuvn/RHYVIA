@@ -633,6 +633,7 @@ try {
   `);
 
   // Every unscoped / NULL / empty / invalid / unauthorized / mixed-environment claim MUST FAIL even as service_role!
+  const seventeenBuckets = Array.from({ length: 17 }, (_, i) => `'rhyvia-b-${i + 1}'`).join(', ');
   const invalidServiceClaims = [
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60);", /does not exist/i, '2-arg unscoped call must not exist'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, NULL, ARRAY['rhyvia']);", /OUTBOX_PROVIDER_REQUIRED/i, 'NULL provider must fail'],
@@ -640,11 +641,15 @@ try {
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'aws_s3', ARRAY['rhyvia']);", /INVALID_OUTBOX_PROVIDER/i, 'Invalid provider must fail'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', NULL);", /OUTBOX_BUCKETS_REQUIRED/i, 'NULL bucket allowlist must fail'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[]::text[]);", /OUTBOX_BUCKETS_REQUIRED/i, 'Empty bucket allowlist must fail'],
+    [`SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[${seventeenBuckets}]);`, /INVALID_OUTBOX_BUCKET/i, 'Allowlist >16 buckets must fail (L-1)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[['rhyvia'], ['rhyvia-media-private']]);", /INVALID_OUTBOX_BUCKET/i, '2D bucket array must fail (L-1)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[' rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Whitespace-padded bucket must fail (L-1)'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['*']);", /INVALID_OUTBOX_BUCKET/i, 'Wildcard bucket must fail'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[NULL::text]);", /INVALID_OUTBOX_BUCKET/i, 'NULL bucket element must fail'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['../rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Path traversal bucket must fail'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'supabase_storage', ARRAY['rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Unauthorized bucket for supabase_storage must fail'],
     ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed staging + production buckets must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-public-staging', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed custom staging-suffixed + production buckets must fail (L-2)'],
   ];
   for (const [sqlStmt, pattern, label] of invalidServiceClaims) {
     const err = psql(`BEGIN; SET LOCAL ROLE service_role; ${sqlStmt} ROLLBACK;`, { expectFail: true });
@@ -701,14 +706,96 @@ try {
   assert.equal(legacyClaimed[0].provider, 'supabase_storage');
   assert.equal(legacyClaimed[0].bucket, 'report-media');
 
-  // Paired Gate E2.3 down-migration: non-destructive AND fails closed on unscoped 2-arg calls!
+  // Gate E2.3.3 H-1: Live complete_media_deletion_job() execution against real M8 schema & constraints!
+  // 1) Successful completion MUST transition outbox -> 'completed' (NOT invalid 'succeeded' / missing completed_at)
+  //    and transition linked media_objects -> status='deleted', deletion_status='deleted'
+  const MEDIA_OK = '66666666-6666-4666-8666-666666666601';
+  const MEDIA_DLQ = '66666666-6666-4666-8666-666666666602';
+  psql(`
+    INSERT INTO public.media_objects (id, owner_id, provider, bucket, object_key, purpose, visibility, mime_type, expected_byte_size, status, deletion_status, upload_expires_at)
+    VALUES
+      ('${MEDIA_OK}', '${USER_A}', 'cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/${MEDIA_OK}/src.png', 'venue_photo', 'public', 'image/png', 1024, 'pending_delete', 'queued', now() + interval '5 minutes'),
+      ('${MEDIA_DLQ}', '${USER_A}', 'cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/${MEDIA_DLQ}/src.png', 'venue_photo', 'public', 'image/png', 1024, 'pending_delete', 'queued', now() + interval '5 minutes');
+    UPDATE public.media_deletion_outbox SET media_object_id = '${MEDIA_OK}' WHERE id = '${stagingClaimed[0].id}';
+    INSERT INTO public.media_deletion_outbox (media_object_id, provider, bucket, object_key, reason, status, attempts, max_attempts)
+    VALUES ('${MEDIA_DLQ}', 'cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/${MEDIA_DLQ}/src.png', 'user_delete', 'pending', 0, 2);
+  `);
+
+  const completedOkJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT row_to_json(t) FROM public.complete_media_deletion_job('${stagingClaimed[0].id}'::uuid, true, NULL) t;
+    COMMIT;
+  `);
+  const completedOk = JSON.parse(completedOkJson);
+  assert.equal(completedOk.status, 'completed', 'complete_media_deletion_job(true) must set status=completed (H-1)');
+  assert.equal(completedOk.lease_expires_at, null, 'complete_media_deletion_job(true) must clear lease_expires_at');
+  assert.equal(completedOk.last_error_code, null, 'complete_media_deletion_job(true) must clear last_error_code');
+  const mediaOkState = psql(`SELECT status || ':' || deletion_status FROM public.media_objects WHERE id = '${MEDIA_OK}';`);
+  assert.equal(mediaOkState, 'deleted:deleted', 'Linked media_object must transition to deleted:deleted on completion');
+
+  // 2) Failed completions -> attempt 1 retries (pending + backoff), attempt 2 reaches max_attempts=2 -> dead_letter + media_objects.deletion_status='failed'
+  const dlqClaim1 = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']) t;
+      COMMIT;
+    `)
+  );
+  assert.equal(dlqClaim1.length, 1, 'Expected to claim retry/dead-letter test job');
+  const retryRes = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.complete_media_deletion_job('${dlqClaim1[0].id}'::uuid, false, 'TIMEOUT') t;
+      COMMIT;
+    `)
+  );
+  assert.equal(retryRes.status, 'pending', 'Attempt 1 < max_attempts=2 must transition back to pending');
+  assert.equal(retryRes.last_error_code, 'TIMEOUT');
+
+  // Re-claim immediately by resetting next_attempt_at and fail attempt 2 -> dead_letter
+  psql(`UPDATE public.media_deletion_outbox SET next_attempt_at = now() - interval '1 second' WHERE id = '${dlqClaim1[0].id}';`);
+  const dlqClaim2 = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']) t;
+      COMMIT;
+    `)
+  );
+  assert.equal(dlqClaim2.length, 1);
+  const dlqRes = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.complete_media_deletion_job('${dlqClaim2[0].id}'::uuid, false, 'TIMEOUT') t;
+      COMMIT;
+    `)
+  );
+  assert.equal(dlqRes.status, 'dead_letter', 'Attempt 2 == max_attempts=2 must transition to dead_letter');
+  const mediaDlqState = psql(`SELECT deletion_status || ':' || failure_code FROM public.media_objects WHERE id = '${MEDIA_DLQ}';`);
+  assert.equal(mediaDlqState, 'failed:TIMEOUT', 'Linked media_object must record failed:TIMEOUT on dead_letter');
+
+  // Paired Gate E2.3 down-migration: non-destructive, fails closed on unscoped 2-arg calls,
+  // AND preserves repaired complete_media_deletion_job()!
   psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql'), 'utf8'));
   const rowsPreservedAfterDown = psql(`SELECT count(*) FROM public.media_deletion_outbox;`);
-  assert.equal(Number(rowsPreservedAfterDown), 3, 'Paired down-migration must preserve all outbox rows');
+  assert.equal(Number(rowsPreservedAfterDown), 4, 'Paired down-migration must preserve all outbox rows');
   const downUnscopedErr = psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.claim_media_deletion_jobs(25, 60); ROLLBACK;`, { expectFail: true });
   assert.match(downUnscopedErr, /OUTBOX_UNSCOPED_CLAIM_DISABLED/i, 'Paired down-migration must refuse unscoped 2-arg claims fail-closed');
   const downScopedErr = psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia']); ROLLBACK;`, { expectFail: true });
   assert.match(downScopedErr, /does not exist/i, '4-arg signature must be dropped during rollback');
+  const downCompleteOk = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.complete_media_deletion_job('${prodClaimed[0].id}'::uuid, true, NULL) t;
+      COMMIT;
+    `)
+  );
+  assert.equal(downCompleteOk.status, 'completed', 'Paired down-migration must keep repaired complete_media_deletion_job intact');
 
   // Forward re-apply restores fail-closed 4-arg scoped claiming cleanly
   psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql'), 'utf8'));
