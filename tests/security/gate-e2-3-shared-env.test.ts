@@ -20,6 +20,7 @@ import {
 } from '@/lib/security/runtime-env';
 import { POST as outboxDrainPost } from '@/app/api/v1/media/internal/outbox-drain/route';
 import {
+  buildPrivacySafePushPayload,
   dispatchClaimedBatch,
   parseAllowedPushEnvironments,
   resolveCanonicalOrigin,
@@ -95,11 +96,21 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   outbox = new Map<string, MediaDeletionOutboxRecord>();
   ignoreClaimScope = false;
   ignoreSweepScope = false;
+  markProcessingCalls: string[] = [];
+  enqueueCalls: string[] = [];
 
   async findById(mediaId: string): Promise<MediaObjectRecord | null> {
     return this.records.get(mediaId) ?? null;
   }
-  async findByOwnerAndClientRequestId(): Promise<MediaObjectRecord | null> {
+  async findByOwnerAndClientRequestId(
+    ownerId: string,
+    clientRequestId: string
+  ): Promise<MediaObjectRecord | null> {
+    for (const rec of this.records.values()) {
+      if (rec.ownerId === ownerId && rec.clientRequestId === clientRequestId) {
+        return rec;
+      }
+    }
     return null;
   }
   async getUserQuotaUsage() {
@@ -108,7 +119,11 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   async createPendingMedia(): Promise<MediaObjectRecord> {
     throw new Error('not used');
   }
-  async markProcessing(): Promise<boolean> {
+  async markProcessing(mediaId: string): Promise<boolean> {
+    this.markProcessingCalls.push(mediaId);
+    const rec = this.records.get(mediaId);
+    if (!rec || rec.status !== 'pending_upload') return false;
+    rec.status = 'processing';
     return true;
   }
   async markReady(): Promise<MediaObjectRecord> {
@@ -137,6 +152,7 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     reason: MediaDeletionOutboxRecord['reason'];
     lastErrorCode?: string | null;
   }): Promise<void> {
+    this.enqueueCalls.push(input.mediaId);
     const rec = this.records.get(input.mediaId);
     if (rec) {
       rec.status = 'pending_delete';
@@ -802,5 +818,374 @@ describe('Gate E2.3 — R-03 Shared-Environment Worker & Edge Function Safeguard
         allowedTestUserIdsRaw: '',
       }).allowed
     ).toBe(true);
+  });
+});
+
+describe('Gate E2.3.3 — E2.3.2 NO-GO Remediation Regression Tests', () => {
+  const envSnapshot: Record<string, string | undefined> = {};
+  const ENV_KEYS = [
+    'RHYVIA_APP_ENV',
+    'NEXT_PUBLIC_APP_ENV',
+    'NEXT_PUBLIC_SITE_URL',
+    'NEXT_PUBLIC_SUPABASE_URL',
+    'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'VERCEL_ENV',
+    'VERCEL_URL',
+    'VERCEL_PROJECT_PRODUCTION_URL',
+    'RHYVIA_STAGING_ALLOW_SHARED_BUCKETS',
+    'RHYVIA_MEDIA_WORKER_SECRET',
+    'RHYVIA_MEDIA_WORKER_REQUIRE_HMAC',
+    'RHYVIA_MEDIA_WORKER_ALLOW_STAGING',
+    'CLOUDFLARE_R2_ACCOUNT_ID',
+    'CLOUDFLARE_R2_ACCESS_KEY_ID',
+    'CLOUDFLARE_R2_SECRET_ACCESS_KEY',
+    'CLOUDFLARE_R2_BUCKET',
+    'CLOUDFLARE_R2_PRIVATE_BUCKET',
+  ];
+
+  beforeEach(() => {
+    resetWorkerReplayCacheForTests();
+    for (const k of ENV_KEYS) envSnapshot[k] = process.env[k];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const k of ENV_KEYS) {
+      if (envSnapshot[k] === undefined) delete process.env[k];
+      else process.env[k] = envSnapshot[k];
+    }
+  });
+
+  it('H-2: completeUpload validates storage route BEFORE markProcessing, expiry enqueue, or ready-private replay (zero DB mutation, zero 500)', async () => {
+    const repo = new SharedInMemoryMediaRepository();
+    const stagingPublic = makeBucketProvider('cloudflare_r2', 'rhyvia-media-staging');
+    const stagingPrivate = makeBucketProvider('cloudflare_r2', 'rhyvia-media-private-staging');
+    const stagingService = makeService(repo, stagingPublic, stagingPrivate);
+
+    // 1. Foreign-bucket pending_upload -> must return 409 STORAGE_ROUTE_MISMATCH WITHOUT calling markProcessing
+    const foreignPending = makeMediaRecord({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+      bucket: 'rhyvia',
+      objectKey: 'm/vp/2026/12/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/src.png',
+      status: 'pending_upload',
+      uploadExpiresAt: '2026-12-03T13:00:00.000Z',
+    });
+    repo.records.set(foreignPending.id, foreignPending);
+
+    const pendingRes = await stagingService.completeUpload(USER_A, foreignPending.id);
+    expect(pendingRes.ok).toBe(false);
+    if (!pendingRes.ok) {
+      expect(pendingRes.httpStatus).toBe(409);
+      expect(pendingRes.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+    expect(repo.markProcessingCalls).toHaveLength(0);
+    expect(repo.records.get(foreignPending.id)?.status).toBe('pending_upload');
+
+    // 2. Foreign-bucket EXPIRED pending_upload -> must return 409 STORAGE_ROUTE_MISMATCH WITHOUT mutating/enqueuing
+    const foreignExpired = makeMediaRecord({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+      bucket: 'rhyvia',
+      objectKey: 'm/vp/2026/12/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2/src.png',
+      status: 'pending_upload',
+      uploadExpiresAt: '2026-12-03T11:00:00.000Z',
+    });
+    repo.records.set(foreignExpired.id, foreignExpired);
+
+    const expiredRes = await stagingService.completeUpload(USER_A, foreignExpired.id);
+    expect(expiredRes.ok).toBe(false);
+    if (!expiredRes.ok) {
+      expect(expiredRes.httpStatus).toBe(409);
+      expect(expiredRes.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+    expect(repo.enqueueCalls).toHaveLength(0);
+    expect(repo.outbox.size).toBe(0);
+    expect(repo.records.get(foreignExpired.id)?.status).toBe('pending_upload');
+
+    // 3. Foreign-bucket READY private record -> must return 409 STORAGE_ROUTE_MISMATCH (never throw unhandled 500)
+    const foreignReadyPrivate = makeMediaRecord({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3',
+      bucket: 'rhyvia-media-private',
+      purpose: 'report_media',
+      visibility: 'private',
+      objectKey: 'm/rm/2026/12/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3/src.png',
+      status: 'ready',
+      deletionStatus: 'active',
+    });
+    repo.records.set(foreignReadyPrivate.id, foreignReadyPrivate);
+
+    const replayRes = await stagingService.completeUpload(USER_A, foreignReadyPrivate.id);
+    expect(replayRes.ok).toBe(false);
+    if (!replayRes.ok) {
+      expect(replayRes.httpStatus).toBe(409);
+      expect(replayRes.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+  });
+
+  it('L-3: authorizeUpload idempotent replay and resolveMediaUrl private reject foreign-bucket records with 409 STORAGE_ROUTE_MISMATCH', async () => {
+    const repo = new SharedInMemoryMediaRepository();
+    const stagingPublic = makeBucketProvider('cloudflare_r2', 'rhyvia-media-staging');
+    const stagingPrivate = makeBucketProvider('cloudflare_r2', 'rhyvia-media-private-staging');
+    const stagingService = makeService(repo, stagingPublic, stagingPrivate);
+
+    const existingProdPending = makeMediaRecord({
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+      bucket: 'rhyvia',
+      objectKey: 'm/av/2026/12/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1/src.png',
+      purpose: 'avatar',
+      visibility: 'public',
+      mimeType: 'image/png',
+      expectedByteSize: 1024,
+      byteSize: 1024,
+      status: 'pending_upload',
+      clientRequestId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      uploadExpiresAt: '2026-12-03T13:00:00.000Z',
+    });
+    repo.records.set(existingProdPending.id, existingProdPending);
+
+    const authReplay = await stagingService.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 1024,
+      clientRequestId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    });
+    expect(authReplay.ok).toBe(false);
+    if (!authReplay.ok) {
+      expect(authReplay.httpStatus).toBe(409);
+      expect(authReplay.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+
+    const foreignPrivate = makeMediaRecord({
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2',
+      bucket: 'rhyvia-media-private',
+      purpose: 'report_media',
+      visibility: 'private',
+      objectKey: 'm/rm/2026/12/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2/src.png',
+      status: 'ready',
+      deletionStatus: 'active',
+    });
+    repo.records.set(foreignPrivate.id, foreignPrivate);
+
+    const resolved = await stagingService.resolveMediaUrl(USER_A, foreignPrivate.id, 'card');
+    expect(resolved.ok).toBe(false);
+    if (!resolved.ok) {
+      expect(resolved.httpStatus).toBe(409);
+      expect(resolved.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+  });
+
+  it('M-2: runtime-env fails closed on malformed RHYVIA_APP_ENV, staging Vercel prod URLs, development production-bucket collisions, and removes shared-bucket bypass', () => {
+    // 1. Malformed non-empty RHYVIA_APP_ENV must fail closed to 'staging', never fall through to 'production'
+    expect(
+      resolveAppEnvironment({
+        RHYVIA_APP_ENV: 'stage',
+        VERCEL_ENV: 'production',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia.app',
+      })
+    ).toBe('staging');
+    expect(
+      resolveAppEnvironment({
+        NEXT_PUBLIC_APP_ENV: 'prod-typo',
+        VERCEL_ENV: 'production',
+      })
+    ).toBe('staging');
+
+    // 2. Separate staging Vercel project (VERCEL_ENV='production' + VERCEL_PROJECT_PRODUCTION_URL='rhyvia-staging.vercel.app') -> 'staging'
+    expect(
+      resolveAppEnvironment({
+        VERCEL_ENV: 'production',
+        VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia-staging.vercel.app',
+      })
+    ).toBe('staging');
+    expect(
+      resolveAppEnvironment({
+        VERCEL_ENV: 'production',
+        VERCEL_URL: 'https://staging.rhyvia.app',
+      })
+    ).toBe('staging');
+
+    // 3. Undocumented RHYVIA_STAGING_ALLOW_SHARED_BUCKETS escape hatch MUST NOT bypass bucket protection
+    const bypassAttempt = assertBucketsSafeForRuntime(['rhyvia', 'rhyvia-media-private'], {
+      RHYVIA_APP_ENV: 'staging',
+      RHYVIA_STAGING_ALLOW_SHARED_BUCKETS: 'true',
+    });
+    expect(bypassAttempt.ok).toBe(false);
+    if (!bypassAttempt.ok) {
+      expect(bypassAttempt.status).toBe(503);
+      expect(bypassAttempt.code).toBe('PRODUCTION_BUCKET_COLLISION');
+    }
+
+    // 4. Local 'development' runtime MUST ALSO block protected production buckets & unopted outbox worker
+    const devBucketGuard = assertBucketsSafeForRuntime(['rhyvia'], {
+      NODE_ENV: 'development',
+    });
+    expect(devBucketGuard.ok).toBe(false);
+    if (!devBucketGuard.ok) {
+      expect(devBucketGuard.status).toBe(503);
+      expect(devBucketGuard.code).toBe('PRODUCTION_BUCKET_COLLISION');
+    }
+
+    const devWorkerGuard = verifyOutboxWorkerEnvironment({
+      NODE_ENV: 'development',
+    });
+    expect(devWorkerGuard.ok).toBe(false);
+    if (!devWorkerGuard.ok) {
+      expect(devWorkerGuard.status).toBe(403);
+      expect(devWorkerGuard.code).toBe('STAGING_WORKER_DISABLED');
+    }
+  });
+
+  it('M-3 & M-4: SupabaseMediaRepository maps permanent SQLSTATEs non-retryably and fails closed on unscoped listExpiredPendingUploads', async () => {
+    for (const [sqlstate, expectedCode, expectedStatus] of [
+      ['22023', 'UNKNOWN_BUCKET', 400],
+      ['42501', 'AUTH_ERROR', 403],
+      ['55000', 'UNCONFIGURED', 503],
+    ] as const) {
+      const rpcSpy = vi.fn().mockResolvedValue({
+        data: null,
+        error: { code: sqlstate, message: `Permanent SQL failure ${sqlstate}` },
+      });
+      const fakeAdmin = { rpc: rpcSpy } as unknown as ConstructorParameters<typeof SupabaseMediaRepository>[0];
+      const repo = new SupabaseMediaRepository(fakeAdmin);
+
+      await expect(
+        repo.claimDeletionJobs(10, 60, {
+          provider: 'cloudflare_r2',
+          buckets: ['rhyvia-media-staging'],
+        })
+      ).rejects.toMatchObject({
+        code: expectedCode,
+        httpStatus: expectedStatus,
+        retryable: false,
+      });
+    }
+
+    // M-4: listExpiredPendingUploads MUST fail closed without querying DB when scope is empty/missing
+    const fromSpy = vi.fn();
+    const fakeAdmin = { from: fromSpy } as unknown as ConstructorParameters<typeof SupabaseMediaRepository>[0];
+    const repo = new SupabaseMediaRepository(fakeAdmin);
+
+    await expect(
+      repo.listExpiredPendingUploads('2026-12-03T12:00:00.000Z', 25, {
+        provider: 'cloudflare_r2',
+        buckets: [],
+      })
+    ).rejects.toMatchObject({
+      code: 'UNKNOWN_BUCKET',
+      httpStatus: 400,
+      retryable: false,
+      message: expect.stringContaining('OUTBOX_SCOPE_REQUIRED'),
+    });
+    expect(fromSpy).not.toHaveBeenCalled();
+  });
+
+  it('M-3: outbox-drain route logs structured secret-free console.error on MediaProviderError and unexpected 500 failures', async () => {
+    const secret = 'gate-e2-3-3-error-log-secret-32chars!';
+    process.env.RHYVIA_APP_ENV = 'production';
+    process.env.RHYVIA_MEDIA_WORKER_SECRET = secret;
+    process.env.RHYVIA_MEDIA_WORKER_REQUIRE_HMAC = 'true';
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'anon-key-placeholder';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-secret-placeholder';
+    process.env.CLOUDFLARE_R2_ACCOUNT_ID = 'acct123456';
+    process.env.CLOUDFLARE_R2_ACCESS_KEY_ID = 'ak123456';
+    process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY = 'sk-super-secret-value';
+    process.env.CLOUDFLARE_R2_BUCKET = 'rhyvia';
+    process.env.CLOUDFLARE_R2_PRIVATE_BUCKET = 'rhyvia-media-private';
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const pathname = '/api/v1/media/internal/outbox-drain';
+
+    // Case 1: MediaProviderError (e.g. 503 UNCONFIGURED from missing migration / paused rollback)
+    vi.spyOn(MediaService.prototype, 'sweepExpiredPendingUploads').mockRejectedValueOnce(
+      new MediaProviderError('UNCONFIGURED', 'OUTBOX_UNSCOPED_CLAIM_DISABLED', {
+        retryable: false,
+        httpStatus: 503,
+      })
+    );
+
+    const ts1 = String(Math.floor(Date.now() / 1000));
+    const idem1 = 'idem-e2-3-3-provider-err';
+    const sig1 = computeWorkerHmacSignature(secret, ts1, 'POST', pathname, idem1);
+    const res1 = await outboxDrainPost(
+      new Request(`https://rhyvia.app${pathname}`, {
+        method: 'POST',
+        headers: {
+          'x-rhyvia-worker-timestamp': ts1,
+          'x-rhyvia-worker-signature': sig1,
+          'x-rhyvia-worker-idempotency-key': idem1,
+        },
+      })
+    );
+    expect(res1.status).toBe(503);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const log1 = String(errorSpy.mock.calls[0]?.[0] ?? '');
+    expect(JSON.parse(log1)).toMatchObject({
+      event: 'media_outbox_drain_error',
+      appEnv: 'production',
+      code: 'UNCONFIGURED',
+      httpStatus: 503,
+      retryable: false,
+    });
+    expect(log1).not.toContain(secret);
+    expect(log1).not.toContain('sk-super-secret-value');
+
+    // Case 2: Unexpected runtime error -> 500 INTERNAL_ERROR with structured console.error
+    vi.spyOn(MediaService.prototype, 'sweepExpiredPendingUploads').mockRejectedValueOnce(
+      new Error('Unexpected database socket drop')
+    );
+
+    const ts2 = String(Math.floor(Date.now() / 1000));
+    const idem2 = 'idem-e2-3-3-unexpected-err';
+    const sig2 = computeWorkerHmacSignature(secret, ts2, 'POST', pathname, idem2);
+    const res2 = await outboxDrainPost(
+      new Request(`https://rhyvia.app${pathname}`, {
+        method: 'POST',
+        headers: {
+          'x-rhyvia-worker-timestamp': ts2,
+          'x-rhyvia-worker-signature': sig2,
+          'x-rhyvia-worker-idempotency-key': idem2,
+        },
+      })
+    );
+    expect(res2.status).toBe(500);
+    expect(errorSpy).toHaveBeenCalledTimes(2);
+    const log2 = String(errorSpy.mock.calls[1]?.[0] ?? '');
+    expect(JSON.parse(log2)).toMatchObject({
+      event: 'media_outbox_drain_error',
+      appEnv: 'production',
+      code: 'INTERNAL_ERROR',
+      httpStatus: 500,
+      retryable: true,
+    });
+  });
+
+  it('M-5: push-dispatch allows https://staging.rhyvia.app, normalizes uppercase origins, and validates origin inside buildPrivacySafePushPayload', () => {
+    expect(resolveCanonicalOrigin('https://staging.rhyvia.app/')).toBe('https://staging.rhyvia.app');
+    expect(resolveCanonicalOrigin('HTTPS://RHYVIA-STAGING.VERCEL.APP/')).toBe(
+      'https://rhyvia-staging.vercel.app'
+    );
+    expect(resolveCanonicalOrigin('HTTPS://RHYVIA.APP')).toBe('https://rhyvia.app');
+
+    const delivery: ClaimedDelivery = {
+      delivery_id: 'del-origin',
+      notification_id: 'n-origin',
+      token_id: 't-origin',
+      provider: 'fcm',
+      environment: 'production',
+      device_token: 'tok-origin',
+      attempt_count: 1,
+      notification_type: 'forum_reply',
+      title: 'Reply',
+      body: 'Body',
+      deep_link_path: '/forum/99',
+      dedupe_key: 'k99',
+    };
+
+    const evilPayload = buildPrivacySafePushPayload(delivery, 'https://evil.example');
+    expect(evilPayload.canonicalUrl).toBe('https://rhyvia.app/forum/99');
+
+    const stagingPayload = buildPrivacySafePushPayload(delivery, 'HTTPS://STAGING.RHYVIA.APP/');
+    expect(stagingPayload.canonicalUrl).toBe('https://staging.rhyvia.app/forum/99');
   });
 });

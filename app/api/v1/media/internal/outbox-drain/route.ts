@@ -104,12 +104,39 @@ export async function POST(request: Request) {
       { status: 200, headers: NO_STORE_HEADERS }
     );
   } catch (caught) {
+    const durationMs = Date.now() - startedAt;
     if (caught instanceof MediaProviderError) {
+      const httpStatus = caught.httpStatus ?? 503;
+      console.error(
+        JSON.stringify({
+          event: 'media_outbox_drain_error',
+          appEnv: envGuard.appEnv,
+          requestId: auth.requestId,
+          authMode: auth.authMode,
+          durationMs,
+          code: caught.code,
+          httpStatus,
+          retryable: caught.retryable,
+        })
+      );
       return NextResponse.json(
         { code: caught.code, error: caught.message, retryable: caught.retryable },
-        { status: caught.httpStatus ?? 503, headers: NO_STORE_HEADERS }
+        { status: httpStatus, headers: NO_STORE_HEADERS }
       );
     }
+    console.error(
+      JSON.stringify({
+        event: 'media_outbox_drain_error',
+        appEnv: envGuard.appEnv,
+        requestId: auth.requestId,
+        authMode: auth.authMode,
+        durationMs,
+        code: 'INTERNAL_ERROR',
+        httpStatus: 500,
+        retryable: true,
+        errorName: caught instanceof Error ? caught.name : 'UnknownError',
+      })
+    );
     return NextResponse.json(
       { code: 'INTERNAL_ERROR', error: 'Outbox drain failed unexpectedly.', retryable: true },
       { status: 500, headers: NO_STORE_HEADERS }

@@ -53,6 +53,7 @@ const ALLOWED_CANONICAL_ORIGIN = 'https://rhyvia.app';
 const ALLOWED_CANONICAL_ORIGINS = new Set<string>([
   'https://rhyvia.app',
   'https://rhyvia-staging.vercel.app',
+  'https://staging.rhyvia.app',
 ]);
 
 /**
@@ -68,7 +69,7 @@ export function resolvePushDryRunMode(rawDryRun: string | null | undefined): boo
  * Restricts canonical deep-link origin to known RHYVIA HTTPS origins.
  */
 export function resolveCanonicalOrigin(rawOrigin: string | null | undefined): string {
-  const normalized = (rawOrigin ?? '').trim().replace(/\/+$/, '');
+  const normalized = (rawOrigin ?? '').trim().toLowerCase().replace(/\/+$/, '');
   if (ALLOWED_CANONICAL_ORIGINS.has(normalized)) {
     return normalized;
   }
@@ -132,7 +133,7 @@ export function buildPrivacySafePushPayload(
 
   const sanitizedTitle = item.title.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 100) || 'RHYVIA update';
   const sanitizedBody = item.body.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 180) || 'Open RHYVIA for details.';
-  const origin = canonicalOrigin.replace(/\/+$/, '');
+  const origin = resolveCanonicalOrigin(canonicalOrigin);
 
   return {
     title: sanitizedTitle,

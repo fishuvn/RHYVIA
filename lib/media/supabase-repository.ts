@@ -404,6 +404,27 @@ export class SupabaseMediaRepository implements MediaRepository {
           { retryable: false, httpStatus: 503 }
         );
       }
+      if (error.code === '55000') {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          `Outbox claiming is paused or misconfigured: ${error.message}`,
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      if (error.code === '22023') {
+        throw new MediaProviderError(
+          'UNKNOWN_BUCKET',
+          `Rejected outbox claim scope: ${error.message}`,
+          { retryable: false, httpStatus: 400 }
+        );
+      }
+      if (error.code === '42501') {
+        throw new MediaProviderError(
+          'AUTH_ERROR',
+          `Outbox claim forbidden by database role guard: ${error.message}`,
+          { retryable: false, httpStatus: 403 }
+        );
+      }
       throw new MediaProviderError(
         'PROVIDER_ERROR',
         `Failed to claim media deletion jobs: ${error.message}`,
@@ -432,22 +453,27 @@ export class SupabaseMediaRepository implements MediaRepository {
   async listExpiredPendingUploads(
     nowIso: string,
     limit: number,
-    scope?: MediaStorageScope
+    scope: MediaStorageScope
   ): Promise<MediaObjectRecord[]> {
-    if (scope && scope.buckets.length === 0) {
-      return [];
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!cleanProvider || cleanBuckets.length === 0) {
+      throw new MediaProviderError(
+        'UNKNOWN_BUCKET',
+        'OUTBOX_SCOPE_REQUIRED: listExpiredPendingUploads requires an explicit provider and at least one bucket.',
+        { retryable: false, httpStatus: 400 }
+      );
     }
-    let query = this.admin
+
+    const { data, error } = await this.admin
       .from('media_objects')
       .select('*')
       .eq('status', 'pending_upload')
-      .lte('upload_expires_at', nowIso);
+      .lte('upload_expires_at', nowIso)
+      .eq('provider', cleanProvider)
+      .in('bucket', cleanBuckets)
+      .limit(limit);
 
-    if (scope) {
-      query = query.eq('provider', scope.provider).in('bucket', [...scope.buckets]);
-    }
-
-    const { data, error } = await query.limit(limit);
     if (error || !Array.isArray(data)) return [];
     return (data as MediaObjectRow[]).map(mapMediaRow);
   }

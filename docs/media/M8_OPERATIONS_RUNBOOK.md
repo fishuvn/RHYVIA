@@ -62,7 +62,7 @@ M8 intentionally creates **zero** external Cloudflare resources. Before approvin
 - **Missed or Duplicate Invocation Safety**:
   - Duplicate concurrent ticks cannot double-claim jobs because `claim_media_deletion_jobs` locks rows with `FOR UPDATE SKIP LOCKED` and leases them for `leaseSeconds`; signed duplicate ticks within 300s are also rejected with `409 WORKER_REPLAY`.
   - Missed ticks catch up automatically across subsequent 5-minute runs without losing expired pending uploads (`sweepExpiredPendingUploads` is idempotent).
-- **Observability (Zero Secrets / Zero PII)**: Every successful run logs one structured JSON line (`event: "media_outbox_drain"`, `requestId`, `authMode`, `durationMs`, `swept`, `claimed`, `completed`, `retried`, `deadLettered`, `budgetExhausted`).
+- **Observability (Zero Secrets / Zero PII)**: Every successful run logs one structured JSON line (`event: "media_outbox_drain"`, `appEnv`, `requestId`, `authMode`, `durationMs`, `swept`, `claimed`, `completed`, `retried`, `routingRejected`, `budgetExhausted`); any unhandled or provider failure logs one structured JSON error line (`event: "media_outbox_drain_error"`, `appEnv`, `requestId`, `authMode`, `durationMs`, `code`, `httpStatus`, `retryable`).
 
 ### B. Push Notification Dispatch Worker (Dry-Run Until Gate E6)
 - **Endpoint**: `POST https://<prod-supabase-ref>.supabase.co/functions/v1/dispatch-push`

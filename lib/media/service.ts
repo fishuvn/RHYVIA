@@ -95,7 +95,7 @@ export interface MediaRepository {
   listExpiredPendingUploads(
     nowIso: string,
     limit: number,
-    scope?: MediaStorageScope
+    scope: MediaStorageScope
   ): Promise<MediaObjectRecord[]>;
   attachMediaToEntity?(input: {
     record: MediaObjectRecord;
@@ -507,14 +507,41 @@ export class MediaService {
       return err(400, 'VALIDATION_ERROR', 'Invalid media object key.');
     }
 
+    // Fail closed BEFORE any state transition, expiry enqueue, markProcessing, or
+    // private signed-URL replay if this record belongs to a foreign provider/bucket.
+    let recordStorage: MediaStorageProvider;
+    try {
+      recordStorage = this.resolveStorageRoute(record.provider, record.bucket);
+    } catch {
+      return err(
+        409,
+        'STORAGE_ROUTE_MISMATCH',
+        'Media object belongs to a storage provider or bucket not owned by this environment.'
+      );
+    }
+
     // Idempotent duplicate completion for already-finalized ready assets
     if (record.status === 'ready' && record.deletionStatus === 'active') {
-      return {
-        ok: true,
-        httpStatus: 200,
-        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
-        data: await this.buildCompleteResponse(record, true),
-      };
+      try {
+        return {
+          ok: true,
+          httpStatus: 200,
+          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          data: await this.buildCompleteResponse(record, true),
+        };
+      } catch (caught) {
+        if (
+          caught instanceof MediaProviderError &&
+          (caught.code === 'UNKNOWN_BUCKET' || caught.code === 'PROVIDER_MISMATCH')
+        ) {
+          return err(
+            409,
+            'STORAGE_ROUTE_MISMATCH',
+            'Media object belongs to a storage provider or bucket not owned by this environment.'
+          );
+        }
+        throw caught;
+      }
     }
 
     if (record.status === 'deleted' || record.status === 'pending_delete') {
@@ -551,27 +578,31 @@ export class MediaService {
     if (!acquired) {
       const latest = await this.repo.findById(record.id);
       if (latest && latest.status === 'ready') {
-        return {
-          ok: true,
-          httpStatus: 200,
-          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
-          data: await this.buildCompleteResponse(latest, true),
-        };
+        try {
+          return {
+            ok: true,
+            httpStatus: 200,
+            cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+            data: await this.buildCompleteResponse(latest, true),
+          };
+        } catch (caught) {
+          if (
+            caught instanceof MediaProviderError &&
+            (caught.code === 'UNKNOWN_BUCKET' || caught.code === 'PROVIDER_MISMATCH')
+          ) {
+            return err(
+              409,
+              'STORAGE_ROUTE_MISMATCH',
+              'Media object belongs to a storage provider or bucket not owned by this environment.'
+            );
+          }
+          throw caught;
+        }
       }
       return err(409, 'CONFLICT', 'Media upload is already being processed.', true);
     }
 
     const maxBytes = MEDIA_PURPOSE_MAX_BYTES[record.purpose];
-    let recordStorage: MediaStorageProvider;
-    try {
-      recordStorage = this.resolveStorageRoute(record.provider, record.bucket);
-    } catch {
-      return err(
-        409,
-        'STORAGE_ROUTE_MISMATCH',
-        'Media object belongs to a storage provider or bucket not owned by this environment.'
-      );
-    }
 
     try {
       const head = await recordStorage.headObject(record.objectKey);

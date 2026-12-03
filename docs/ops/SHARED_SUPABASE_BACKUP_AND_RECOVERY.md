@@ -10,7 +10,7 @@
 - **Supabase Managed Physical Backups:** `backups: []` (none on Free tier).
 - **Point-in-Time Recovery (PITR):** `pitr_enabled: false`.
 - **Single-Database Blast Radius:** Because staging and production share `dfngybicrsbgbdwcefin`, any accidental `DELETE`, bad migration, or destructive script affects production immediately.
-- **Hard Operational Prohibition:** `supabase/rollback.sql`, `supabase/rollbacks/20261201_mobile_readiness_down.sql`, and `supabase db reset` are **permanently banned** on `dfngybicrsbgbdwcefin`.
+- **Hard Operational Prohibition:** `supabase/rollback.sql`, `supabase/rollbacks/20261201_mobile_readiness_down.sql`, `supabase/rollbacks/20261202_m3_venue_discovery_down.sql`, `supabase/rollbacks/20261202_m8_media_infrastructure_down.sql`, and `supabase db reset` are **permanently banned** on `dfngybicrsbgbdwcefin`.
 
 ---
 
@@ -34,20 +34,19 @@
 - Use a dedicated **read-only PostgreSQL backup role** (or read-only session transaction) and keep connection strings strictly masked in CI secrets; never print connection strings, dumps, or row contents to workflow logs.
 
 ### 3.2 Logical Dump Scope & Artifact Layout
-1. **Schema + Data Dump (Custom Format, Compressed):**
+1. **Schema + Data Dump (Custom Format, Compressed — Preserving Security ACLs):**
    ```bash
    pg_dump \
      --format=custom \
      --compress=6 \
      --no-owner \
-     --no-acl \
      --schema=public \
      --schema=auth \
      --schema=storage \
      --file="rhyvia_${TIMESTAMP_UTC}.dump" \
      "$SUPABASE_BACKUP_DB_URL"
    ```
-   *(Note: Exclude `supabase_migrations` only if restoring over a pre-migrated target; keep `supabase_migrations.schema_migrations` in a separate metadata dump so migration lineage is auditable.)*
+   *(Important: **Do NOT pass `--no-acl`** to `pg_dump` or `pg_restore`. Omitting `--no-acl` preserves all `REVOKE`/`GRANT` hardening DDL from `202612020002`, `202612030001`, `202612040001`, and `202612040002` — including `REVOKE SELECT ON public.problem_reports, public.venue_revisions FROM anon` and `REVOKE EXECUTE FROM PUBLIC` on all 42 `SECURITY DEFINER` RPCs. Exclude `supabase_migrations` only if restoring over a pre-migrated target; keep `supabase_migrations.schema_migrations` in a separate metadata dump so migration lineage is auditable.)*
 2. **Integrity & Encryption:**
    ```bash
    sha256sum "rhyvia_${TIMESTAMP_UTC}.dump" > "rhyvia_${TIMESTAMP_UTC}.sha256"
@@ -83,11 +82,12 @@ Verify every backup design and quarterly backup artifact against a **local dispo
 1. Start an ephemeral container (`postgis/postgis:17-3.5-alpine` or `postgis/postgis:16-3.4-alpine`) on localhost.
 2. Decrypt the `.dump.age` artifact locally into an ephemeral tmpfs/scratch directory (`chmod 700`) and verify its SHA-256 checksum matches `.sha256`.
 3. Install Supabase role/schema shims (`anon`, `authenticated`, `service_role`, `extensions`) if restoring into vanilla Postgres.
-4. Run `pg_restore --no-owner --no-acl --exit-on-error --dbname="$LOCAL_TEST_DB_URL" rhyvia_YYYYMMDD.dump`.
+4. Run `pg_restore --no-owner --exit-on-error --dbname="$LOCAL_TEST_DB_URL" rhyvia_YYYYMMDD.dump` (never pass `--no-acl` so security `REVOKE`/`GRANT` privileges are restored faithfully).
 5. Verify invariants:
    - All 24 `public.*` tables exist with `relrowsecurity = true`.
    - Row counts for `profiles`, `venues`, `venue_cabinets`, `games`, `forum_categories`, `media_objects`, and `media_deletion_outbox` match the manifest recorded at dump time.
-   - All `SECURITY DEFINER` RPCs retain pinned `search_path = public, extensions, pg_temp` and least-privilege `EXECUTE` grants.
+   - All `SECURITY DEFINER` RPCs retain pinned `search_path = public, extensions, pg_temp` and least-privilege `EXECUTE` grants (`PUBLIC` revoked on all 42 definers; `service_role`-only on worker/trigger RPCs).
+   - Direct `SELECT` on `public.problem_reports` and `public.venue_revisions` remains revoked from `anon`.
 6. Securely remove the decrypted `.dump` file and destroy the ephemeral container (`docker rm -f`).
 
 ---

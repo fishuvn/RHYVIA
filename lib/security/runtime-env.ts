@@ -36,25 +36,57 @@ function clean(value: string | undefined): string {
 function parseOriginHostname(rawUrl: string): string | null {
   if (!rawUrl) return null;
   try {
-    return new URL(rawUrl).hostname.toLowerCase();
+    const normalized = rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`;
+    return new URL(normalized).hostname.toLowerCase();
   } catch {
     return null;
   }
 }
 
+const STAGING_HOSTNAMES = new Set<string>([
+  'rhyvia-staging.vercel.app',
+  'staging.rhyvia.app',
+]);
+
+const PRODUCTION_HOSTNAMES = new Set<string>([
+  'rhyvia.app',
+  'www.rhyvia.app',
+]);
+
 export function resolveAppEnvironment(
   env: Record<string, string | undefined> = process.env
 ): RhyviaAppEnvironment {
   const explicit = (clean(env.RHYVIA_APP_ENV) || clean(env.NEXT_PUBLIC_APP_ENV)).toLowerCase();
-  if (explicit === 'production' || explicit === 'staging' || explicit === 'development' || explicit === 'test') {
-    return explicit;
+  if (explicit) {
+    if (
+      explicit === 'production' ||
+      explicit === 'staging' ||
+      explicit === 'development' ||
+      explicit === 'test'
+    ) {
+      return explicit;
+    }
+    // Fail closed on unrecognized non-empty app env values (never silently treat as production)
+    return 'staging';
+  }
+
+  const candidateHosts = [
+    parseOriginHostname(clean(env.NEXT_PUBLIC_SITE_URL)),
+    parseOriginHostname(clean(env.VERCEL_PROJECT_PRODUCTION_URL)),
+    parseOriginHostname(clean(env.VERCEL_URL)),
+  ].filter((h): h is string => Boolean(h));
+
+  // Staging hostnames take precedence even if Vercel sets VERCEL_ENV=production on a separate staging project
+  if (candidateHosts.some((host) => STAGING_HOSTNAMES.has(host))) {
+    return 'staging';
   }
 
   const siteHost = parseOriginHostname(clean(env.NEXT_PUBLIC_SITE_URL));
-  if (siteHost === 'rhyvia-staging.vercel.app' || siteHost === 'staging.rhyvia.app') {
-    return 'staging';
-  }
-  if (siteHost === 'rhyvia.app' || siteHost === 'www.rhyvia.app') {
+  const vercelProdHost = parseOriginHostname(clean(env.VERCEL_PROJECT_PRODUCTION_URL));
+  if (
+    (siteHost && PRODUCTION_HOSTNAMES.has(siteHost)) ||
+    (vercelProdHost && PRODUCTION_HOSTNAMES.has(vercelProdHost))
+  ) {
     return 'production';
   }
 
@@ -81,19 +113,16 @@ export function getProtectedProductionBuckets(
 }
 
 /**
- * Prevents a staging runtime from binding media uploads/deletions to protected
- * production R2 buckets when sharing one Supabase database.
+ * Prevents any non-production runtime (`staging` or local `development`) from
+ * binding media uploads/deletions to protected production R2 buckets when
+ * sharing one Supabase database.
  */
 export function assertBucketsSafeForRuntime(
   configuredBuckets: readonly string[],
   env: Record<string, string | undefined> = process.env
 ): RuntimeGuardResult {
   const appEnv = resolveAppEnvironment(env);
-  if (appEnv !== 'staging') {
-    return { ok: true, appEnv };
-  }
-
-  if (clean(env.RHYVIA_STAGING_ALLOW_SHARED_BUCKETS).toLowerCase() === 'true') {
+  if (appEnv === 'production' || appEnv === 'test') {
     return { ok: true, appEnv };
   }
 
@@ -104,7 +133,7 @@ export function assertBucketsSafeForRuntime(
       ok: false,
       status: 503,
       code: 'PRODUCTION_BUCKET_COLLISION',
-      error: `Refusing staging media operation targeting protected production bucket(s): ${colliding.join(', ')}. Configure dedicated staging R2 buckets.`,
+      error: `Refusing ${appEnv} media operation targeting protected production bucket(s): ${colliding.join(', ')}. Configure dedicated non-production R2 buckets.`,
     };
   }
 
@@ -112,16 +141,16 @@ export function assertBucketsSafeForRuntime(
 }
 
 /**
- * Fails closed for internal media outbox-drain worker execution in staging.
- * Because media_deletion_outbox lives in the shared Supabase database, staging
- * must NOT drain outbox jobs unless explicitly opted in AND bound strictly to
- * non-production buckets.
+ * Fails closed for internal media outbox-drain worker execution in non-production
+ * (`staging` and `development`) runtimes. Because media_deletion_outbox lives in the
+ * shared Supabase database, non-production runtimes must NOT drain outbox jobs unless
+ * explicitly opted in AND bound strictly to non-production buckets.
  */
 export function verifyOutboxWorkerEnvironment(
   env: Record<string, string | undefined> = process.env
 ): RuntimeGuardResult {
   const appEnv = resolveAppEnvironment(env);
-  if (appEnv !== 'staging') {
+  if (appEnv === 'production' || appEnv === 'test') {
     return { ok: true, appEnv };
   }
 
@@ -131,7 +160,7 @@ export function verifyOutboxWorkerEnvironment(
       status: 403,
       code: 'STAGING_WORKER_DISABLED',
       error:
-        'Outbox drain worker is disabled on staging deployments sharing the production Supabase database. Run outbox-drain from production or explicitly set RHYVIA_MEDIA_WORKER_ALLOW_STAGING=true with isolated staging buckets.',
+        'Outbox drain worker is disabled on non-production deployments sharing the production Supabase database. Run outbox-drain from production or explicitly set RHYVIA_MEDIA_WORKER_ALLOW_STAGING=true with isolated non-production buckets.',
     };
   }
 
