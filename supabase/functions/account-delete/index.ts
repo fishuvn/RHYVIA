@@ -4,7 +4,10 @@
 // deletes push tokens, and deletes auth.users via server-side service_role.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
-import { executeAccountDeletion } from '../_shared/account-lifecycle.ts';
+import {
+  evaluateAccountLifecycleOriginGuard,
+  executeAccountDeletion,
+} from '../_shared/account-lifecycle.ts';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -99,6 +102,19 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (authError || !user) {
     return jsonResponse({ error: 'UNAUTHENTICATED', message: 'Invalid or expired session.' }, 401);
+  }
+
+  const originGuard = evaluateAccountLifecycleOriginGuard({
+    origin: req.headers.get('Origin'),
+    userId: user.id,
+    blockedOriginsRaw: Deno.env.get('RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS'),
+    allowedTestUserIdsRaw: Deno.env.get('RHYVIA_STAGING_TEST_USER_IDS'),
+  });
+  if (!originGuard.allowed) {
+    return jsonResponse(
+      { error: originGuard.code, message: originGuard.message, retryable: false },
+      403
+    );
   }
 
   let parsedBody: { confirmation?: unknown } = {};

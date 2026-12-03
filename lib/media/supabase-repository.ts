@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { AuthGuardProfile } from '@/lib/errors';
 import { getPublicEnv } from '@/lib/env';
 import { validateCloudflareR2Config } from '@/lib/media/config';
+import { MediaProviderError } from '@/lib/media/provider';
 import { CloudflareR2Provider } from '@/lib/media/r2-provider';
 import { MediaService, type MediaRepository, type MediaUsageQuotaSnapshot } from '@/lib/media/service';
 import type {
@@ -12,9 +13,11 @@ import type {
   MediaObjectRecord,
   MediaProviderName,
   MediaPurpose,
+  MediaStorageScope,
   MediaVariantMap,
   MediaVisibility,
 } from '@/lib/media/types';
+import { assertBucketsSafeForRuntime } from '@/lib/security/runtime-env';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 
 interface MediaObjectRow {
@@ -368,12 +371,42 @@ export class SupabaseMediaRepository implements MediaRepository {
     }
   }
 
-  async claimDeletionJobs(limit: number, leaseSeconds: number): Promise<MediaDeletionOutboxRecord[]> {
-    const { data, error } = await this.admin.rpc('claim_media_deletion_jobs', {
+  async claimDeletionJobs(
+    limit: number,
+    leaseSeconds: number,
+    scope?: MediaStorageScope
+  ): Promise<MediaDeletionOutboxRecord[]> {
+    if (scope && scope.buckets.length === 0) {
+      return [];
+    }
+
+    const params: Record<string, unknown> = {
       p_limit: limit,
       p_lease_seconds: leaseSeconds,
-    });
-    if (error || !Array.isArray(data)) return [];
+    };
+    if (scope) {
+      params.p_provider = scope.provider;
+      params.p_allowed_buckets = [...scope.buckets];
+    }
+
+    const { data, error } = await this.admin.rpc('claim_media_deletion_jobs', params);
+    if (error) {
+      // Fail closed if shared DB has not yet applied 202612040002 bucket-scoping RPC signature.
+      // Never silently fall back to unscoped claiming across shared staging/production buckets.
+      if (scope && (error.code === 'PGRST202' || error.code === '42883')) {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          'OUTBOX_BUCKET_SCOPING_MIGRATION_REQUIRED: Apply migration 202612040002_gate_e2_3_outbox_bucket_scoping.sql before running scoped outbox-drain.',
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      throw new MediaProviderError(
+        'PROVIDER_ERROR',
+        `Failed to claim media deletion jobs: ${error.message}`,
+        { retryable: true, httpStatus: 503 }
+      );
+    }
+    if (!Array.isArray(data)) return [];
     return (data as OutboxRow[]).map(mapOutboxRow);
   }
 
@@ -392,13 +425,25 @@ export class SupabaseMediaRepository implements MediaRepository {
     }
   }
 
-  async listExpiredPendingUploads(nowIso: string, limit: number): Promise<MediaObjectRecord[]> {
-    const { data, error } = await this.admin
+  async listExpiredPendingUploads(
+    nowIso: string,
+    limit: number,
+    scope?: MediaStorageScope
+  ): Promise<MediaObjectRecord[]> {
+    if (scope && scope.buckets.length === 0) {
+      return [];
+    }
+    let query = this.admin
       .from('media_objects')
       .select('*')
       .eq('status', 'pending_upload')
-      .lte('upload_expires_at', nowIso)
-      .limit(limit);
+      .lte('upload_expires_at', nowIso);
+
+    if (scope) {
+      query = query.eq('provider', scope.provider).in('bucket', [...scope.buckets]);
+    }
+
+    const { data, error } = await query.limit(limit);
     if (error || !Array.isArray(data)) return [];
     return (data as MediaObjectRow[]).map(mapMediaRow);
   }
@@ -455,6 +500,14 @@ export function createConfiguredMediaService():
   const r2Validation = validateCloudflareR2Config();
   if (!r2Validation.ok) {
     return { ok: false, message: r2Validation.message };
+  }
+
+  const bucketGuard = assertBucketsSafeForRuntime([
+    r2Validation.config.bucket,
+    r2Validation.config.privateBucket,
+  ]);
+  if (!bucketGuard.ok) {
+    return { ok: false, message: bucketGuard.error };
   }
 
   const publicProvider = new CloudflareR2Provider(r2Validation.config);

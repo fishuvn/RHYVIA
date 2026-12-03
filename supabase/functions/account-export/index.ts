@@ -3,7 +3,10 @@
 // records as structured JSON (redacting raw device push tokens for hygiene).
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
-import { executeAccountExport } from '../_shared/account-lifecycle.ts';
+import {
+  evaluateAccountLifecycleOriginGuard,
+  executeAccountExport,
+} from '../_shared/account-lifecycle.ts';
 
 const EXPORT_ROW_LIMIT = 1000;
 
@@ -59,6 +62,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (authError || !user) {
     return jsonResponse({ error: 'UNAUTHENTICATED', message: 'Invalid or expired session.' }, 401);
+  }
+
+  const originGuard = evaluateAccountLifecycleOriginGuard({
+    origin: req.headers.get('Origin'),
+    userId: user.id,
+    blockedOriginsRaw: Deno.env.get('RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS'),
+    allowedTestUserIdsRaw: Deno.env.get('RHYVIA_STAGING_TEST_USER_IDS'),
+  });
+  if (!originGuard.allowed) {
+    return jsonResponse({ error: originGuard.code, message: originGuard.message }, 403);
   }
 
   const adminClient = createClient(supabaseUrl, serviceRoleKey, {

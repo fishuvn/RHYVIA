@@ -11,6 +11,9 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
 import {
   dispatchClaimedBatch,
+  parseAllowedPushEnvironments,
+  resolveCanonicalOrigin,
+  resolvePushDryRunMode,
   verifyWebhookSecret,
   type ClaimedDelivery,
   type PrivacySafePushPayload,
@@ -134,8 +137,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonResponse({ error: 'UNCONFIGURED' }, 500);
   }
 
-  const canonicalOrigin = Deno.env.get('RHYVIA_CANONICAL_ORIGIN') ?? 'https://rhyvia.app';
-  const dryRun = Deno.env.get('PUSH_DRY_RUN') === 'true';
+  const canonicalOrigin = resolveCanonicalOrigin(Deno.env.get('RHYVIA_CANONICAL_ORIGIN'));
+  const dryRun = resolvePushDryRunMode(Deno.env.get('PUSH_DRY_RUN'));
+  const allowedEnvironments = parseAllowedPushEnvironments(
+    Deno.env.get('RHYVIA_PUSH_ALLOWED_ENVIRONMENTS')
+  );
   const fcmSaJson = Deno.env.get('FCM_SERVICE_ACCOUNT_JSON') ?? '';
   const apnsKeyId = Deno.env.get('APNS_KEY_ID') ?? '';
   const apnsTeamId = Deno.env.get('APNS_TEAM_ID') ?? '';
@@ -264,7 +270,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
           if (error) throw error;
         },
       },
-      { limit: 50, leaseSeconds: 120, dryRun, canonicalOrigin }
+      { limit: 50, leaseSeconds: 120, dryRun, canonicalOrigin, allowedEnvironments }
     );
 
     return jsonResponse({ ok: true, summary }, 200);

@@ -246,6 +246,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612020003_m8_media_infrastructure.sql',
       '202612030001_gate_e1_security_hardening.sql',
       '202612040001_gate_e2_shield_privacy_rls.sql',
+      '202612040002_gate_e2_3_outbox_bucket_scoping.sql',
     ]);
   });
 
@@ -642,5 +643,17 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       expect(m8Down).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
       expect(fullRollback).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
     }
+
+    // Gate E2.3 bucket-scoped outbox claiming migration + paired non-destructive down-migration
+    const e23 = readSql('supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql');
+    const e23Down = readSql('supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql');
+    expect(e23).toContain('p_provider text DEFAULT NULL');
+    expect(e23).toContain('p_allowed_buckets text[] DEFAULT NULL');
+    expect(e23).toContain('bucket = ANY(p_allowed_buckets)');
+    expect(e23).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(e23).toMatch(/GRANT EXECUTE ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) TO service_role;/i);
+    expect(e23Down).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
+    expect(e23Down).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(fullRollback).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
   });
 });

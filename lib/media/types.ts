@@ -30,6 +30,7 @@ export type MediaDeletionReason =
 
 export type MediaApiErrorCode =
   | 'UNCONFIGURED'
+  | 'STORAGE_ROUTE_MISMATCH'
   | 'UNAUTHENTICATED'
   | 'SUSPENDED'
   | 'FORBIDDEN'
@@ -39,6 +40,11 @@ export type MediaApiErrorCode =
   | 'RATE_LIMITED'
   | 'UPLOAD_EXPIRED'
   | 'INTERNAL_ERROR';
+
+export interface MediaStorageScope {
+  provider: MediaProviderName;
+  buckets: readonly string[];
+}
 
 export const MEDIA_ALLOWED_IMAGE_MIMES = [
   'image/jpeg',

@@ -1,6 +1,63 @@
 export const ACCOUNT_DELETE_CONFIRMATION = 'DELETE';
 export const ACCOUNT_EXPORT_SCHEMA_VERSION = '2026-12-01.v1';
 
+export interface AccountLifecycleOriginGuardResult {
+  allowed: boolean;
+  code?: 'STAGING_ACCOUNT_ACTION_BLOCKED';
+  message?: string;
+}
+
+/**
+ * Optional shared-environment defense-in-depth guard for account-delete / account-export.
+ * When RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS is configured (for example,
+ * `https://rhyvia-staging.vercel.app`), browser requests originating from a staging origin
+ * are blocked unless the authenticated user ID is explicitly listed in
+ * RHYVIA_STAGING_TEST_USER_IDS.
+ *
+ * NOTE: This is an application-layer safeguard for browser traffic; it does not isolate
+ * the underlying shared Supabase database. Native mobile calls (no Origin header) and
+ * production origins remain unaffected.
+ */
+export function evaluateAccountLifecycleOriginGuard(input: {
+  origin: string | null | undefined;
+  userId: string;
+  blockedOriginsRaw: string | null | undefined;
+  allowedTestUserIdsRaw?: string | null | undefined;
+}): AccountLifecycleOriginGuardResult {
+  const origin = (input.origin ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const blockedRaw = (input.blockedOriginsRaw ?? '').trim();
+  if (!origin || !blockedRaw) {
+    return { allowed: true };
+  }
+
+  const blocked = new Set(
+    blockedRaw
+      .split(',')
+      .map((item) => item.trim().replace(/\/+$/, '').toLowerCase())
+      .filter(Boolean)
+  );
+  if (!blocked.has(origin)) {
+    return { allowed: true };
+  }
+
+  const allowedUsers = new Set(
+    (input.allowedTestUserIdsRaw ?? '')
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (allowedUsers.has(input.userId.trim().toLowerCase())) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    code: 'STAGING_ACCOUNT_ACTION_BLOCKED',
+    message:
+      'Account lifecycle action is blocked from this staging origin for non-test accounts in the shared Supabase project.',
+  };
+}
+
 export interface AuthenticatedCaller {
   id: string;
   email: string | null;

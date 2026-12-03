@@ -18,7 +18,9 @@ import {
   type MediaErrorResponse,
   type MediaImageVariant,
   type MediaObjectRecord,
+  type MediaProviderName,
   type MediaPurpose,
+  type MediaStorageScope,
   type MediaVariantMap,
   type ResolveMediaUrlResponse,
 } from '@/lib/media/types';
@@ -84,9 +86,17 @@ export interface MediaRepository {
     reason: MediaDeletionReason;
     lastErrorCode?: string | null;
   }): Promise<void>;
-  claimDeletionJobs(limit: number, leaseSeconds: number): Promise<MediaDeletionOutboxRecord[]>;
+  claimDeletionJobs(
+    limit: number,
+    leaseSeconds: number,
+    scope?: MediaStorageScope
+  ): Promise<MediaDeletionOutboxRecord[]>;
   completeDeletionJob(jobId: string, succeeded: boolean, errorCode?: string | null): Promise<void>;
-  listExpiredPendingUploads(nowIso: string, limit: number): Promise<MediaObjectRecord[]>;
+  listExpiredPendingUploads(
+    nowIso: string,
+    limit: number,
+    scope?: MediaStorageScope
+  ): Promise<MediaObjectRecord[]>;
   attachMediaToEntity?(input: {
     record: MediaObjectRecord;
     actorId: string;
@@ -109,10 +119,22 @@ export interface MediaServiceDeps {
   repository: MediaRepository;
   provider: MediaStorageProvider;
   privateProvider?: MediaStorageProvider;
+  /**
+   * Optional explicit additional storage providers (for example, an operator-authorized
+   * multi-bucket cleanup worker). Each route is keyed strictly by (providerName, bucket).
+   */
+  additionalProviders?: readonly MediaStorageProvider[];
   delivery: MediaDeliveryConfig;
   processor?: MediaImageProcessor;
   now?: () => Date;
   generateId?: () => string;
+}
+
+export interface OutboxDrainBatchResult {
+  claimed: number;
+  completed: number;
+  retried: number;
+  routingRejected?: number;
 }
 
 const UUID_REGEX =
@@ -149,6 +171,8 @@ export class MediaService {
   private readonly repo: MediaRepository;
   private readonly provider: MediaStorageProvider;
   private readonly privateProvider: MediaStorageProvider;
+  private readonly storageRoutes: ReadonlyMap<string, MediaStorageProvider>;
+  private readonly registeredProviders: ReadonlySet<MediaProviderName>;
   private readonly delivery: MediaDeliveryConfig;
   private readonly processor: MediaImageProcessor;
   private readonly now: () => Date;
@@ -162,16 +186,99 @@ export class MediaService {
     this.processor = deps.processor ?? new LocalSafeImageProcessor();
     this.now = deps.now ?? (() => new Date());
     this.generateId = deps.generateId ?? (() => crypto.randomUUID());
+
+    const routes = new Map<string, MediaStorageProvider>();
+    const providers = new Set<MediaProviderName>();
+    const candidates: MediaStorageProvider[] = [
+      this.provider,
+      this.privateProvider,
+      ...(deps.additionalProviders ?? []),
+    ];
+    for (const candidate of candidates) {
+      const bucket = candidate.bucket.trim();
+      if (!bucket) continue;
+      const routeKey = `${candidate.providerName}:${bucket}`;
+      if (!routes.has(routeKey)) {
+        routes.set(routeKey, candidate);
+      }
+      providers.add(candidate.providerName);
+    }
+    this.storageRoutes = routes;
+    this.registeredProviders = providers;
   }
 
   private storageForVisibility(visibility: MediaObjectRecord['visibility']): MediaStorageProvider {
     return visibility === 'private' ? this.privateProvider : this.provider;
   }
 
-  private storageForBucket(bucket: string, visibility?: MediaObjectRecord['visibility']): MediaStorageProvider {
-    if (bucket === this.privateProvider.bucket) return this.privateProvider;
-    if (bucket === this.provider.bucket) return this.provider;
-    return visibility === 'private' ? this.privateProvider : this.provider;
+  /**
+   * Returns the exact storage scope (provider + owned buckets) registered on this runtime.
+   * Used to scope outbox claiming and expired-upload sweeps so staging and production workers
+   * sharing one Supabase database never claim or mutate each other's buckets.
+   */
+  getOwnedStorageScope(): MediaStorageScope {
+    const provider = this.provider.providerName;
+    const buckets: string[] = [];
+    for (const route of this.storageRoutes.values()) {
+      if (route.providerName === provider && !buckets.includes(route.bucket)) {
+        buckets.push(route.bucket);
+      }
+    }
+    return { provider, buckets };
+  }
+
+  /**
+   * Deterministic, fail-closed storage router (Gate E2.3 — R-01).
+   * Matches BOTH exact providerName AND exact bucket name. Never falls back to a default
+   * provider or bucket, preventing wrong-bucket 404s from being misinterpreted as deletion.
+   */
+  resolveStorageRoute(provider: string, bucket: string): MediaStorageProvider {
+    const cleanProvider = typeof provider === 'string' ? provider.trim() : '';
+    const cleanBucket = typeof bucket === 'string' ? bucket.trim() : '';
+
+    if (!cleanProvider || !cleanBucket) {
+      throw new MediaProviderError(
+        'UNKNOWN_BUCKET',
+        'Media storage identity is incomplete: provider and bucket are required.',
+        { retryable: false, httpStatus: 409 }
+      );
+    }
+
+    if (!this.registeredProviders.has(cleanProvider as MediaProviderName)) {
+      throw new MediaProviderError(
+        'PROVIDER_MISMATCH',
+        `Storage provider "${cleanProvider}" is not registered on this runtime.`,
+        { retryable: false, httpStatus: 409 }
+      );
+    }
+
+    const matched = this.storageRoutes.get(`${cleanProvider}:${cleanBucket}`);
+    if (!matched) {
+      throw new MediaProviderError(
+        'UNKNOWN_BUCKET',
+        `Bucket "${cleanBucket}" is not registered for provider "${cleanProvider}" on this runtime.`,
+        { retryable: false, httpStatus: 409 }
+      );
+    }
+
+    if (matched.providerName !== cleanProvider || matched.bucket !== cleanBucket) {
+      throw new MediaProviderError(
+        'PROVIDER_MISMATCH',
+        'Resolved storage route does not match the requested provider and bucket identity.',
+        { retryable: false, httpStatus: 409 }
+      );
+    }
+
+    return matched;
+  }
+
+  private canRouteStorage(provider: string, bucket: string): boolean {
+    try {
+      this.resolveStorageRoute(provider, bucket);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async authorizeUpload(
@@ -255,7 +362,16 @@ export class MediaService {
           60,
           Math.floor((new Date(existing.uploadExpiresAt).getTime() - now.getTime()) / 1000)
         );
-        const existingStorage = this.storageForBucket(existing.bucket, existing.visibility);
+        let existingStorage: MediaStorageProvider;
+        try {
+          existingStorage = this.resolveStorageRoute(existing.provider, existing.bucket);
+        } catch {
+          return err(
+            409,
+            'STORAGE_ROUTE_MISMATCH',
+            'Existing upload authorization belongs to a storage bucket not owned by this environment.'
+          );
+        }
         const grant = await existingStorage.createPresignedUpload({
           objectKey: existing.objectKey,
           contentType: existing.mimeType,
@@ -446,7 +562,16 @@ export class MediaService {
     }
 
     const maxBytes = MEDIA_PURPOSE_MAX_BYTES[record.purpose];
-    const recordStorage = this.storageForBucket(record.bucket, record.visibility);
+    let recordStorage: MediaStorageProvider;
+    try {
+      recordStorage = this.resolveStorageRoute(record.provider, record.bucket);
+    } catch {
+      return err(
+        409,
+        'STORAGE_ROUTE_MISMATCH',
+        'Media object belongs to a storage provider or bucket not owned by this environment.'
+      );
+    }
 
     try {
       const head = await recordStorage.headObject(record.objectKey);
@@ -586,7 +711,16 @@ export class MediaService {
       if (record.ownerId !== actor.id && !isModOrAdmin(actor)) {
         return err(403, 'FORBIDDEN', 'Private media access denied.');
       }
-      const privateStorage = this.storageForBucket(record.bucket, 'private');
+      let privateStorage: MediaStorageProvider;
+      try {
+        privateStorage = this.resolveStorageRoute(record.provider, record.bucket);
+      } catch {
+        return err(
+          409,
+          'STORAGE_ROUTE_MISMATCH',
+          'Private media object belongs to a storage provider or bucket not owned by this environment.'
+        );
+      }
       const signed = await privateStorage.createPresignedDownload({
         objectKey: record.objectKey,
         expiresInSeconds: this.delivery.signedReadTtlSeconds,
@@ -688,7 +822,17 @@ export class MediaService {
 
     const reason: MediaDeletionReason = reasonOverride ?? (isOwner ? 'user_delete' : 'mod_delete');
 
-    const recordStorage = this.storageForBucket(record.bucket, record.visibility);
+    let recordStorage: MediaStorageProvider;
+    try {
+      recordStorage = this.resolveStorageRoute(record.provider, record.bucket);
+    } catch {
+      // Fail closed: never issue DeleteObject against a fallback bucket or alter foreign-bucket state
+      return err(
+        409,
+        'STORAGE_ROUTE_MISMATCH',
+        'Media object belongs to a storage provider or bucket not owned by this environment.'
+      );
+    }
     try {
       const outcome = await recordStorage.deleteObject(record.objectKey);
       if (outcome.deleted) {
@@ -752,19 +896,40 @@ export class MediaService {
 
   /**
    * Drains durable deletion outbox jobs safely and idempotently.
+   * Claims strictly within this runtime's owned (provider, buckets) scope and
+   * validates exact deterministic routing before issuing any storage DELETE.
+   * Never falls back to a default provider or treats a wrong-bucket 404 as deleted.
    */
   async processDeletionOutboxBatch(
     limit = 25,
     leaseSeconds = 60
-  ): Promise<{ claimed: number; completed: number; retried: number }> {
-    const jobs = await this.repo.claimDeletionJobs(limit, leaseSeconds);
+  ): Promise<OutboxDrainBatchResult> {
+    const scope = this.getOwnedStorageScope();
+    const jobs = await this.repo.claimDeletionJobs(limit, leaseSeconds, scope);
     let completed = 0;
     let retried = 0;
+    let routingRejected = 0;
 
     for (const job of jobs) {
-      const jobStorage = this.storageForBucket(job.bucket);
+      let jobStorage: MediaStorageProvider;
       try {
-        await jobStorage.deleteObject(job.objectKey);
+        jobStorage = this.resolveStorageRoute(job.provider, job.bucket);
+      } catch (caught) {
+        const errorCode =
+          caught instanceof MediaProviderError ? caught.code : 'UNKNOWN_BUCKET';
+        await this.repo.completeDeletionJob(job.id, false, errorCode);
+        retried += 1;
+        routingRejected += 1;
+        continue;
+      }
+
+      try {
+        const outcome = await jobStorage.deleteObject(job.objectKey);
+        if (!outcome.deleted) {
+          await this.repo.completeDeletionJob(job.id, false, 'DELETE_UNCONFIRMED');
+          retried += 1;
+          continue;
+        }
         await this.repo.completeDeletionJob(job.id, true, null);
         completed += 1;
       } catch (caught) {
@@ -774,15 +939,27 @@ export class MediaService {
       }
     }
 
-    return { claimed: jobs.length, completed, retried };
+    return routingRejected > 0
+      ? { claimed: jobs.length, completed, retried, routingRejected }
+      : { claimed: jobs.length, completed, retried };
   }
 
   /**
-   * Sweeps expired unfinalized uploads into durable outbox cleanup so abandoned uploads cannot orphan blobs.
+   * Sweeps expired unfinalized uploads strictly within this runtime's owned
+   * (provider, buckets) scope so staging and production never sweep each other's uploads.
    */
   async sweepExpiredPendingUploads(limit = 50): Promise<{ swept: number }> {
-    const expired = await this.repo.listExpiredPendingUploads(this.now().toISOString(), limit);
+    const scope = this.getOwnedStorageScope();
+    const expired = await this.repo.listExpiredPendingUploads(
+      this.now().toISOString(),
+      limit,
+      scope
+    );
+    let swept = 0;
     for (const record of expired) {
+      if (!this.canRouteStorage(record.provider, record.bucket)) {
+        continue;
+      }
       await this.repo.markPendingDeleteAndEnqueue({
         mediaId: record.id,
         provider: record.provider,
@@ -791,16 +968,41 @@ export class MediaService {
         reason: 'expired_pending',
         lastErrorCode: 'UPLOAD_EXPIRED',
       });
+      swept += 1;
     }
-    return { swept: expired.length };
+    return { swept };
   }
 
   private async failAndScheduleCleanup(record: MediaObjectRecord, code: string): Promise<void> {
     await this.repo.markFailed(record.id, code);
-    const recordStorage = this.storageForBucket(record.bucket, record.visibility);
+    let recordStorage: MediaStorageProvider;
     try {
-      await recordStorage.deleteObject(record.objectKey);
-      await this.repo.markDeleted(record.id, this.now().toISOString());
+      recordStorage = this.resolveStorageRoute(record.provider, record.bucket);
+    } catch {
+      await this.repo.markPendingDeleteAndEnqueue({
+        mediaId: record.id,
+        provider: record.provider,
+        bucket: record.bucket,
+        objectKey: record.objectKey,
+        reason: 'failed_processing',
+        lastErrorCode: 'UNKNOWN_BUCKET',
+      });
+      return;
+    }
+    try {
+      const outcome = await recordStorage.deleteObject(record.objectKey);
+      if (outcome.deleted) {
+        await this.repo.markDeleted(record.id, this.now().toISOString());
+        return;
+      }
+      await this.repo.markPendingDeleteAndEnqueue({
+        mediaId: record.id,
+        provider: record.provider,
+        bucket: record.bucket,
+        objectKey: record.objectKey,
+        reason: 'failed_processing',
+        lastErrorCode: 'DELETE_UNCONFIRMED',
+      });
     } catch {
       await this.repo.markPendingDeleteAndEnqueue({
         mediaId: record.id,
@@ -818,7 +1020,7 @@ export class MediaService {
     idempotentReplay: boolean
   ): Promise<CompleteUploadResponse> {
     if (record.visibility === 'private') {
-      const privateStorage = this.storageForBucket(record.bucket, 'private');
+      const privateStorage = this.resolveStorageRoute(record.provider, record.bucket);
       const signed = await privateStorage.createPresignedDownload({
         objectKey: record.objectKey,
         expiresInSeconds: this.delivery.signedReadTtlSeconds,

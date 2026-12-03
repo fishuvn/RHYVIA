@@ -34,6 +34,7 @@ DROP FUNCTION IF EXISTS public.get_recent_public_problem_reports(integer);
 DROP FUNCTION IF EXISTS public.get_public_venue_problem_reports(uuid, integer);
 DROP FUNCTION IF EXISTS public.get_public_profiles(uuid[]);
 DROP FUNCTION IF EXISTS public.complete_media_deletion_job(uuid, boolean, text);
+DROP FUNCTION IF EXISTS public.claim_media_deletion_jobs(integer, integer, text, text[]);
 DROP FUNCTION IF EXISTS public.claim_media_deletion_jobs(integer, integer);
 DROP FUNCTION IF EXISTS public.complete_notification_delivery(uuid, text, text, timestamptz, boolean);
 DROP FUNCTION IF EXISTS public.claim_notification_deliveries(integer, integer);

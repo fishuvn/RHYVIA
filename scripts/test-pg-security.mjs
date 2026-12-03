@@ -620,6 +620,78 @@ try {
   assert.equal(Number(anonAfterReapply), 0, 'Forward re-apply of 202612040001 must restore anon=0 on profiles');
   console.log('[pg-security] PASS: Gate E2.1 Shield role-based privacy RLS, public RPCs, and paired down/re-apply verified.');
 
+  // -------------------------------------------------------------------------
+  // 4d. Gate E2.3: Bucket-scoped outbox claiming & paired down/re-apply
+  // -------------------------------------------------------------------------
+  console.log('[pg-security] Testing Gate E2.3 bucket-scoped outbox claiming (R-01)...');
+  psql(`
+    INSERT INTO public.media_deletion_outbox (provider, bucket, object_key, reason, status)
+    VALUES
+      ('cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/11111111-1111-4111-8111-111111111101/src.png', 'user_delete', 'pending'),
+      ('cloudflare_r2', 'rhyvia', 'm/vp/2026/12/11111111-1111-4111-8111-111111111102/src.png', 'user_delete', 'pending'),
+      ('supabase_storage', 'report-media', 'legacy/u1/report.jpg', 'account_delete', 'pending');
+  `);
+
+  // Empty bucket allowlist must fail closed (0 rows)
+  const emptyClaimCount = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT count(*) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[]::text[]);
+    COMMIT;
+  `);
+  assert.equal(Number(emptyClaimCount), 0, 'Empty bucket allowlist must claim 0 outbox rows');
+
+  // Staging worker claims ONLY staging bucket; production & legacy rows remain untouched (attempts=0, status=pending)
+  const stagingClaimJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging', 'rhyvia-media-private-staging']) t;
+    COMMIT;
+  `);
+  const stagingClaimed = JSON.parse(stagingClaimJson);
+  assert.equal(stagingClaimed.length, 1, 'Staging worker must claim exactly 1 staging outbox job');
+  assert.equal(stagingClaimed[0].bucket, 'rhyvia-media-staging');
+
+  const untouchedProdAndLegacy = psql(`
+    SELECT count(*) FROM public.media_deletion_outbox
+     WHERE bucket IN ('rhyvia', 'report-media') AND status = 'pending' AND attempts = 0;
+  `);
+  assert.equal(Number(untouchedProdAndLegacy), 2, 'Production and legacy outbox jobs must remain untouched with attempts=0');
+
+  // Production worker claims ONLY production bucket; legacy supabase_storage row remains untouched
+  const prodClaimJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia', 'rhyvia-media-private']) t;
+    COMMIT;
+  `);
+  const prodClaimed = JSON.parse(prodClaimJson);
+  assert.equal(prodClaimed.length, 1, 'Production worker must claim exactly 1 production outbox job');
+  assert.equal(prodClaimed[0].bucket, 'rhyvia');
+
+  const untouchedLegacy = psql(`
+    SELECT count(*) FROM public.media_deletion_outbox
+     WHERE provider = 'supabase_storage' AND bucket = 'report-media' AND status = 'pending' AND attempts = 0;
+  `);
+  assert.equal(Number(untouchedLegacy), 1, 'Legacy supabase_storage outbox row must never be claimed by R2 workers');
+
+  // Paired Gate E2.3 down-migration + forward re-apply test
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql'), 'utf8'));
+  const downSigExists = psql(`
+    SELECT count(*) FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'claim_media_deletion_jobs' AND p.pronargs = 2;
+  `);
+  assert.equal(Number(downSigExists), 1, 'Paired Gate E2.3 down-migration must restore 2-arg claim_media_deletion_jobs');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql'), 'utf8'));
+  const upSigExists = psql(`
+    SELECT count(*) FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'claim_media_deletion_jobs' AND p.pronargs = 4;
+  `);
+  assert.equal(Number(upSigExists), 1, 'Forward re-apply of 202612040002 must restore 4-arg claim_media_deletion_jobs');
+  console.log('[pg-security] PASS: Gate E2.3 bucket-scoped outbox claiming & paired down/re-apply verified.');
+
   // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
   // and re-applying all migrations + seed restores full schema & RLS cleanly.
   console.log('[pg-security] Testing full supabase/rollback.sql + forward restore...');
