@@ -671,11 +671,22 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(e23).not.toContain('completed_at = now()');
     expect(e23).toMatch(/REVOKE ALL ON FUNCTION public\.complete_media_deletion_job\(uuid,\s*boolean,\s*text\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(e23).toMatch(/GRANT EXECUTE ON FUNCTION public\.complete_media_deletion_job\(uuid,\s*boolean,\s*text\) TO service_role;/i);
-    // NEW-H2: Post-restore ACL re-hardening script revokes anon table SELECT and enforces least-privilege on all 42 definers
+    // NEW-H2 + Gate E2.4.2 M0-DR-B1 & M0-SEC-L1: Post-restore ACL re-hardening script
+    // pins safe search_path (pg_temp last), revokes anon SELECT + anon/auth writes on
+    // venue_revisions, safely skips ONLY exact Supabase platform rls_auto_enable()
+    // event_trigger, and fails closed on unclassified functions (including unexpected event triggers).
     const postRestoreAcls = readSql('supabase/ops/post_restore_reapply_acls.sql');
+    expect(postRestoreAcls).toMatch(/SET search_path = public, extensions, pg_temp;/i);
     expect(postRestoreAcls).toMatch(/REVOKE SELECT ON TABLE public\.problem_reports FROM anon;/i);
     expect(postRestoreAcls).toMatch(/REVOKE SELECT ON TABLE public\.venue_revisions FROM anon;/i);
+    expect(postRestoreAcls).toMatch(
+      /REVOKE INSERT, UPDATE, DELETE ON TABLE public\.venue_revisions FROM anon, authenticated;/i
+    );
+    expect(postRestoreAcls).toContain("v_rec.proname = 'rls_auto_enable'");
+    expect(postRestoreAcls).toContain("v_rec.rettype = 'event_trigger'");
+    expect(postRestoreAcls).toContain("'search_path=pg_catalog'");
     expect(postRestoreAcls).toContain('UNCLASSIFIED_SECURITY_DEFINER');
+    expect(postRestoreAcls).toContain('POST_RESTORE_ACL_VERIFY_FAILED');
     expect(e23Down).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
     expect(e23Down).toContain('OUTBOX_UNSCOPED_CLAIM_DISABLED');
     expect(e23Down).not.toMatch(/FOR UPDATE SKIP LOCKED/i);

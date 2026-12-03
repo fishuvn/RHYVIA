@@ -9,16 +9,17 @@ export interface AccountLifecycleOriginGuardResult {
 
 function normalizeOriginCandidate(raw: string | null | undefined): string {
   const trimmed = (raw ?? '').trim();
-  if (!trimmed) return '';
+  if (!trimmed || trimmed.toLowerCase() === 'null') return '';
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
       return parsed.origin.toLowerCase();
     }
   } catch {
-    // Fall back to trimmed lowercase comparison for non-URL strings
+    // Reject non-URL / opaque values (e.g. literal "null", malformed Origin) so they
+    // cannot short-circuit the Referer fallback check (Gate E2.4.2 / M0-SEC-L2).
   }
-  return trimmed.replace(/\/+$/, '').toLowerCase();
+  return '';
 }
 
 /**
@@ -82,7 +83,12 @@ export interface OwnedMediaRowForDeletion {
 }
 
 export interface IdempotentMediaOutboxDeps {
-  markMediaPendingDelete: (ids: readonly string[]) => Promise<void>;
+  /**
+   * Marks owned media rows as pending_delete/queued while skipping rows already marked
+   * `deletion_status = 'deleted'`. May return the subset of IDs actually updated (via
+   * `.select('id')`) so concurrently deleted rows are never re-queued (Gate E2.4.2 / M0-SEC-L4).
+   */
+  markMediaPendingDelete: (ids: readonly string[]) => Promise<readonly string[] | void>;
   insertOutboxRow: (row: {
     media_object_id: string;
     provider: string;
@@ -99,22 +105,29 @@ export interface IdempotentMediaOutboxDeps {
  * (SQLSTATE 23505 on idx_media_deletion_outbox_active_object) for one already-queued object
  * NEVER aborts queueing the user's remaining R2 objects (Gate E2.3.5 / PRE-M6).
  *
+ * When `markMediaPendingDelete` returns the updated IDs (excluding any rows concurrently
+ * completed as `deletion_status = 'deleted'`), only those rows are enqueued so already-deleted
+ * objects are never regressed or re-queued (Gate E2.4.2 / M0-SEC-L4).
+ *
  * Any non-23505 error fails closed immediately so account deletion stops BEFORE auth.users
  * removal and remains safely retryable.
  */
 export async function enqueueMediaDeletionsIdempotently(
   rows: readonly OwnedMediaRowForDeletion[],
   deps: IdempotentMediaOutboxDeps
-): Promise<{ queuedCount: number; alreadyQueuedCount: number }> {
+): Promise<{ queuedCount: number; alreadyQueuedCount: number; skippedDeletedCount: number }> {
   if (rows.length === 0) {
-    return { queuedCount: 0, alreadyQueuedCount: 0 };
+    return { queuedCount: 0, alreadyQueuedCount: 0, skippedDeletedCount: 0 };
   }
 
-  await deps.markMediaPendingDelete(rows.map((r) => r.id));
+  const updatedIds = await deps.markMediaPendingDelete(rows.map((r) => r.id));
+  const allowedIds = updatedIds === undefined ? null : new Set(updatedIds);
+  const rowsToQueue = allowedIds === null ? rows : rows.filter((r) => allowedIds.has(r.id));
+  const skippedDeletedCount = rows.length - rowsToQueue.length;
 
   let queuedCount = 0;
   let alreadyQueuedCount = 0;
-  for (const r of rows) {
+  for (const r of rowsToQueue) {
     const { error } = await deps.insertOutboxRow({
       media_object_id: r.id,
       provider: r.provider,
@@ -133,7 +146,7 @@ export async function enqueueMediaDeletionsIdempotently(
     queuedCount += 1;
   }
 
-  return { queuedCount, alreadyQueuedCount };
+  return { queuedCount, alreadyQueuedCount, skippedDeletedCount };
 }
 
 export interface AuthenticatedCaller {
