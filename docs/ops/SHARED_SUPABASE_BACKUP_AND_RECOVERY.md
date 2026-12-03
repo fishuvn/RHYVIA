@@ -38,8 +38,12 @@
 - Enforce retention lifecycle rules: **30 days** for daily snapshots, **90 days** for weekly snapshots, and **manual preservation** of pre-migration snapshots until post-migration stability is confirmed.
 
 ### 3.2 Exact Logical Backup Commands
-1. **Schema + Data Dump (Custom Format, Compressed, PG 17 `pg_dump`):**
+Run all commands below from an ephemeral `chmod 700` scratch working directory (`cd "$BACKUP_SCRATCH_DIR"`) with `set -euo pipefail` so `sha256sum` records the bare filename `rhyvia_${TIMESTAMP_UTC}.dump` (with no leading directory prefix) and any failure stops before deleting plaintext files:
+
+1. **Set UTC Timestamp & Dump Schema + Data (Custom Format, Compressed, PG 17 `pg_dump`):**
    ```bash
+   set -euo pipefail
+   export TIMESTAMP_UTC="$(date -u +%Y%m%dT%H%M%SZ)"
    pg_dump \
      --format=custom \
      --compress=6 \
@@ -67,7 +71,9 @@
    pg_restore --list "rhyvia_${TIMESTAMP_UTC}.dump" > "rhyvia_${TIMESTAMP_UTC}.toc"
    sha256sum "rhyvia_${TIMESTAMP_UTC}.dump" > "rhyvia_${TIMESTAMP_UTC}.sha256"
    age -r "$RHYVIA_BACKUP_AGE_RECIPIENT" -o "rhyvia_${TIMESTAMP_UTC}.dump.age" "rhyvia_${TIMESTAMP_UTC}.dump"
-   rm -f "rhyvia_${TIMESTAMP_UTC}.dump"
+   sha256sum "rhyvia_${TIMESTAMP_UTC}_migrations.dump" > "rhyvia_${TIMESTAMP_UTC}_migrations.sha256"
+   age -r "$RHYVIA_BACKUP_AGE_RECIPIENT" -o "rhyvia_${TIMESTAMP_UTC}_migrations.dump.age" "rhyvia_${TIMESTAMP_UTC}_migrations.dump"
+   rm -f "rhyvia_${TIMESTAMP_UTC}.dump" "rhyvia_${TIMESTAMP_UTC}_migrations.dump"
    ```
 
 ---
@@ -103,21 +109,23 @@
 
 Verify every backup artifact against a **local disposable PostgreSQL 17 / PostGIS 3.5 container** — **never** run drills against `dfngybicrsbgbdwcefin`:
 
-### 5.1 Preparation: Internal Roles & Extensions
+### 5.1 Preparation: Decryption, Checksum Verification, Internal Roles & Extensions
 
-1. Start an ephemeral PG 17 container (`postgis/postgis:17-3.5-alpine`) and create a **clean target database** (never use the default `postgres` database of the PostGIS image, which pre-installs `postgis` into `public` instead of `extensions`):
-   ```sql
-   CREATE DATABASE restore_verify;
-   ```
-2. Decrypt `.dump.age` into an ephemeral `chmod 700` scratch directory and **verify SHA-256 checksum BEFORE touching Postgres** (abort immediately on any mismatch). The decrypted filename MUST match the filename recorded in the checksum manifest. Set `BACKUP_ID` to the exact timestamp identifier used when creating the archive, and run both commands from the same scratch directory:
+1. **BEFORE touching Postgres**, download `"rhyvia_${BACKUP_ID}.dump.age"` and `"rhyvia_${BACKUP_ID}.sha256"` into an ephemeral `chmod 700` scratch directory, decrypt, and **verify the SHA-256 checksum** (abort immediately on any mismatch). The decrypted filename MUST match the bare filename recorded in the checksum manifest. Set `BACKUP_ID` to the exact `TIMESTAMP_UTC` (`YYYYMMDDTHHMMSSZ`) used when creating the archive, and run both commands from the same scratch directory with `set -euo pipefail`:
    ```bash
+   set -euo pipefail
    export BACKUP_ID="YYYYMMDDTHHMMSSZ"
+   export REPO_ROOT="/path/to/RHYVIA"
    age -d -i "$OFFLINE_AGE_PRIVATE_KEY" \
      -o "rhyvia_${BACKUP_ID}.dump" \
      "rhyvia_${BACKUP_ID}.dump.age"
    sha256sum -c "rhyvia_${BACKUP_ID}.sha256"
    ```
    The manifest generated in §3.2 records `rhyvia_${TIMESTAMP_UTC}.dump`; use that same timestamp as `BACKUP_ID`. Do not rename the decrypted dump between decryption and checksum verification. Stop immediately if `sha256sum -c` exits non-zero; do not prepare or restore the database.
+2. Only **after** `sha256sum -c` exits `0`, start an ephemeral PG 17 container (`postgis/postgis:17-3.5-alpine`) and create a **clean target database** (never use the default `postgres` database of the PostGIS image, which pre-installs `postgis` into `public` instead of `extensions`):
+   ```sql
+   CREATE DATABASE restore_verify;
+   ```
 3. Prepare internal Supabase roles (on a disposable target):
    ```sql
    DO $$
@@ -150,21 +158,22 @@ Verify every backup artifact against a **local disposable PostgreSQL 17 / PostGI
 
 ### 5.2 Exact Restore & Mandatory ACL Repair Invocation
 
-Filter `SCHEMA - public` from the TOC list (and `SCHEMA - (auth|storage)` if targeting an existing hosted Supabase instance where those schemas already exist), restore with `--exit-on-error`, and **immediately** run `post_restore_reapply_acls.sql`:
+From the same `chmod 700` scratch directory (keeping `BACKUP_ID` and `REPO_ROOT` set from §5.1), filter `SCHEMA - public` from the TOC list (and `SCHEMA - (auth|storage)` if targeting an existing hosted Supabase instance where those schemas already exist), restore with `--exit-on-error`, and **immediately** run `post_restore_reapply_acls.sql`:
 
 ```bash
-pg_restore --list rhyvia_restore.dump \
+set -euo pipefail
+pg_restore --list "rhyvia_${BACKUP_ID}.dump" \
   | grep -vE '^[0-9]+; [0-9]+ [0-9]+ SCHEMA - public ' \
-  > rhyvia_restore.list
+  > "rhyvia_${BACKUP_ID}.restore.list"
 
 pg_restore \
   --no-owner \
   --exit-on-error \
-  -L rhyvia_restore.list \
+  -L "rhyvia_${BACKUP_ID}.restore.list" \
   --dbname="$TARGET_DB_URL" \
-  rhyvia_restore.dump
+  "rhyvia_${BACKUP_ID}.dump"
 
-psql -v ON_ERROR_STOP=1 "$TARGET_DB_URL" -f supabase/ops/post_restore_reapply_acls.sql
+psql -v ON_ERROR_STOP=1 "$TARGET_DB_URL" -f "$REPO_ROOT/supabase/ops/post_restore_reapply_acls.sql"
 ```
 
 ### 5.3 Mandatory Post-Restore Verification (Fail-Closed)
@@ -181,7 +190,7 @@ Never declare a restored database healthy until **every** check below passes:
    - All `42/42` RHYVIA-owned `SECURITY DEFINER` RPCs retain pinned `search_path = public, extensions, pg_temp`, `has_function_privilege('public', p.oid, 'EXECUTE') = false`, `service_role` `EXECUTE = true`, `anon`/`authenticated` `EXECUTE = false` on all 17 service-only RPCs, and `anon` `EXECUTE = false` on all 18 auth/mod-only RPCs.
    - Supabase's platform-managed event-trigger function `public.rls_auto_enable()` (`RETURNS event_trigger`, `SET search_path = pg_catalog`) remains untouched (`M0-DR-B1`), and `0` unclassified `SECURITY DEFINER` functions exist.
 5. **PostgREST Role Matrix:** Verify `anon`, `user_a`, `user_b`, `moderator`, `admin`, `banned_user`, and `banned_mod` privacy/authorization boundaries before reopening traffic.
-6. **Cleanup:** Securely delete decrypted `.dump` / `.list` scratch files and destroy any ephemeral containers (`docker rm -f`).
+6. **Cleanup:** Securely delete decrypted `"rhyvia_${BACKUP_ID}.dump"` / `"rhyvia_${BACKUP_ID}.restore.list"` scratch files and destroy any ephemeral containers (`docker rm -f`).
 
 ---
 
