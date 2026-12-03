@@ -182,11 +182,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
           const result = await enqueueMediaDeletionsIdempotently(rows, {
             markMediaPendingDelete: async (ids) => {
-              const { error: markErr } = await adminClient
+              const { data: markedRows, error: markErr } = await adminClient
                 .from('media_objects')
                 .update({ status: 'pending_delete', deletion_status: 'queued' })
-                .in('id', [...ids]);
+                .in('id', [...ids])
+                .neq('deletion_status', 'deleted')
+                .select('id');
               if (markErr) throw markErr;
+              return ((markedRows ?? []) as Array<{ id: string }>).map((row) => row.id);
             },
             insertOutboxRow: async (row) => {
               const { error } = await adminClient.from('media_deletion_outbox').insert(row);

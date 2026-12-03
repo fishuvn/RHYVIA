@@ -1496,7 +1496,7 @@ describe('Gate E2.3.5 — E2.3.4 Independent Review Remediation Regression Tests
     });
     expect(markedIds).toEqual(['m1', 'm2', 'm3']);
     expect(insertedKeys).toEqual(['m/rm/2/src.png', 'm/av/3/src.png']);
-    expect(partialRes).toEqual({ queuedCount: 2, alreadyQueuedCount: 1 });
+    expect(partialRes).toEqual({ queuedCount: 2, alreadyQueuedCount: 1, skippedDeletedCount: 0 });
 
     // 2. Real DB/transaction failure (non-23505) on m2 MUST throw and abort executeAccountDeletion BEFORE deleteAuthUser
     const deleteAuthUser = vi.fn();
@@ -1686,5 +1686,329 @@ describe('Gate E2.3.5 — E2.3.4 Independent Review Remediation Regression Tests
       code: 'PRODUCTION_BUCKET_COLLISION',
       retryable: false,
     });
+  });
+});
+
+describe('Gate E2.4.2 — M0-SEC-L2 & M0-SEC-L4 Remediation Regression Tests', () => {
+  it('M0-SEC-L2: Origin: null and invalid Origin headers fall back to Referer without weakening staging restrictions', () => {
+    const blockedOriginsRaw = 'https://rhyvia-staging.vercel.app';
+    const allowedTestUserIdsRaw = 'test-user-allow-1';
+
+    // 1. Literal "null" Origin (case-insensitive / padded) MUST fall back to Referer and block staging
+    for (const opaqueOrigin of ['null', 'NULL', '  null  ']) {
+      const res = evaluateAccountLifecycleOriginGuard({
+        origin: opaqueOrigin,
+        referer: 'https://rhyvia-staging.vercel.app/profile/settings?tab=danger',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      });
+      expect(res.allowed).toBe(false);
+      expect(res.code).toBe('STAGING_ACCOUNT_ACTION_BLOCKED');
+
+      // Allowlisted staging test UUID still permitted
+      expect(
+        evaluateAccountLifecycleOriginGuard({
+          origin: opaqueOrigin,
+          referer: 'https://rhyvia-staging.vercel.app/profile',
+          userId: 'test-user-allow-1',
+          blockedOriginsRaw,
+          allowedTestUserIdsRaw,
+        }).allowed
+      ).toBe(true);
+    }
+
+    // 2. Literal "null" Origin with valid production Referer, absent Referer, or invalid Referer -> allowed
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: 'null',
+        referer: 'https://rhyvia.app/profile',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(true);
+
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: 'null',
+        referer: null,
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(true);
+
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: 'null',
+        referer: 'not-a-valid-url',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(true);
+
+    // 3. Invalid / non-HTTP(S) Origin MUST NOT shadow a staging Referer
+    for (const badOrigin of ['not-a-url', 'javascript:alert(1)', 'file:///etc/passwd', 'ftp://rhyvia.app']) {
+      const res = evaluateAccountLifecycleOriginGuard({
+        origin: badOrigin,
+        referer: 'https://rhyvia-staging.vercel.app:443/account',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      });
+      expect(res.allowed).toBe(false);
+      expect(res.code).toBe('STAGING_ACCOUNT_ACTION_BLOCKED');
+    }
+
+    // 4. Absent Origin + valid staging Referer -> blocked; absent Origin + valid prod Referer -> allowed; both absent -> allowed
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: undefined,
+        referer: 'https://rhyvia-staging.vercel.app/profile',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(false);
+
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: null,
+        referer: 'https://rhyvia.app/profile',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(true);
+
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: null,
+        referer: null,
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(true);
+
+    // 5. Invalid Origin + invalid Referer -> allowed (no staging origin)
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: 'not-a-url',
+        referer: 'also-not-a-url',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(true);
+
+    // 6. Valid Origin takes precedence over Referer (staging Origin blocked even with prod/invalid Referer; prod Origin allowed)
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: 'https://rhyvia-staging.vercel.app',
+        referer: 'https://rhyvia.app/profile',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(false);
+
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: 'https://rhyvia-staging.vercel.app',
+        referer: 'not-a-url',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(false);
+
+    expect(
+      evaluateAccountLifecycleOriginGuard({
+        origin: 'https://rhyvia.app',
+        referer: 'https://rhyvia-staging.vercel.app/profile',
+        userId: 'real-prod-user',
+        blockedOriginsRaw,
+        allowedTestUserIdsRaw,
+      }).allowed
+    ).toBe(true);
+  });
+
+  it('M0-SEC-L4: account-delete guards markMediaPendingDelete with .neq(deletion_status, deleted) and handles already-deleted, pending, failed, and concurrent cleanup races', async () => {
+    // 1. Static source verification on supabase/functions/account-delete/index.ts
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../supabase/functions/account-delete/index.ts'),
+      'utf8'
+    );
+    const markBlockMatch = src.match(/markMediaPendingDelete:\s*async\s*\(ids\)\s*=>\s*\{[\s\S]*?\},/);
+    expect(markBlockMatch, 'markMediaPendingDelete block must exist in account-delete/index.ts').toBeTruthy();
+    const markBlock = markBlockMatch![0];
+    expect(markBlock).toContain(".update({ status: 'pending_delete', deletion_status: 'queued' })");
+    expect(markBlock).toContain(".in('id', [...ids])");
+    expect(markBlock).toContain(".neq('deletion_status', 'deleted')");
+    expect(markBlock).toContain(".select('id')");
+
+    // 2. Stateful in-memory simulation mirroring exact DB semantics:
+    //    - m-already-deleted: already deletion_status='deleted' before SELECT (excluded upfront)
+    //    - m-concurrent-deleted: active at SELECT, concurrently marked 'deleted' before UPDATE
+    //    - m-pending: already 'queued' with active outbox row (23505 on insert)
+    //    - m-failed: previously 'failed' (dead_lettered) -> must be re-queued cleanly on retry
+    //    - m-active: normal active media -> must be marked pending_delete/queued and enqueued
+    type MediaRowState = {
+      id: string;
+      provider: string;
+      bucket: string;
+      object_key: string;
+      status: string;
+      deletion_status: 'active' | 'queued' | 'failed' | 'deleted';
+    };
+    const dbMedia = new Map<string, MediaRowState>([
+      [
+        'm-already-deleted',
+        {
+          id: 'm-already-deleted',
+          provider: 'cloudflare_r2',
+          bucket: 'rhyvia',
+          object_key: 'm/av/1/already.png',
+          status: 'deleted',
+          deletion_status: 'deleted',
+        },
+      ],
+      [
+        'm-concurrent-deleted',
+        {
+          id: 'm-concurrent-deleted',
+          provider: 'cloudflare_r2',
+          bucket: 'rhyvia',
+          object_key: 'm/vp/2/raced.png',
+          status: 'pending_delete',
+          deletion_status: 'queued',
+        },
+      ],
+      [
+        'm-pending',
+        {
+          id: 'm-pending',
+          provider: 'cloudflare_r2',
+          bucket: 'rhyvia-media-private',
+          object_key: 'm/rm/3/pending.png',
+          status: 'pending_delete',
+          deletion_status: 'queued',
+        },
+      ],
+      [
+        'm-failed',
+        {
+          id: 'm-failed',
+          provider: 'cloudflare_r2',
+          bucket: 'rhyvia',
+          object_key: 'm/vp/4/failed.png',
+          status: 'pending_delete',
+          deletion_status: 'failed',
+        },
+      ],
+      [
+        'm-active',
+        {
+          id: 'm-active',
+          provider: 'cloudflare_r2',
+          bucket: 'rhyvia',
+          object_key: 'm/vp/5/active.png',
+          status: 'ready',
+          deletion_status: 'active',
+        },
+      ],
+    ]);
+    const activeOutboxMediaIds = new Set<string>(['m-pending']);
+    const insertedOutboxIds: string[] = [];
+
+    // Initial SELECT mirrors `.neq('deletion_status', 'deleted')`
+    const selected = [...dbMedia.values()].filter((r) => r.deletion_status !== 'deleted');
+    expect(selected.map((r) => r.id)).not.toContain('m-already-deleted');
+
+    // Simulate concurrent outbox worker completing `m-concurrent-deleted` BEFORE markMediaPendingDelete runs
+    const raced = dbMedia.get('m-concurrent-deleted')!;
+    raced.status = 'deleted';
+    raced.deletion_status = 'deleted';
+
+    const raceRes = await enqueueMediaDeletionsIdempotently(selected, {
+      markMediaPendingDelete: async (ids) => {
+        const updated: string[] = [];
+        for (const id of ids) {
+          const row = dbMedia.get(id);
+          if (row && row.deletion_status !== 'deleted') {
+            row.status = 'pending_delete';
+            row.deletion_status = 'queued';
+            updated.push(id);
+          }
+        }
+        return updated;
+      },
+      insertOutboxRow: async (row) => {
+        if (activeOutboxMediaIds.has(row.media_object_id)) {
+          return { error: { code: '23505', message: 'duplicate active outbox job' } };
+        }
+        activeOutboxMediaIds.add(row.media_object_id);
+        insertedOutboxIds.push(row.media_object_id);
+        return { error: null };
+      },
+    });
+
+    // Verify race safety & idempotency
+    expect(raceRes).toEqual({
+      queuedCount: 2, // m-failed + m-active
+      alreadyQueuedCount: 1, // m-pending (23505)
+      skippedDeletedCount: 1, // m-concurrent-deleted
+    });
+    expect(insertedOutboxIds).toEqual(['m-failed', 'm-active']);
+    expect(dbMedia.get('m-already-deleted')?.deletion_status).toBe('deleted');
+    expect(dbMedia.get('m-concurrent-deleted')?.deletion_status).toBe('deleted');
+    expect(dbMedia.get('m-concurrent-deleted')?.status).toBe('deleted');
+    expect(dbMedia.get('m-failed')?.deletion_status).toBe('queued');
+    expect(dbMedia.get('m-active')?.deletion_status).toBe('queued');
+
+    // 3. Re-running account-delete enqueue (retry) is completely idempotent (0 newly queued, 3 alreadyQueued, 0 skipped)
+    const retrySelected = [...dbMedia.values()].filter((r) => r.deletion_status !== 'deleted');
+    const retryRes = await enqueueMediaDeletionsIdempotently(retrySelected, {
+      markMediaPendingDelete: async (ids) =>
+        ids.filter((id) => dbMedia.get(id)?.deletion_status !== 'deleted'),
+      insertOutboxRow: async (row) =>
+        activeOutboxMediaIds.has(row.media_object_id)
+          ? { error: { code: '23505', message: 'duplicate active outbox job' } }
+          : { error: null },
+    });
+    expect(retryRes).toEqual({ queuedCount: 0, alreadyQueuedCount: 3, skippedDeletedCount: 0 });
+
+    // 4. All rows concurrently deleted before markMediaPendingDelete -> zero outbox inserts, executeAccountDeletion succeeds cleanly
+    const insertSpy = vi.fn();
+    const deleteAuthUser = vi.fn().mockResolvedValue({ deleted: true, alreadyGone: false });
+    const allDeletedOutcome = await executeAccountDeletion(
+      {
+        getProfileRole: vi.fn().mockResolvedValue({ role: 'user', is_banned: false }),
+        countOtherActiveAdmins: vi.fn().mockResolvedValue(1),
+        listUserStoragePaths: vi.fn().mockResolvedValue([]),
+        removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
+        enqueueOwnedMediaDeletions: async () => {
+          const res = await enqueueMediaDeletionsIdempotently(
+            [{ id: 'm-gone', provider: 'cloudflare_r2', bucket: 'rhyvia', object_key: 'm/av/9/gone.png' }],
+            {
+              markMediaPendingDelete: async () => [],
+              insertOutboxRow: insertSpy,
+            }
+          );
+          expect(res).toEqual({ queuedCount: 0, alreadyQueuedCount: 0, skippedDeletedCount: 1 });
+          return { queuedCount: res.queuedCount + res.alreadyQueuedCount };
+        },
+        deleteUserPushTokens: vi.fn().mockResolvedValue(undefined),
+        deleteAuthUser,
+      },
+      { id: USER_A.id, email: 'a@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+    expect(allDeletedOutcome.ok).toBe(true);
+    expect(insertSpy).not.toHaveBeenCalled();
+    expect(deleteAuthUser).toHaveBeenCalledTimes(1);
   });
 });

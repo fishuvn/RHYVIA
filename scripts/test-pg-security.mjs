@@ -830,10 +830,12 @@ try {
   console.log('[pg-security] PASS: Gate E2.3.1 / E2.3.5 fail-closed outbox claiming, completion guards, invalid-scope rejections & paused rollback verified.');
 
   // -------------------------------------------------------------------------
-  // 4e. Gate E2.3.5 NEW-H2: Disposable Supabase-compatible pg_dump -> pg_restore
-  //     onto target WITH pre-existing ALTER DEFAULT PRIVILEGES + post_restore_reapply_acls.sql
+  // 4e. Gate E2.3.5 NEW-H2 + Gate E2.4.2 M0-DR-B1 & M0-SEC-L1:
+  //     Disposable Supabase-compatible pg_dump -> pg_restore onto target WITH
+  //     pre-existing ALTER DEFAULT PRIVILEGES + simulated platform public.rls_auto_enable()
+  //     + post_restore_reapply_acls.sql
   // -------------------------------------------------------------------------
-  console.log('[pg-security] Testing Gate E2.3.5 NEW-H2 backup/restore ACL preservation on Supabase-default-privileges target...');
+  console.log('[pg-security] Testing Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 backup/restore ACL preservation on Supabase-default-privileges target...');
   psql(`
     DO $$
     BEGIN
@@ -857,6 +859,18 @@ try {
       GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role;
     ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
       GRANT EXECUTE ON FUNCTIONS TO postgres, anon, authenticated, service_role;
+    -- Exact Supabase PG17 platform-managed event-trigger function observed on dfngybicrsbgbdwcefin (M0-DR-B1)
+    CREATE FUNCTION public.rls_auto_enable()
+    RETURNS event_trigger
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+    BEGIN
+      -- Platform no-op stub for disposable restore verification
+      RETURN;
+    END;
+    $$;
     CREATE TABLE auth.users (
       id uuid PRIMARY KEY,
       email text,
@@ -896,6 +910,41 @@ try {
     psql(fs.readFileSync(path.join(migDir, file), 'utf8'), { db: 'source_sb' });
   }
   psql(fs.readFileSync(path.join(ROOT, 'supabase/seed.sql'), 'utf8'), { db: 'source_sb' });
+
+  // Pre-restore sanity on source_sb: verify intended live security posture before dump
+  const preRestoreTablePrivs = JSON.parse(
+    psql(
+      `
+      SELECT json_build_object(
+        'anon_pr_sel', has_table_privilege('anon', 'public.problem_reports', 'SELECT'),
+        'anon_vr_sel', has_table_privilege('anon', 'public.venue_revisions', 'SELECT'),
+        'anon_vr_ins', has_table_privilege('anon', 'public.venue_revisions', 'INSERT'),
+        'anon_vr_upd', has_table_privilege('anon', 'public.venue_revisions', 'UPDATE'),
+        'anon_vr_del', has_table_privilege('anon', 'public.venue_revisions', 'DELETE'),
+        'auth_vr_sel', has_table_privilege('authenticated', 'public.venue_revisions', 'SELECT'),
+        'auth_vr_ins', has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT'),
+        'auth_vr_upd', has_table_privilege('authenticated', 'public.venue_revisions', 'UPDATE'),
+        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE')
+      );
+      `,
+      { db: 'source_sb' }
+    )
+  );
+  assert.deepEqual(
+    preRestoreTablePrivs,
+    {
+      anon_pr_sel: false,
+      anon_vr_sel: false,
+      anon_vr_ins: false,
+      anon_vr_upd: false,
+      anon_vr_del: false,
+      auth_vr_sel: true,
+      auth_vr_ins: false,
+      auth_vr_upd: false,
+      auth_vr_del: false,
+    },
+    'M0-SEC-L1 pre-restore sanity: source_sb table privileges must match live posture'
+  );
 
   docker([
     'exec',
@@ -947,33 +996,105 @@ try {
     `SELECT has_table_privilege('anon', 'public.problem_reports', 'SELECT');`,
     { db: 'restore_verify' }
   );
+  const preHardeningAuthVrIns = psql(
+    `SELECT has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT');`,
+    { db: 'restore_verify' }
+  );
   assert.equal(
     preHardeningAnonReports,
     't',
     'NEW-H2 sanity: target ALTER DEFAULT PRIVILEGES must have been active during pg_restore'
   );
+  assert.equal(
+    preHardeningAuthVrIns,
+    't',
+    'M0-SEC-L1 sanity: pg_restore onto Supabase ALTER DEFAULT PRIVILEGES must have re-granted venue_revisions INSERT'
+  );
 
-  // Apply mandatory post-restore ACL re-hardening script and assert ALL effective privileges!
-  psql(fs.readFileSync(path.join(ROOT, 'supabase/ops/post_restore_reapply_acls.sql'), 'utf8'), {
-    db: 'restore_verify',
-  });
+  const postRestoreSql = fs.readFileSync(path.join(ROOT, 'supabase/ops/post_restore_reapply_acls.sql'), 'utf8');
 
-  const restoredAnonReports = psql(
-    `SELECT has_table_privilege('anon', 'public.problem_reports', 'SELECT');`,
+  // M0-DR-B1 negative test 1: unexpected event_trigger SECURITY DEFINER must NOT be broadly excluded
+  // and must roll back atomically (zero partial ACL repair).
+  psql(
+    `
+    CREATE FUNCTION public.rogue_event_trigger()
+    RETURNS event_trigger
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$ BEGIN RETURN; END; $$;
+    `,
     { db: 'restore_verify' }
   );
-  const restoredAnonRevs = psql(
-    `SELECT has_table_privilege('anon', 'public.venue_revisions', 'SELECT');`,
+  const rogueEventErr = psql(postRestoreSql, { db: 'restore_verify', expectFail: true });
+  assert.match(
+    rogueEventErr,
+    /UNCLASSIFIED_SECURITY_DEFINER/,
+    'M0-DR-B1: unexpected event_trigger SECURITY DEFINER must fail closed'
+  );
+  assert.equal(
+    psql(`SELECT has_table_privilege('anon', 'public.problem_reports', 'SELECT');`, { db: 'restore_verify' }),
+    't',
+    'M0-DR-B1 atomicity: failed run must roll back without partially mutating table ACLs'
+  );
+  psql(`DROP FUNCTION public.rogue_event_trigger();`, { db: 'restore_verify' });
+
+  // M0-DR-B1 negative test 2: spoofed rls_auto_enable overload with args / non-event_trigger return type fails closed
+  psql(
+    `
+    CREATE FUNCTION public.rls_auto_enable(p_arg text)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$ BEGIN RETURN; END; $$;
+    `,
     { db: 'restore_verify' }
   );
-  assert.equal(restoredAnonReports, 'f', 'NEW-H2: restored anon must NOT have SELECT on public.problem_reports');
-  assert.equal(restoredAnonRevs, 'f', 'NEW-H2: restored anon must NOT have SELECT on public.venue_revisions');
+  const spoofedErr = psql(postRestoreSql, { db: 'restore_verify', expectFail: true });
+  assert.match(
+    spoofedErr,
+    /UNCLASSIFIED_SECURITY_DEFINER/,
+    'M0-DR-B1: spoofed rls_auto_enable overload must fail closed'
+  );
+  psql(`DROP FUNCTION public.rls_auto_enable(text);`, { db: 'restore_verify' });
+
+  // M0-SEC-L1 repair test: temporarily strip search_path on a RHYVIA definer and confirm script re-pins pg_temp last
+  psql(`ALTER FUNCTION public.get_public_profiles(uuid[]) RESET search_path;`, { db: 'restore_verify' });
+
+  // Apply mandatory post-restore ACL re-hardening script WITH live public.rls_auto_enable() present!
+  psql(postRestoreSql, { db: 'restore_verify' });
+
+  const postRestoreTablePrivs = JSON.parse(
+    psql(
+      `
+      SELECT json_build_object(
+        'anon_pr_sel', has_table_privilege('anon', 'public.problem_reports', 'SELECT'),
+        'anon_vr_sel', has_table_privilege('anon', 'public.venue_revisions', 'SELECT'),
+        'anon_vr_ins', has_table_privilege('anon', 'public.venue_revisions', 'INSERT'),
+        'anon_vr_upd', has_table_privilege('anon', 'public.venue_revisions', 'UPDATE'),
+        'anon_vr_del', has_table_privilege('anon', 'public.venue_revisions', 'DELETE'),
+        'auth_vr_sel', has_table_privilege('authenticated', 'public.venue_revisions', 'SELECT'),
+        'auth_vr_ins', has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT'),
+        'auth_vr_upd', has_table_privilege('authenticated', 'public.venue_revisions', 'UPDATE'),
+        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE')
+      );
+      `,
+      { db: 'restore_verify' }
+    )
+  );
+  assert.deepEqual(
+    postRestoreTablePrivs,
+    preRestoreTablePrivs,
+    'M0-SEC-L1: restored table privileges must match pre-restore live security posture (zero anon/auth writes on venue_revisions)'
+  );
 
   const restoredDefiners = JSON.parse(
     psql(
       `
       SELECT json_agg(json_build_object(
         'name', p.proname,
+        'rettype', pg_catalog.format_type(p.prorettype, NULL),
         'config', p.proconfig,
         'pub', has_function_privilege('public', p.oid, 'EXECUTE'),
         'anon', has_function_privilege('anon', p.oid, 'EXECUTE'),
@@ -987,10 +1108,28 @@ try {
       { db: 'restore_verify' }
     )
   );
-  assert.equal(restoredDefiners.length, expectedClassified.size, `NEW-H2: expected ${expectedClassified.size} restored SECURITY DEFINER RPCs`);
-  for (const fn of restoredDefiners) {
+  const restoredPlatformAuto = restoredDefiners.find((fn) => fn.name === 'rls_auto_enable');
+  assert.ok(restoredPlatformAuto, 'M0-DR-B1: platform public.rls_auto_enable() must remain present after restore');
+  assert.equal(restoredPlatformAuto.rettype, 'event_trigger', 'M0-DR-B1: rls_auto_enable() return type preserved');
+  assert.equal(restoredPlatformAuto.pub, true, 'M0-DR-B1: platform rls_auto_enable() privileges must NOT be revoked');
+  assert.ok(
+    Array.isArray(restoredPlatformAuto.config) && restoredPlatformAuto.config.includes('search_path=pg_catalog'),
+    'M0-DR-B1: platform rls_auto_enable() search_path=pg_catalog must remain untouched'
+  );
+
+  const restoredRhyviaDefiners = restoredDefiners.filter((fn) => fn.name !== 'rls_auto_enable');
+  assert.equal(
+    restoredRhyviaDefiners.length,
+    expectedClassified.size,
+    `NEW-H2: expected ${expectedClassified.size} restored RHYVIA SECURITY DEFINER RPCs`
+  );
+  for (const fn of restoredRhyviaDefiners) {
     assert.equal(fn.pub, false, `NEW-H2: restored ${fn.name} leaked PUBLIC EXECUTE`);
     assert.equal(fn.svc, true, `NEW-H2: restored ${fn.name} missing service_role EXECUTE`);
+    assert.ok(
+      Array.isArray(fn.config) && fn.config.includes('search_path=public, extensions, pg_temp'),
+      `M0-SEC-L1: restored ${fn.name} must pin search_path=public, extensions, pg_temp (got ${JSON.stringify(fn.config)})`
+    );
     if (serviceOnly.has(fn.name)) {
       assert.equal(fn.anon, false, `NEW-H2: restored service-only ${fn.name} leaked anon EXECUTE`);
       assert.equal(fn.auth, false, `NEW-H2: restored service-only ${fn.name} leaked authenticated EXECUTE`);
@@ -1008,7 +1147,7 @@ try {
   );
   assert.equal(Number(restoredRlsOffAfterDump), 0, 'NEW-H2: all 24 restored tables must retain RLS enabled');
   psql('DROP DATABASE restore_verify; DROP DATABASE source_sb;');
-  console.log('[pg-security] PASS: Gate E2.3.5 NEW-H2 disposable Supabase-default-privileges pg_dump/pg_restore + post_restore_reapply_acls.sql verified (42/42 definers + anon table revocations + 24/24 RLS).');
+  console.log('[pg-security] PASS: Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 disposable Supabase-default-privileges pg_dump/pg_restore + post_restore_reapply_acls.sql verified (42/42 RHYVIA definers + untouched rls_auto_enable + venue_revisions write revocations + 24/24 RLS).');
 
   // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
   // and re-applying all migrations + seed restores full schema & RLS cleanly.
