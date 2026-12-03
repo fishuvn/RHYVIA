@@ -267,7 +267,7 @@ describe('Gate E1 Backend Security & Governance Remediations', () => {
       } as unknown as MediaRepository;
 
       const signedProvider = {
-        name: 'cloudflare_r2',
+        providerName: 'cloudflare_r2',
         bucket: 'rhyvia-media-private-staging',
         createPresignedDownload: async () => ({
           url: 'https://r2.example/signed-private',

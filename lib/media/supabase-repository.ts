@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { AuthGuardProfile } from '@/lib/errors';
 import { getPublicEnv } from '@/lib/env';
 import { validateCloudflareR2Config } from '@/lib/media/config';
+import { MediaProviderError } from '@/lib/media/provider';
 import { CloudflareR2Provider } from '@/lib/media/r2-provider';
 import { MediaService, type MediaRepository, type MediaUsageQuotaSnapshot } from '@/lib/media/service';
 import type {
@@ -12,9 +13,11 @@ import type {
   MediaObjectRecord,
   MediaProviderName,
   MediaPurpose,
+  MediaStorageScope,
   MediaVariantMap,
   MediaVisibility,
 } from '@/lib/media/types';
+import { assertBucketsSafeForRuntime } from '@/lib/security/runtime-env';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 
 interface MediaObjectRow {
@@ -368,12 +371,67 @@ export class SupabaseMediaRepository implements MediaRepository {
     }
   }
 
-  async claimDeletionJobs(limit: number, leaseSeconds: number): Promise<MediaDeletionOutboxRecord[]> {
-    const { data, error } = await this.admin.rpc('claim_media_deletion_jobs', {
+  async claimDeletionJobs(
+    limit: number,
+    leaseSeconds: number,
+    scope: MediaStorageScope
+  ): Promise<MediaDeletionOutboxRecord[]> {
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!cleanProvider || cleanBuckets.length === 0) {
+      throw new MediaProviderError(
+        'UNKNOWN_BUCKET',
+        'OUTBOX_SCOPE_REQUIRED: claimDeletionJobs requires an explicit provider and at least one bucket.',
+        { retryable: false, httpStatus: 400 }
+      );
+    }
+
+    const params = {
       p_limit: limit,
       p_lease_seconds: leaseSeconds,
-    });
-    if (error || !Array.isArray(data)) return [];
+      p_provider: cleanProvider,
+      p_allowed_buckets: cleanBuckets,
+    };
+
+    const { data, error } = await this.admin.rpc('claim_media_deletion_jobs', params);
+    if (error) {
+      // Fail closed if shared DB has not yet applied 202612040002 bucket-scoping RPC signature.
+      // Never silently fall back to unscoped claiming across shared staging/production buckets.
+      if (error.code === 'PGRST202' || error.code === '42883') {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          'OUTBOX_BUCKET_SCOPING_MIGRATION_REQUIRED: Apply migration 202612040002_gate_e2_3_outbox_bucket_scoping.sql before running scoped outbox-drain.',
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      if (error.code === '55000') {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          `Outbox claiming is paused or misconfigured: ${error.message}`,
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      if (error.code === '22023') {
+        throw new MediaProviderError(
+          'UNKNOWN_BUCKET',
+          `Rejected outbox claim scope: ${error.message}`,
+          { retryable: false, httpStatus: 400 }
+        );
+      }
+      if (error.code === '42501') {
+        throw new MediaProviderError(
+          'AUTH_ERROR',
+          `Outbox claim forbidden by database role guard: ${error.message}`,
+          { retryable: false, httpStatus: 403 }
+        );
+      }
+      throw new MediaProviderError(
+        'PROVIDER_ERROR',
+        `Failed to claim media deletion jobs: ${error.message}`,
+        { retryable: true, httpStatus: 503 }
+      );
+    }
+    if (!Array.isArray(data)) return [];
     return (data as OutboxRow[]).map(mapOutboxRow);
   }
 
@@ -388,18 +446,88 @@ export class SupabaseMediaRepository implements MediaRepository {
       p_error_code: errorCode ?? null,
     });
     if (error) {
-      throw new Error(`Failed to complete media deletion job: ${error.message}`);
+      if (error.code === 'PGRST202' || error.code === '42883') {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          `Outbox completion RPC missing or incompatible: ${error.message}`,
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      if (error.code === '42501') {
+        throw new MediaProviderError(
+          'AUTH_ERROR',
+          `Outbox completion forbidden by database role guard: ${error.message}`,
+          { retryable: false, httpStatus: 403 }
+        );
+      }
+      if (error.code === 'P0002') {
+        throw new MediaProviderError(
+          'NOT_FOUND',
+          `Outbox job was not found during completion: ${error.message}`,
+          { retryable: false, httpStatus: 404 }
+        );
+      }
+      if (error.code === '22023') {
+        throw new MediaProviderError(
+          'UNKNOWN_BUCKET',
+          `Rejected outbox completion parameters: ${error.message}`,
+          { retryable: false, httpStatus: 400 }
+        );
+      }
+      throw new MediaProviderError(
+        'PROVIDER_ERROR',
+        `Failed to complete media deletion job: ${error.message}`,
+        { retryable: true, httpStatus: 503 }
+      );
     }
   }
 
-  async listExpiredPendingUploads(nowIso: string, limit: number): Promise<MediaObjectRecord[]> {
+  async listExpiredPendingUploads(
+    nowIso: string,
+    limit: number,
+    scope: MediaStorageScope
+  ): Promise<MediaObjectRecord[]> {
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!cleanProvider || cleanBuckets.length === 0) {
+      throw new MediaProviderError(
+        'UNKNOWN_BUCKET',
+        'OUTBOX_SCOPE_REQUIRED: listExpiredPendingUploads requires an explicit provider and at least one bucket.',
+        { retryable: false, httpStatus: 400 }
+      );
+    }
+
     const { data, error } = await this.admin
       .from('media_objects')
       .select('*')
       .eq('status', 'pending_upload')
       .lte('upload_expires_at', nowIso)
+      .eq('provider', cleanProvider)
+      .in('bucket', cleanBuckets)
       .limit(limit);
-    if (error || !Array.isArray(data)) return [];
+
+    if (error) {
+      if (error.code === '42501') {
+        throw new MediaProviderError(
+          'AUTH_ERROR',
+          `Expired pending upload query forbidden: ${error.message}`,
+          { retryable: false, httpStatus: 403 }
+        );
+      }
+      if (error.code === '42P01' || error.code === 'PGRST205') {
+        throw new MediaProviderError(
+          'UNCONFIGURED',
+          `Media schema unavailable during expired upload sweep: ${error.message}`,
+          { retryable: false, httpStatus: 503 }
+        );
+      }
+      throw new MediaProviderError(
+        'PROVIDER_ERROR',
+        `Failed to list expired pending uploads: ${error.message}`,
+        { retryable: true, httpStatus: 503 }
+      );
+    }
+    if (!Array.isArray(data)) return [];
     return (data as MediaObjectRow[]).map(mapMediaRow);
   }
 
@@ -443,18 +571,27 @@ export class SupabaseMediaRepository implements MediaRepository {
 
 export function createConfiguredMediaService():
   | { ok: true; service: MediaService }
-  | { ok: false; message: string } {
+  | { ok: false; code: 'UNCONFIGURED' | 'PRODUCTION_BUCKET_COLLISION'; message: string } {
   const admin = createMediaAdminSupabaseClient();
   if (!admin) {
     return {
       ok: false,
+      code: 'UNCONFIGURED',
       message: 'Media service requires server Supabase configuration (NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY).',
     };
   }
 
   const r2Validation = validateCloudflareR2Config();
   if (!r2Validation.ok) {
-    return { ok: false, message: r2Validation.message };
+    return { ok: false, code: 'UNCONFIGURED', message: r2Validation.message };
+  }
+
+  const bucketGuard = assertBucketsSafeForRuntime([
+    r2Validation.config.bucket,
+    r2Validation.config.privateBucket,
+  ]);
+  if (!bucketGuard.ok) {
+    return { ok: false, code: 'PRODUCTION_BUCKET_COLLISION', message: bucketGuard.error };
   }
 
   const publicProvider = new CloudflareR2Provider(r2Validation.config);

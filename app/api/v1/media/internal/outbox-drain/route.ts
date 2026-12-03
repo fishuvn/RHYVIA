@@ -1,10 +1,12 @@
 import { NextResponse } from 'next/server';
+import { MediaProviderError } from '@/lib/media/provider';
 import { createConfiguredMediaService } from '@/lib/media/supabase-repository';
 import { PRIVATE_MEDIA_CACHE_CONTROL } from '@/lib/media/variants';
 import {
   parseOutboxDrainOptions,
   verifyOutboxWorkerRequest,
 } from '@/lib/media/worker-auth';
+import { verifyOutboxWorkerEnvironment } from '@/lib/security/runtime-env';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,32 +44,43 @@ export async function POST(request: Request) {
     );
   }
 
+  const envGuard = verifyOutboxWorkerEnvironment();
+  if (!envGuard.ok) {
+    return NextResponse.json(
+      { code: envGuard.code, error: envGuard.error, retryable: false },
+      { status: envGuard.status, headers: NO_STORE_HEADERS }
+    );
+  }
+
   const configured = createConfiguredMediaService();
   if (!configured.ok) {
     return NextResponse.json(
-      { code: 'UNCONFIGURED', error: configured.message, retryable: false },
+      { code: configured.code, error: configured.message, retryable: false },
       { status: 503, headers: NO_STORE_HEADERS }
     );
   }
 
   const options = parseOutboxDrainOptions(request);
-  const swept = await configured.service.sweepExpiredPendingUploads(options.sweepLimit);
-  const elapsedAfterSweep = Date.now() - startedAt;
-  const budgetExhausted = elapsedAfterSweep >= options.maxDurationMs;
+  try {
+    const swept = await configured.service.sweepExpiredPendingUploads(options.sweepLimit);
+    const elapsedAfterSweep = Date.now() - startedAt;
+    const budgetExhausted = elapsedAfterSweep >= options.maxDurationMs;
 
-  const drained = budgetExhausted
-    ? { claimed: 0, completed: 0, retried: 0 }
-    : await configured.service.processDeletionOutboxBatch(
-        options.drainLimit,
-        options.leaseSeconds
-      );
+    const drained = budgetExhausted
+      ? { claimed: 0, completed: 0, retried: 0 }
+      : await configured.service.processDeletionOutboxBatch(
+          options.drainLimit,
+          options.leaseSeconds
+        );
 
-  const durationMs = Date.now() - startedAt;
+    const durationMs = Date.now() - startedAt;
 
-  // Structured, PII-free, secret-free operational telemetry
-  console.info(
-    JSON.stringify({
+    const completionErrors = drained.completionErrors ?? 0;
+
+    // Structured, PII-free, secret-free operational telemetry
+    const telemetry = {
       event: 'media_outbox_drain',
+      appEnv: envGuard.appEnv,
       requestId: auth.requestId,
       authMode: auth.authMode,
       durationMs,
@@ -75,19 +88,72 @@ export async function POST(request: Request) {
       claimed: drained.claimed,
       completed: drained.completed,
       retried: drained.retried,
+      routingRejected: drained.routingRejected ?? 0,
+      completionErrors,
       budgetExhausted,
-    })
-  );
+    };
+    console.info(JSON.stringify(telemetry));
+    if (completionErrors > 0) {
+      console.error(
+        JSON.stringify({
+          event: 'media_outbox_drain_completion_errors',
+          appEnv: envGuard.appEnv,
+          requestId: auth.requestId,
+          authMode: auth.authMode,
+          durationMs,
+          completionErrors,
+        })
+      );
+    }
 
-  return NextResponse.json(
-    {
-      ok: true,
-      requestId: auth.requestId,
-      durationMs,
-      budgetExhausted,
-      swept: swept.swept,
-      ...drained,
-    },
-    { status: 200, headers: NO_STORE_HEADERS }
-  );
+    return NextResponse.json(
+      {
+        ok: true,
+        requestId: auth.requestId,
+        durationMs,
+        budgetExhausted,
+        swept: swept.swept,
+        ...drained,
+      },
+      { status: 200, headers: NO_STORE_HEADERS }
+    );
+  } catch (caught) {
+    const durationMs = Date.now() - startedAt;
+    if (caught instanceof MediaProviderError) {
+      const httpStatus = caught.httpStatus ?? 503;
+      console.error(
+        JSON.stringify({
+          event: 'media_outbox_drain_error',
+          appEnv: envGuard.appEnv,
+          requestId: auth.requestId,
+          authMode: auth.authMode,
+          durationMs,
+          code: caught.code,
+          httpStatus,
+          retryable: caught.retryable,
+        })
+      );
+      return NextResponse.json(
+        { code: caught.code, error: caught.message, retryable: caught.retryable },
+        { status: httpStatus, headers: NO_STORE_HEADERS }
+      );
+    }
+    console.error(
+      JSON.stringify({
+        event: 'media_outbox_drain_error',
+        appEnv: envGuard.appEnv,
+        requestId: auth.requestId,
+        authMode: auth.authMode,
+        durationMs,
+        code: 'INTERNAL_ERROR',
+        httpStatus: 500,
+        retryable: true,
+        errorName: caught instanceof Error ? caught.name : 'UnknownError',
+      })
+    );
+    return NextResponse.json(
+      { code: 'INTERNAL_ERROR', error: 'Outbox drain failed unexpectedly.', retryable: true },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
 }

@@ -12,7 +12,11 @@ All Cloudflare R2 and Supabase service-role credentials are **strictly server-on
 | :--- | :---: | :--- | :--- |
 | `RHYVIA_MEDIA_PROVIDER` | Optional | `cloudflare_r2` | Active storage provider (`cloudflare_r2` default). Fails closed if required R2 vars are absent; never silently falls back. |
 | `CLOUDFLARE_R2_ACCOUNT_ID` | **Yes** | `<32-char Cloudflare account ID>` | Builds default R2 S3 endpoint `https://<accountId>.r2.cloudflarestorage.com`. |
-| `CLOUDFLARE_R2_BUCKET` | **Yes** | `rhyvia-media-staging` | Target R2 Standard bucket name (3–63 alphanumeric/hyphen chars). |
+| `CLOUDFLARE_R2_BUCKET` | **Yes** | `rhyvia-media-staging` | Target public R2 Standard bucket name (3–63 lowercase alphanumeric/hyphen chars). Must differ from `CLOUDFLARE_R2_PRIVATE_BUCKET`. |
+| `CLOUDFLARE_R2_PRIVATE_BUCKET` | **Yes** | `rhyvia-media-private-staging` | Dedicated private R2 bucket for `report_media` (`m/rm/*`) with public access disabled (3–63 lowercase alphanumeric/hyphen chars, distinct from `CLOUDFLARE_R2_BUCKET`). |
+| `RHYVIA_APP_ENV` | **Yes** (server) | `staging` / `production` | Trusted server-only runtime label. Fails closed on staging/preview/development/test/malformed/conflicting signals so non-production runtimes cannot target protected production buckets or run `outbox-drain` by default. |
+| `RHYVIA_MEDIA_WORKER_ALLOW_STAGING` | Optional | `false` (default) | Explicit opt-in required to run `outbox-drain` in non-production environments (still blocked if targeting protected production buckets). |
+| `RHYVIA_MEDIA_PRODUCTION_BUCKETS` | Optional | `rhyvia,rhyvia-media-private` | Additional comma-separated protected production R2 bucket names blocked on non-production runtimes. |
 | `CLOUDFLARE_R2_ACCESS_KEY_ID` | **Yes** | `<R2 S3 API Access Key ID>` | Least-privilege R2 Object Read & Write token scoped to this single bucket. |
 | `CLOUDFLARE_R2_SECRET_ACCESS_KEY` | **Yes** | `<R2 S3 API Secret Access Key>` | SigV4 signing secret (never logged, never in client responses). |
 | `CLOUDFLARE_R2_ENDPOINT` | Optional | `https://<accountId>.r2.cloudflarestorage.com` | Explicit S3 endpoint override (e.g., local MinIO/emulator in CI tests). |
@@ -33,10 +37,10 @@ M8 intentionally creates **zero** external Cloudflare resources. Before approvin
 
 1. **Cloudflare R2 Standard Bucket (Staging)**: e.g., `rhyvia-media-staging` (do NOT share with production).
 2. **Bucket CORS Policy (Staging)**: Allow `PUT` from `https://rhyvia-staging.vercel.app` (and local dev origin if needed) with allowed header `Content-Type` and `MaxAgeSeconds: 3600`. Native Android/Apple clients do not require CORS.
-3. **Custom Public Delivery Domain (Staging)**: e.g., `media-staging.rhyvia.app` connected to `rhyvia-media-staging` via Cloudflare DNS **OR** dedicated public bucket prefix policy ensuring private keys (`m/rm/...`) are NEVER exposed publicly!
-   - **Important**: Because `report_media` (`m/rm/...`) is strictly `private`, either:
-     - **(Recommended)** Use two separate R2 buckets (`rhyvia-media-public-staging` with custom domain + `rhyvia-media-private-staging` with public access **disabled**), OR
-     - Add a Cloudflare WAF/Transform Rule blocking any public HTTP request to `/m/rm/*` on the custom domain so `m/rm/*` is accessible ONLY via S3 SigV4 presigned URLs on `*.r2.cloudflarestorage.com`.
+3. **Custom Public Delivery Domain & Dedicated Private Bucket (Staging)**:
+   - **Mandatory Separation (`lib/media/config.ts` enforces distinct buckets):** Provision **two separate staging R2 buckets**:
+     - Public bucket (e.g., `rhyvia-media-staging`) connected to `media-staging.rhyvia.app` for public `venue_photo` & `avatar` assets.
+     - Private bucket (e.g., `rhyvia-media-private-staging`) with public access **disabled** so `report_media` (`m/rm/*`) is accessible **only** via short-lived S3 SigV4 presigned URLs. Single-bucket sharing is rejected fail-closed at startup.
 4. **Scoped R2 API Token (Staging)**: Object Read & Write permission scoped strictly to the staging bucket(s) — never Account Admin or Global API Key.
 5. **Cloudflare Images Transformations (Optional)**: Enable Image Transformations on the custom zone ONLY after verifying the account plan's 5,000 free unique transformations/month cap and billing alert threshold. Keep `CLOUDFLARE_IMAGES_ENABLED=false` until verified.
 6. **Vercel & Supabase Staging Env Vars**: Set the server-only env vars from Section 1 on Vercel staging (`rhyvia-staging`) and staging Supabase Edge Functions.
@@ -57,12 +61,12 @@ M8 intentionally creates **zero** external Cloudflare resources. Before approvin
     - `X-Rhyvia-Worker-Idempotency-Key`: unique per scheduled tick (e.g., `outbox-2026-12-03T08:05Z`).
     - `X-Rhyvia-Worker-Signature`: `sha256=<hex(HMAC-SHA256(secret, "${timestamp}.POST./api/v1/media/internal/outbox-drain.${idempotencyKey}"))>`.
   - Optional `CRON_SECRET` (`Authorization: Bearer <CRON_SECRET>`) is supported only when `RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=false`.
-- **RPCs (service_role only)**: `public.claim_media_deletion_jobs(25, 60)` (`FOR UPDATE SKIP LOCKED` + lease) and `public.complete_media_deletion_job(job_id, succeeded, error_code)`.
+- **RPCs (service_role only)**: `public.claim_media_deletion_jobs(p_limit, p_lease_seconds, p_provider, p_allowed_buckets)` (strictly scoped `FOR UPDATE SKIP LOCKED` + lease; rejects NULL/empty/invalid/mixed-environment scope fail-closed) and `public.complete_media_deletion_job(job_id, succeeded, error_code)`.
 - **Retry & Dead-Letter Policy**: Exponential backoff `min(3600s, 2^attempts * 15s)` up to `max_attempts = 8`, then transitions to `status = 'dead_letter'` and `media_objects.deletion_status = 'failed'`.
 - **Missed or Duplicate Invocation Safety**:
   - Duplicate concurrent ticks cannot double-claim jobs because `claim_media_deletion_jobs` locks rows with `FOR UPDATE SKIP LOCKED` and leases them for `leaseSeconds`; signed duplicate ticks within 300s are also rejected with `409 WORKER_REPLAY`.
   - Missed ticks catch up automatically across subsequent 5-minute runs without losing expired pending uploads (`sweepExpiredPendingUploads` is idempotent).
-- **Observability (Zero Secrets / Zero PII)**: Every successful run logs one structured JSON line (`event: "media_outbox_drain"`, `requestId`, `authMode`, `durationMs`, `swept`, `claimed`, `completed`, `retried`, `deadLettered`, `budgetExhausted`).
+- **Observability (Zero Secrets / Zero PII)**: Every successful run logs one structured JSON line (`event: "media_outbox_drain"`, `appEnv`, `requestId`, `authMode`, `durationMs`, `swept`, `claimed`, `completed`, `retried`, `routingRejected`, `completionErrors`, `budgetExhausted`); any per-job DB completion failure logs `event: "media_outbox_drain_completion_errors"`; any unhandled or provider failure logs one structured JSON error line (`event: "media_outbox_drain_error"`, `appEnv`, `requestId`, `authMode`, `durationMs`, `code`, `httpStatus`, `retryable`).
 
 ### B. Push Notification Dispatch Worker (Dry-Run Until Gate E6)
 - **Endpoint**: `POST https://<prod-supabase-ref>.supabase.co/functions/v1/dispatch-push`

@@ -2,6 +2,8 @@ import type { MediaProviderName } from '@/lib/media/types';
 
 export type MediaProviderErrorCode =
   | 'UNCONFIGURED'
+  | 'UNKNOWN_BUCKET'
+  | 'PROVIDER_MISMATCH'
   | 'TIMEOUT'
   | 'NETWORK_ERROR'
   | 'RATE_LIMITED'

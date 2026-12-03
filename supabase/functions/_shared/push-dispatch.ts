@@ -50,6 +50,50 @@ export const PUSH_RETRY_BACKOFF_SECONDS = [60, 300, 1200] as const;
 
 const SAFE_DEEP_LINK_PATH_RE = /^\/[a-zA-Z0-9/_?=&%-]+$/;
 const ALLOWED_CANONICAL_ORIGIN = 'https://rhyvia.app';
+const ALLOWED_CANONICAL_ORIGINS = new Set<string>([
+  'https://rhyvia.app',
+  'https://rhyvia-staging.vercel.app',
+  'https://staging.rhyvia.app',
+]);
+
+/**
+ * Fails closed to dry-run (`true`) unless PUSH_DRY_RUN is explicitly set to `"false"`.
+ * Prevents accidental live FCM/APNs delivery when an environment variable is unset or mistyped
+ * in a shared Supabase project.
+ */
+export function resolvePushDryRunMode(rawDryRun: string | null | undefined): boolean {
+  return (rawDryRun ?? '').trim().toLowerCase() !== 'false';
+}
+
+/**
+ * Restricts canonical deep-link origin to known RHYVIA HTTPS origins.
+ */
+export function resolveCanonicalOrigin(rawOrigin: string | null | undefined): string {
+  const normalized = (rawOrigin ?? '').trim().toLowerCase().replace(/\/+$/, '');
+  if (ALLOWED_CANONICAL_ORIGINS.has(normalized)) {
+    return normalized;
+  }
+  return ALLOWED_CANONICAL_ORIGIN;
+}
+
+/**
+ * Parses an optional comma-separated allowlist of APNs/push environments
+ * (e.g. `"sandbox"` to guarantee a non-production run cannot dispatch to production devices).
+ */
+export function parseAllowedPushEnvironments(
+  raw: string | null | undefined
+): readonly PushEnvironment[] | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  const parsed: PushEnvironment[] = [];
+  for (const part of trimmed.split(',')) {
+    const val = part.trim().toLowerCase();
+    if ((val === 'sandbox' || val === 'production') && !parsed.includes(val)) {
+      parsed.push(val);
+    }
+  }
+  return parsed;
+}
 
 /**
  * Constant-time string comparison for internal webhook secret validation.
@@ -89,7 +133,7 @@ export function buildPrivacySafePushPayload(
 
   const sanitizedTitle = item.title.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 100) || 'RHYVIA update';
   const sanitizedBody = item.body.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 180) || 'Open RHYVIA for details.';
-  const origin = canonicalOrigin.replace(/\/+$/, '');
+  const origin = resolveCanonicalOrigin(canonicalOrigin);
 
   return {
     title: sanitizedTitle,
@@ -207,11 +251,19 @@ export interface PushDispatchSummary {
  */
 export async function dispatchClaimedBatch(
   deps: PushDispatchDeps,
-  options: { limit?: number; leaseSeconds?: number; dryRun?: boolean; canonicalOrigin?: string } = {}
+  options: {
+    limit?: number;
+    leaseSeconds?: number;
+    dryRun?: boolean;
+    canonicalOrigin?: string;
+    allowedEnvironments?: readonly PushEnvironment[] | null;
+  } = {}
 ): Promise<PushDispatchSummary> {
   const limit = options.limit ?? 50;
   const leaseSeconds = options.leaseSeconds ?? 120;
-  const dryRun = Boolean(options.dryRun);
+  const dryRun = options.dryRun === undefined ? true : Boolean(options.dryRun);
+  const canonicalOrigin = resolveCanonicalOrigin(options.canonicalOrigin);
+  const allowedEnvs = options.allowedEnvironments ?? null;
   const now = deps.now ? deps.now() : new Date();
 
   const batch = await deps.claimBatch(limit, leaseSeconds);
@@ -231,7 +283,14 @@ export async function dispatchClaimedBatch(
       continue;
     }
 
-    const payload = buildPrivacySafePushPayload(item, options.canonicalOrigin);
+    const tokenEnv: PushEnvironment = item.environment ?? 'production';
+    if (allowedEnvs !== null && !allowedEnvs.includes(tokenEnv)) {
+      // Do NOT invalidate the user's device token; suppress safely when restricted to another environment
+      await deps.completeDelivery(item.delivery_id, 'suppressed', 'ENV_NOT_ALLOWED', null, false);
+      continue;
+    }
+
+    const payload = buildPrivacySafePushPayload(item, canonicalOrigin);
 
     if (dryRun) {
       await deps.completeDelivery(item.delivery_id, 'sent', 'DRY_RUN', null, false);

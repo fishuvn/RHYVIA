@@ -1,6 +1,141 @@
 export const ACCOUNT_DELETE_CONFIRMATION = 'DELETE';
 export const ACCOUNT_EXPORT_SCHEMA_VERSION = '2026-12-01.v1';
 
+export interface AccountLifecycleOriginGuardResult {
+  allowed: boolean;
+  code?: 'STAGING_ACCOUNT_ACTION_BLOCKED';
+  message?: string;
+}
+
+function normalizeOriginCandidate(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin.toLowerCase();
+    }
+  } catch {
+    // Fall back to trimmed lowercase comparison for non-URL strings
+  }
+  return trimmed.replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Optional shared-environment defense-in-depth guard for account-delete / account-export.
+ * When RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS is configured (for example,
+ * `https://rhyvia-staging.vercel.app`), browser requests originating from a staging origin
+ * (via `Origin` or fallback `Referer` header) are blocked unless the authenticated user ID
+ * is explicitly listed in RHYVIA_STAGING_TEST_USER_IDS.
+ *
+ * NOTE: This is an application-layer safeguard for browser traffic; it does not isolate
+ * the underlying shared Supabase database. Native mobile calls (no Origin/Referer header)
+ * and production origins remain unaffected.
+ */
+export function evaluateAccountLifecycleOriginGuard(input: {
+  origin: string | null | undefined;
+  referer?: string | null | undefined;
+  userId: string;
+  blockedOriginsRaw: string | null | undefined;
+  allowedTestUserIdsRaw?: string | null | undefined;
+}): AccountLifecycleOriginGuardResult {
+  const origin =
+    normalizeOriginCandidate(input.origin) || normalizeOriginCandidate(input.referer);
+  const blockedRaw = (input.blockedOriginsRaw ?? '').trim();
+  if (!origin || !blockedRaw) {
+    return { allowed: true };
+  }
+
+  const blocked = new Set(
+    blockedRaw
+      .split(',')
+      .map((item) => normalizeOriginCandidate(item))
+      .filter(Boolean)
+  );
+  if (!blocked.has(origin)) {
+    return { allowed: true };
+  }
+
+  const allowedUsers = new Set(
+    (input.allowedTestUserIdsRaw ?? '')
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (allowedUsers.has(input.userId.trim().toLowerCase())) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    code: 'STAGING_ACCOUNT_ACTION_BLOCKED',
+    message:
+      'Account lifecycle action is blocked from this staging origin for non-test accounts in the shared Supabase project.',
+  };
+}
+
+export interface OwnedMediaRowForDeletion {
+  id: string;
+  provider: string;
+  bucket: string;
+  object_key: string;
+}
+
+export interface IdempotentMediaOutboxDeps {
+  markMediaPendingDelete: (ids: readonly string[]) => Promise<void>;
+  insertOutboxRow: (row: {
+    media_object_id: string;
+    provider: string;
+    bucket: string;
+    object_key: string;
+    reason: 'account_delete';
+    status: 'pending';
+  }) => Promise<{ error: { code?: string | null; message?: string } | null }>;
+}
+
+/**
+ * Idempotently marks all owned non-deleted media_objects as pending_delete/queued and
+ * enqueues each deletion job into media_deletion_outbox individually so a unique conflict
+ * (SQLSTATE 23505 on idx_media_deletion_outbox_active_object) for one already-queued object
+ * NEVER aborts queueing the user's remaining R2 objects (Gate E2.3.5 / PRE-M6).
+ *
+ * Any non-23505 error fails closed immediately so account deletion stops BEFORE auth.users
+ * removal and remains safely retryable.
+ */
+export async function enqueueMediaDeletionsIdempotently(
+  rows: readonly OwnedMediaRowForDeletion[],
+  deps: IdempotentMediaOutboxDeps
+): Promise<{ queuedCount: number; alreadyQueuedCount: number }> {
+  if (rows.length === 0) {
+    return { queuedCount: 0, alreadyQueuedCount: 0 };
+  }
+
+  await deps.markMediaPendingDelete(rows.map((r) => r.id));
+
+  let queuedCount = 0;
+  let alreadyQueuedCount = 0;
+  for (const r of rows) {
+    const { error } = await deps.insertOutboxRow({
+      media_object_id: r.id,
+      provider: r.provider,
+      bucket: r.bucket,
+      object_key: r.object_key,
+      reason: 'account_delete',
+      status: 'pending',
+    });
+    if (error) {
+      if (error.code === '23505') {
+        alreadyQueuedCount += 1;
+        continue;
+      }
+      throw error;
+    }
+    queuedCount += 1;
+  }
+
+  return { queuedCount, alreadyQueuedCount };
+}
+
 export interface AuthenticatedCaller {
   id: string;
   email: string | null;

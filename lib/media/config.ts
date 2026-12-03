@@ -114,19 +114,21 @@ export function validateCloudflareR2Config(
     };
   }
 
-  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(bucket!)) {
+  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket!)) {
     return {
       ok: false,
       missing: ['CLOUDFLARE_R2_BUCKET'],
-      message: 'CLOUDFLARE_R2_BUCKET must be a valid S3/R2 bucket name (3-63 chars, alphanumeric and hyphens).',
+      message:
+        'CLOUDFLARE_R2_BUCKET must be a valid lowercase S3/R2 bucket name (3-63 chars, lowercase alphanumeric and hyphens).',
     };
   }
 
-  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(privateBucket!)) {
+  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(privateBucket!)) {
     return {
       ok: false,
       missing: ['CLOUDFLARE_R2_PRIVATE_BUCKET'],
-      message: 'CLOUDFLARE_R2_PRIVATE_BUCKET must be a valid S3/R2 bucket name (3-63 chars, alphanumeric and hyphens).',
+      message:
+        'CLOUDFLARE_R2_PRIVATE_BUCKET must be a valid lowercase S3/R2 bucket name (3-63 chars, lowercase alphanumeric and hyphens).',
     };
   }
 

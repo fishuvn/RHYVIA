@@ -4,7 +4,12 @@
 // deletes push tokens, and deletes auth.users via server-side service_role.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
-import { executeAccountDeletion } from '../_shared/account-lifecycle.ts';
+import {
+  enqueueMediaDeletionsIdempotently,
+  evaluateAccountLifecycleOriginGuard,
+  executeAccountDeletion,
+  type OwnedMediaRowForDeletion,
+} from '../_shared/account-lifecycle.ts';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -101,6 +106,20 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonResponse({ error: 'UNAUTHENTICATED', message: 'Invalid or expired session.' }, 401);
   }
 
+  const originGuard = evaluateAccountLifecycleOriginGuard({
+    origin: req.headers.get('Origin'),
+    referer: req.headers.get('Referer'),
+    userId: user.id,
+    blockedOriginsRaw: Deno.env.get('RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS'),
+    allowedTestUserIdsRaw: Deno.env.get('RHYVIA_STAGING_TEST_USER_IDS'),
+  });
+  if (!originGuard.allowed) {
+    return jsonResponse(
+      { error: originGuard.code, message: originGuard.message, retryable: false },
+      403
+    );
+  }
+
   let parsedBody: { confirmation?: unknown } = {};
   try {
     parsedBody = (await req.json()) as { confirmation?: unknown };
@@ -158,36 +177,23 @@ Deno.serve(async (req: Request): Promise<Response> => {
             if (listErr.code === '42P01' || listErr.code === 'PGRST205') return { queuedCount: 0 };
             throw listErr;
           }
-          const rows = (ownedMedia ?? []) as Array<{
-            id: string;
-            provider: string;
-            bucket: string;
-            object_key: string;
-          }>;
+          const rows = (ownedMedia ?? []) as OwnedMediaRowForDeletion[];
           if (rows.length === 0) return { queuedCount: 0 };
 
-          const { error: markErr } = await adminClient
-            .from('media_objects')
-            .update({ status: 'pending_delete', deletion_status: 'queued' })
-            .in(
-              'id',
-              rows.map((r) => r.id)
-            );
-          if (markErr) throw markErr;
-
-          const outboxRows = rows.map((r) => ({
-            media_object_id: r.id,
-            provider: r.provider,
-            bucket: r.bucket,
-            object_key: r.object_key,
-            reason: 'account_delete',
-            status: 'pending',
-          }));
-          const { error: insertErr } = await adminClient
-            .from('media_deletion_outbox')
-            .insert(outboxRows);
-          if (insertErr && insertErr.code !== '23505') throw insertErr;
-          return { queuedCount: rows.length };
+          const result = await enqueueMediaDeletionsIdempotently(rows, {
+            markMediaPendingDelete: async (ids) => {
+              const { error: markErr } = await adminClient
+                .from('media_objects')
+                .update({ status: 'pending_delete', deletion_status: 'queued' })
+                .in('id', [...ids]);
+              if (markErr) throw markErr;
+            },
+            insertOutboxRow: async (row) => {
+              const { error } = await adminClient.from('media_deletion_outbox').insert(row);
+              return { error };
+            },
+          });
+          return { queuedCount: result.queuedCount + result.alreadyQueuedCount };
         },
         clearDanglingMediaReferences: async (userId) => {
           const { error: photoErr } = await adminClient

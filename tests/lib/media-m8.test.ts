@@ -19,6 +19,7 @@ import {
 import type {
   MediaDeletionOutboxRecord,
   MediaObjectRecord,
+  MediaStorageScope,
   MediaVariantMap,
 } from '@/lib/media/types';
 import {
@@ -296,10 +297,19 @@ class InMemoryMediaRepo implements MediaRepository {
     });
   }
 
-  async claimDeletionJobs(limit: number): Promise<MediaDeletionOutboxRecord[]> {
+  async claimDeletionJobs(
+    limit: number,
+    _leaseSeconds: number,
+    scope: MediaStorageScope
+  ): Promise<MediaDeletionOutboxRecord[]> {
     const claimed: MediaDeletionOutboxRecord[] = [];
     for (const job of this.outbox.values()) {
-      if (job.status === 'pending' && claimed.length < limit) {
+      if (
+        job.status === 'pending' &&
+        job.provider === scope.provider &&
+        scope.buckets.includes(job.bucket) &&
+        claimed.length < limit
+      ) {
         job.status = 'processing';
         job.attempts += 1;
         claimed.push(job);
@@ -327,9 +337,19 @@ class InMemoryMediaRepo implements MediaRepository {
     }
   }
 
-  async listExpiredPendingUploads(nowIso: string, limit: number): Promise<MediaObjectRecord[]> {
+  async listExpiredPendingUploads(
+    nowIso: string,
+    limit: number,
+    scope: MediaStorageScope
+  ): Promise<MediaObjectRecord[]> {
     return [...this.records.values()]
-      .filter((r) => r.status === 'pending_upload' && r.uploadExpiresAt <= nowIso)
+      .filter(
+        (r) =>
+          r.status === 'pending_upload' &&
+          r.uploadExpiresAt <= nowIso &&
+          r.provider === scope.provider &&
+          scope.buckets.includes(r.bucket)
+      )
       .slice(0, limit);
   }
 }
