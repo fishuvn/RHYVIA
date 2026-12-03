@@ -109,11 +109,15 @@ Verify every backup artifact against a **local disposable PostgreSQL 17 / PostGI
    ```sql
    CREATE DATABASE restore_verify;
    ```
-2. Decrypt `.dump.age` into an ephemeral `chmod 700` scratch directory and **verify SHA-256 checksum BEFORE touching Postgres** (abort immediately on any mismatch):
+2. Decrypt `.dump.age` into an ephemeral `chmod 700` scratch directory and **verify SHA-256 checksum BEFORE touching Postgres** (abort immediately on any mismatch). The decrypted filename MUST match the filename recorded in the checksum manifest. Set `BACKUP_ID` to the exact timestamp identifier used when creating the archive, and run both commands from the same scratch directory:
    ```bash
-   age -d -i "$OFFLINE_AGE_PRIVATE_KEY" -o rhyvia_restore.dump rhyvia_YYYYMMDD.dump.age
-   sha256sum -c rhyvia_YYYYMMDD.sha256
+   export BACKUP_ID="YYYYMMDDTHHMMSSZ"
+   age -d -i "$OFFLINE_AGE_PRIVATE_KEY" \
+     -o "rhyvia_${BACKUP_ID}.dump" \
+     "rhyvia_${BACKUP_ID}.dump.age"
+   sha256sum -c "rhyvia_${BACKUP_ID}.sha256"
    ```
+   The manifest generated in §3.2 records `rhyvia_${TIMESTAMP_UTC}.dump`; use that same timestamp as `BACKUP_ID`. Do not rename the decrypted dump between decryption and checksum verification. Stop immediately if `sha256sum -c` exits non-zero; do not prepare or restore the database.
 3. Prepare internal Supabase roles (on a disposable target):
    ```sql
    DO $$
