@@ -316,6 +316,8 @@ paths:
                   configured: { type: boolean }
         '400':
           $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimitedResponse'
         '503':
           $ref: '#/components/responses/ErrorResponse'
   /functions/v1/account-delete:
@@ -495,10 +497,23 @@ paths:
       summary: Internal server-only media deletion outbox drain and expired pending upload sweeper (M8)
       security:
         - MediaWorkerSecretHeader: []
+      parameters:
+        - name: X-Rhyvia-Worker-Timestamp
+          in: header
+          required: false
+          description: Unix epoch seconds for HMAC replay protection (required when RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=true).
+          schema: { type: string }
+        - name: X-Rhyvia-Worker-Signature
+          in: header
+          required: false
+          description: Lowercase hex HMAC-SHA256 over "<timestamp>.<rawBody>" using RHYVIA_MEDIA_WORKER_SECRET.
+          schema: { type: string }
       responses:
         '200':
-          description: Outbox batch and expired pending-upload sweep processed
+          description: Outbox batch and expired pending-upload sweep processed (bounded batch and duration telemetry)
         '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
           $ref: '#/components/responses/ErrorResponse'
         '503':
           $ref: '#/components/responses/ErrorResponse'

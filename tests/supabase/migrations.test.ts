@@ -245,6 +245,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612020002_harden_rpc_execute_grants.sql',
       '202612020003_m8_media_infrastructure.sql',
       '202612030001_gate_e1_security_hardening.sql',
+      '202612040001_gate_e2_shield_privacy_rls.sql',
     ]);
   });
 
@@ -459,6 +460,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       'current_user_role',
       'is_not_banned',
       'is_admin',
+      'is_flaggable_problem_report',
     ];
     const modAdminFns = [
       'approve_venue_change_request',
@@ -472,7 +474,15 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       'set_user_ban',
       'mod_upsert_game',
     ];
-    const publicByDesignFns = ['is_mod_or_admin'];
+    const publicByDesignFns = [
+      'is_mod_or_admin',
+      'get_public_profiles',
+      'get_public_venue_problem_reports',
+      'get_recent_public_problem_reports',
+      'get_public_venue_revisions',
+      'venue_open_report_count',
+      'cabinet_has_open_high_report',
+    ];
 
     const expectedAllDefiners = new Set([
       ...serviceOnlyRpcs,
@@ -525,14 +535,15 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     }
 
     // 4. Authenticated-only & Mod/Admin-only functions MUST revoke PUBLIC and anon, and preserve authenticated + service_role
+    const authGrantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612040001_gate_e2_shield_privacy_rls.sql')}`;
     for (const fn of [...authenticatedOnlyFns, ...modAdminFns]) {
-      expect(hardeningSql, `Function ${fn} must revoke EXECUTE from PUBLIC, anon`).toMatch(
+      expect(authGrantSources, `Function ${fn} must revoke EXECUTE from PUBLIC, anon`).toMatch(
         new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon;`, 'i')
       );
-      expect(hardeningSql, `Function ${fn} must grant EXECUTE to authenticated, service_role`).toMatch(
+      expect(authGrantSources, `Function ${fn} must grant EXECUTE to authenticated, service_role`).toMatch(
         new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO authenticated,\\s*service_role;`, 'i')
       );
-      expect(hardeningSql, `Function ${fn} must never grant EXECUTE to anon`).not.toMatch(
+      expect(authGrantSources, `Function ${fn} must never grant EXECUTE to anon`).not.toMatch(
         new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO[^;]*\\banon\\b`, 'i')
       );
     }

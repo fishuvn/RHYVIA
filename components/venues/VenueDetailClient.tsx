@@ -18,10 +18,11 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button, buttonLinkClasses } from '@/components/ui/Button';
-import { formatAuthorAttribution, isOwnedByCurrentUser } from '@/lib/auth/deleted-user';
+import { formatAuthorAttribution } from '@/lib/auth/deleted-user';
 import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select, Textarea } from '@/components/ui/Input';
 import { Modal } from '@/components/ui/Modal';
+import { TurnstileWidget } from '@/components/security/TurnstileWidget';
 import { PinPicker } from '@/components/map/PinPicker';
 import { VenuePhotoGallery } from '@/components/venues/VenuePhotoGallery';
 import {
@@ -34,7 +35,6 @@ import {
   submitVenueUpdateRequestAction,
 } from '@/actions/venue-changes';
 import { uploadMediaWithM8Lifecycle } from '@/lib/media/client';
-import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
 import { buildCabinetDiffPayload, type DraftCabinetInput } from '@/lib/venues/cabinet-diff';
 import type { VenueDetailBundle } from '@/lib/data/venue-detail';
 import type { CabinetCondition, PaymentType } from '@/lib/types/database';
@@ -78,6 +78,8 @@ export function VenueDetailClient({
   const [reportDescription, setReportDescription] = useState('');
   const [reportMediaId, setReportMediaId] = useState<string | null>(null);
   const [reportMediaUploading, setReportMediaUploading] = useState(false);
+  const [reportTurnstileToken, setReportTurnstileToken] = useState('');
+  const [reportTurnstileReset, setReportTurnstileReset] = useState(0);
   const [reportError, setReportError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [isPending, startTransition] = useTransition();
@@ -151,6 +153,8 @@ export function VenueDetailClient({
     setReportDescription('');
     setReportCabinetId('');
     setReportMediaId(null);
+    setReportTurnstileToken('');
+    setReportTurnstileReset((n) => n + 1);
     setReportError(null);
   };
 
@@ -169,6 +173,7 @@ export function VenueDetailClient({
         title: reportTitle,
         description: reportDescription,
         mediaId: reportMediaId,
+        turnstileToken: reportTurnstileToken || null,
       });
       if (res.ok) {
         setReportModalOpen(false);
@@ -176,6 +181,7 @@ export function VenueDetailClient({
         setActiveTab('reports');
         setFeedback({ type: 'ok', text: 'Problem report published immediately.' });
       } else {
+        setReportTurnstileReset((n) => n + 1);
         setReportError(res.message);
       }
     });
@@ -553,15 +559,12 @@ export function VenueDetailClient({
                       )}
                     </div>
                     <p className="mt-1 text-xs text-ink-muted">
-                      {rep.category.replace('_', ' ')} &middot; Reported by{' '}
-                      {formatAuthorAttribution(rep.reporter_username)} &middot;{' '}
+                      {rep.category.replace('_', ' ')} &middot; Community report &middot;{' '}
                       {formatRelativeTime(rep.created_at)}
                     </p>
                   </div>
 
-                  {canWrite &&
-                  isOwnedByCurrentUser(currentUserId, rep.reporter_id) &&
-                  rep.status === 'open' ? (
+                  {canWrite && rep.is_own_report && rep.status === 'open' ? (
                     <Button
                       size="sm"
                       variant="secondary"
@@ -575,31 +578,21 @@ export function VenueDetailClient({
                 <p className="mt-3 text-sm leading-relaxed text-ink-secondary whitespace-pre-wrap">
                   {rep.description}
                 </p>
-                {rep.media_url && isSafeMediaHttpsUrl(rep.media_url) ? (
-                  rep.media_type === 'video' ? (
-                    <video
-                      controls
-                      preload="metadata"
-                      src={rep.media_url}
-                      className="mt-3 max-h-72 w-full rounded-lg border border-line bg-subtle"
-                    />
-                  ) : (
+                {rep.private_media_id ? (
+                  <p className="mt-3 text-xs text-ink-muted">
                     <a
-                      href={rep.media_url}
+                      href={`/api/v1/media/${encodeURIComponent(rep.private_media_id)}/url`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="mt-3 inline-block max-w-full overflow-hidden rounded-lg border border-line bg-subtle"
+                      className="font-medium text-cobalt underline underline-offset-2"
                     >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={rep.media_url}
-                        alt={rep.title}
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        className="max-h-72 w-auto object-contain"
-                      />
+                      View private attachment (authorized)
                     </a>
-                  )
+                  </p>
+                ) : rep.has_media ? (
+                  <p className="mt-3 text-xs text-ink-muted">
+                    Private attachment stored for reporter &amp; moderation review.
+                  </p>
                 ) : null}
                 {rep.resolution_note ? (
                   <p className="mt-3 rounded-lg border border-working/25 bg-working-bg px-3 py-2 text-xs text-working">
@@ -1161,6 +1154,12 @@ export function VenueDetailClient({
               </label>
             )}
           </div>
+
+          <TurnstileWidget
+            action="problem_report"
+            resetNonce={reportTurnstileReset}
+            onTokenChange={setReportTurnstileToken}
+          />
 
           <div className="flex justify-end gap-2 pt-2">
             <Button

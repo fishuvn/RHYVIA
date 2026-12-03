@@ -1,8 +1,23 @@
 import { NextResponse } from 'next/server';
 import { getSongFacets, parseSongSearchParams, searchSongs } from '@/lib/data/songs';
+import { checkVenueRateLimit } from '@/lib/venues/rate-limit';
 
 export async function GET(request: Request) {
   try {
+    const rate = checkVenueRateLimit(request, { bucket: 'songs', maxRequests: 60 });
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: 'Rate limit exceeded. Please try again shortly.' },
+        {
+          status: 429,
+          headers: {
+            'Cache-Control': 'no-store',
+            'Retry-After': String(rate.retryAfterSec),
+          },
+        }
+      );
+    }
+
     const { searchParams } = new URL(request.url);
     const parsed = parseSongSearchParams(searchParams);
 

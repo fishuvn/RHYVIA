@@ -78,12 +78,7 @@ export async function getHomeDiscoveryData(): Promise<HomeDiscoveryData> {
         .eq('is_hidden', false)
         .order('last_activity_at', { ascending: false })
         .limit(4),
-      supabase
-        .from('problem_reports')
-        .select('id, title, category, severity, created_at, venues(slug, name)')
-        .in('status', ['open', 'acknowledged'])
-        .order('created_at', { ascending: false })
-        .limit(4),
+      supabase.rpc('get_recent_public_problem_reports', { p_limit: 4 }),
       supabase
         .from('venues')
         .select('slug, name, city, country_code, is_verified, venue_cabinets(games(short_name))')
@@ -116,18 +111,25 @@ export async function getHomeDiscoveryData(): Promise<HomeDiscoveryData> {
     };
   });
 
-  const recentReports: HomeReportSummary[] = (reportsRes.data ?? []).map((row) => {
-    const ven = Array.isArray(row.venues) ? row.venues[0] : row.venues;
-    return {
-      id: row.id,
-      title: row.title,
-      category: row.category,
-      severity: row.severity,
-      created_at: row.created_at,
-      venue_slug: ven?.slug ?? null,
-      venue_name: ven?.name ?? null,
-    };
-  });
+  const recentReports: HomeReportSummary[] = (
+    (reportsRes.data ?? []) as Array<{
+      id: string;
+      title: string;
+      category: string;
+      severity: string;
+      created_at: string;
+      venue_slug: string | null;
+      venue_name: string | null;
+    }>
+  ).map((row) => ({
+    id: row.id,
+    title: row.title,
+    category: row.category,
+    severity: row.severity,
+    created_at: row.created_at,
+    venue_slug: row.venue_slug ?? null,
+    venue_name: row.venue_name ?? null,
+  }));
 
   let featuredVenue: HomeFeaturedVenue | null = null;
   if (latestVenueRes.data) {

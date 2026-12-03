@@ -1,47 +1,44 @@
-import { timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { createConfiguredMediaService } from '@/lib/media/supabase-repository';
 import { PRIVATE_MEDIA_CACHE_CONTROL } from '@/lib/media/variants';
+import {
+  parseOutboxDrainOptions,
+  verifyOutboxWorkerRequest,
+} from '@/lib/media/worker-auth';
 
 export const dynamic = 'force-dynamic';
 
-function isAuthorizedWorkerRequest(request: Request): { ok: true } | { ok: false; status: number; code: string; error: string } {
-  const configuredSecret = process.env.RHYVIA_MEDIA_WORKER_SECRET?.trim() ?? '';
-  if (configuredSecret.length < 16) {
-    return {
-      ok: false,
-      status: 503,
-      code: 'UNCONFIGURED',
-      error: 'Media outbox worker secret is not configured.',
-    };
-  }
+const NO_STORE_HEADERS = {
+  'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL,
+  Vary: 'Authorization, X-Rhyvia-Media-Worker-Secret',
+};
 
-  const provided = request.headers.get('x-rhyvia-media-worker-secret')?.trim() ?? '';
-  const expectedBuf = Buffer.from(configuredSecret, 'utf8');
-  const providedBuf = Buffer.from(provided, 'utf8');
-  if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
-    return {
-      ok: false,
-      status: 401,
-      code: 'UNAUTHENTICATED',
-      error: 'Invalid or missing worker secret.',
-    };
-  }
-
-  return { ok: true };
+export async function GET() {
+  return NextResponse.json(
+    {
+      code: 'METHOD_NOT_ALLOWED',
+      error: 'Use authenticated POST for internal outbox drain invocations.',
+      retryable: false,
+    },
+    { status: 405, headers: NO_STORE_HEADERS }
+  );
 }
 
 /**
  * Authenticated internal worker endpoint for draining durable media_deletion_outbox
- * jobs and sweeping expired unfinalized uploads. Never publicly callable without
- * RHYVIA_MEDIA_WORKER_SECRET.
+ * jobs and sweeping expired unfinalized uploads.
+ *
+ * Supports bounded batch limits, an execution time budget, FOR UPDATE SKIP LOCKED
+ * idempotency/lease safety, optional/enforced HMAC replay protection, and PII-free
+ * structured summary logging. Never publicly callable.
  */
 export async function POST(request: Request) {
-  const auth = isAuthorizedWorkerRequest(request);
+  const startedAt = Date.now();
+  const auth = verifyOutboxWorkerRequest(request);
   if (!auth.ok) {
     return NextResponse.json(
       { code: auth.code, error: auth.error, retryable: false },
-      { status: auth.status, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
+      { status: auth.status, headers: NO_STORE_HEADERS }
     );
   }
 
@@ -49,15 +46,48 @@ export async function POST(request: Request) {
   if (!configured.ok) {
     return NextResponse.json(
       { code: 'UNCONFIGURED', error: configured.message, retryable: false },
-      { status: 503, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
+      { status: 503, headers: NO_STORE_HEADERS }
     );
   }
 
-  const swept = await configured.service.sweepExpiredPendingUploads(50);
-  const drained = await configured.service.processDeletionOutboxBatch(25, 60);
+  const options = parseOutboxDrainOptions(request);
+  const swept = await configured.service.sweepExpiredPendingUploads(options.sweepLimit);
+  const elapsedAfterSweep = Date.now() - startedAt;
+  const budgetExhausted = elapsedAfterSweep >= options.maxDurationMs;
+
+  const drained = budgetExhausted
+    ? { claimed: 0, completed: 0, retried: 0 }
+    : await configured.service.processDeletionOutboxBatch(
+        options.drainLimit,
+        options.leaseSeconds
+      );
+
+  const durationMs = Date.now() - startedAt;
+
+  // Structured, PII-free, secret-free operational telemetry
+  console.info(
+    JSON.stringify({
+      event: 'media_outbox_drain',
+      requestId: auth.requestId,
+      authMode: auth.authMode,
+      durationMs,
+      swept: swept.swept,
+      claimed: drained.claimed,
+      completed: drained.completed,
+      retried: drained.retried,
+      budgetExhausted,
+    })
+  );
 
   return NextResponse.json(
-    { ok: true, swept: swept.swept, ...drained },
-    { status: 200, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
+    {
+      ok: true,
+      requestId: auth.requestId,
+      durationMs,
+      budgetExhausted,
+      swept: swept.swept,
+      ...drained,
+    },
+    { status: 200, headers: NO_STORE_HEADERS }
   );
 }

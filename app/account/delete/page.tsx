@@ -73,9 +73,10 @@ export default function AccountDeleteInfoPage() {
             <li>All registered mobile push notification tokens and notification preferences.</li>
             <li>Your notification inbox, forum votes, and cabinet working confirmations.</li>
             <li>
-              Media files stored under your user folder in{' '}
-              <code className="font-mono text-xs">venue-media</code> and{' '}
-              <code className="font-mono text-xs">report-media</code>.
+              Your uploaded profile avatars, venue photos, and private problem-report attachments
+              (legacy Supabase Storage folders removed directly; Cloudflare R2 media objects
+              detached and queued in the durable media deletion outbox — automated production
+              outbox-drain scheduling is pending production launch provisioning).
             </li>
           </ul>
         </Card>

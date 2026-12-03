@@ -42,12 +42,30 @@ export interface VenueCabinetWithGame extends VenueCabinet {
   has_high_severity_report: boolean;
 }
 
-export interface VenueProblemReportWithAuthor extends ProblemReport {
-  reporter_username: string | null;
+export interface VenueProblemReportWithAuthor {
+  id: string;
+  venue_id: string;
+  cabinet_id: string | null;
+  category: ProblemReport['category'];
+  severity: ProblemReport['severity'];
+  title: string;
+  description: string;
+  status: ProblemReport['status'];
+  resolution_note: string | null;
+  created_at: string;
+  resolved_at: string | null;
   cabinet_label: string | null;
+  has_media: boolean;
+  is_own_report: boolean;
+  private_media_id: string | null;
 }
 
-export interface VenueRevisionWithUsers extends VenueRevision {
+export interface VenueRevisionWithUsers {
+  id: string;
+  venue_id: string;
+  action: VenueRevision['action'];
+  summary: string;
+  created_at: string;
   submitted_by_username: string | null;
   approved_by_username: string | null;
 }
@@ -74,7 +92,25 @@ export interface VenueDetailBundle {
   allGames: Pick<Game, 'id' | 'slug' | 'name' | 'short_name' | 'publisher'>[];
 }
 
-export async function getVenueDetailBySlug(slug: string): Promise<VenueDetailBundle | null> {
+async function fetchPublicUsernameMap(
+  supabase: NonNullable<Awaited<ReturnType<typeof createServerSupabaseClient>>>,
+  ids: Array<string | null | undefined>
+): Promise<Map<string, string>> {
+  const uniqueIds = Array.from(new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))).slice(0, 100);
+  const map = new Map<string, string>();
+  if (uniqueIds.length === 0) return map;
+
+  const { data } = await supabase.rpc('get_public_profiles', { p_user_ids: uniqueIds });
+  for (const row of (data ?? []) as Array<{ id: string; username: string }>) {
+    map.set(row.id, row.username);
+  }
+  return map;
+}
+
+export async function getVenueDetailBySlug(
+  slug: string,
+  viewerUserId: string | null = null
+): Promise<VenueDetailBundle | null> {
   const supabase = await createServerSupabaseClient();
   if (!supabase) return null;
 
@@ -88,52 +124,81 @@ export async function getVenueDetailBySlug(slug: string): Promise<VenueDetailBun
     return null;
   }
 
-  const [photosRes, cabinetsRes, reportsRes, revisionsRes, threadsRes, gamesRes] = await Promise.all([
-    supabase
-      .from('venue_photos')
-      .select('*, profiles!venue_photos_uploaded_by_fkey(username), venue_cabinets(label)')
-      .eq('venue_id', venue.id)
-      .order('is_cover', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(24),
-    supabase
-      .from('venue_cabinets')
-      .select('*, games(id, slug, name, short_name, publisher)')
-      .eq('venue_id', venue.id)
-      .order('created_at', { ascending: true }),
-    supabase
-      .from('problem_reports')
-      .select('*, profiles!problem_reports_reporter_id_fkey(username), venue_cabinets(label)')
-      .eq('venue_id', venue.id)
-      .neq('status', 'dismissed')
-      .order('created_at', { ascending: false })
-      .limit(40),
-    supabase
-      .from('venue_revisions')
-      .select(
-        '*, submitter:profiles!venue_revisions_submitted_by_fkey(username), approver:profiles!venue_revisions_approved_by_fkey(username)'
-      )
-      .eq('venue_id', venue.id)
-      .order('created_at', { ascending: false })
-      .limit(30),
-    supabase
-      .from('forum_threads')
-      .select(
-        'id, title, reply_count, is_pinned, is_locked, last_activity_at, profiles!forum_threads_author_id_fkey(username), forum_categories(name)'
-      )
-      .eq('venue_id', venue.id)
-      .eq('is_hidden', false)
-      .order('is_pinned', { ascending: false })
-      .order('last_activity_at', { ascending: false })
-      .limit(20),
-    supabase
-      .from('games')
-      .select('id, slug, name, short_name, publisher')
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true }),
-  ]);
+  const [photosRes, cabinetsRes, reportsRes, authReportsRes, revisionsRes, threadsRes, gamesRes] =
+    await Promise.all([
+      supabase
+        .from('venue_photos')
+        .select('*, venue_cabinets(label)')
+        .eq('venue_id', venue.id)
+        .order('is_cover', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(24),
+      supabase
+        .from('venue_cabinets')
+        .select('*, games(id, slug, name, short_name, publisher)')
+        .eq('venue_id', venue.id)
+        .order('created_at', { ascending: true }),
+      supabase.rpc('get_public_venue_problem_reports', {
+        p_venue_id: venue.id,
+        p_limit: 40,
+      }),
+      viewerUserId
+        ? supabase
+            .from('problem_reports')
+            .select('id, reporter_id, media_id')
+            .eq('venue_id', venue.id)
+            .neq('status', 'dismissed')
+            .limit(40)
+        : Promise.resolve({ data: [] as Array<{ id: string; reporter_id: string | null; media_id: string | null }> }),
+      supabase.rpc('get_public_venue_revisions', {
+        p_venue_id: venue.id,
+        p_limit: 30,
+      }),
+      supabase
+        .from('forum_threads')
+        .select(
+          'id, title, author_id, reply_count, is_pinned, is_locked, last_activity_at, forum_categories(name)'
+        )
+        .eq('venue_id', venue.id)
+        .eq('is_hidden', false)
+        .order('is_pinned', { ascending: false })
+        .order('last_activity_at', { ascending: false })
+        .limit(20),
+      supabase
+        .from('games')
+        .select('id, slug, name, short_name, publisher')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true }),
+    ]);
 
-  const rawReports = reportsRes.data ?? [];
+  const rawReports = (reportsRes.data ?? []) as Array<{
+    id: string;
+    venue_id: string;
+    cabinet_id: string | null;
+    cabinet_label: string | null;
+    category: ProblemReport['category'];
+    severity: ProblemReport['severity'];
+    title: string;
+    description: string;
+    status: ProblemReport['status'];
+    resolution_note: string | null;
+    created_at: string;
+    resolved_at: string | null;
+    has_media: boolean;
+  }>;
+
+  const authReportById = new Map<string, { reporter_id: string | null; media_id: string | null }>();
+  for (const row of (authReportsRes.data ?? []) as Array<{
+    id: string;
+    reporter_id: string | null;
+    media_id: string | null;
+  }>) {
+    authReportById.set(row.id, {
+      reporter_id: row.reporter_id ?? null,
+      media_id: row.media_id ?? null,
+    });
+  }
+
   const openCountByCab = new Map<string, number>();
   const highSevByCab = new Set<string>();
 
@@ -157,30 +222,56 @@ export async function getVenueDetailBySlug(slug: string): Promise<VenueDetailBun
   });
 
   const reports: VenueProblemReportWithAuthor[] = rawReports.map((row) => {
-    const author = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
-    const cab = Array.isArray(row.venue_cabinets) ? row.venue_cabinets[0] : row.venue_cabinets;
+    const authorized = authReportById.get(row.id);
     return {
-      ...row,
-      reporter_username: author?.username ?? null,
-      cabinet_label: cab?.label ?? null,
+      id: row.id,
+      venue_id: row.venue_id,
+      cabinet_id: row.cabinet_id,
+      cabinet_label: row.cabinet_label ?? null,
+      category: row.category,
+      severity: row.severity,
+      title: row.title,
+      description: row.description,
+      status: row.status,
+      resolution_note: row.resolution_note,
+      created_at: row.created_at,
+      resolved_at: row.resolved_at,
+      has_media: Boolean(row.has_media),
+      is_own_report: Boolean(viewerUserId && authorized?.reporter_id === viewerUserId),
+      private_media_id: authorized?.media_id ?? null,
     };
   });
 
-  const revisions: VenueRevisionWithUsers[] = (revisionsRes.data ?? []).map((row) => {
-    const submitter = Array.isArray(row.submitter) ? row.submitter[0] : row.submitter;
-    const approver = Array.isArray(row.approver) ? row.approver[0] : row.approver;
-    return {
-      ...row,
-      submitted_by_username: submitter?.username ?? null,
-      approved_by_username: approver?.username ?? null,
-    };
-  });
+  const revisions: VenueRevisionWithUsers[] = (
+    (revisionsRes.data ?? []) as Array<{
+      id: string;
+      venue_id: string;
+      action: VenueRevision['action'];
+      summary: string;
+      created_at: string;
+    }>
+  ).map((row) => ({
+    id: row.id,
+    venue_id: row.venue_id,
+    action: row.action,
+    summary: row.summary,
+    created_at: row.created_at,
+    submitted_by_username: null,
+    approved_by_username: null,
+  }));
 
-  const threads: VenueForumThreadItem[] = (threadsRes.data ?? []).map((row) => {
-    const author = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+  const rawPhotos = photosRes.data ?? [];
+  const rawThreads = threadsRes.data ?? [];
+  const usernameMap = await fetchPublicUsernameMap(supabase, [
+    ...rawPhotos.map((row) => (row as { uploaded_by?: string | null }).uploaded_by),
+    ...rawThreads.map((row) => (row as { author_id?: string | null }).author_id),
+  ]);
+
+  const threads: VenueForumThreadItem[] = rawThreads.map((row) => {
     const cat = Array.isArray(row.forum_categories)
       ? row.forum_categories[0]
       : row.forum_categories;
+    const authorId = (row as { author_id?: string | null }).author_id ?? null;
     return {
       id: row.id,
       title: row.title,
@@ -188,17 +279,17 @@ export async function getVenueDetailBySlug(slug: string): Promise<VenueDetailBun
       is_pinned: row.is_pinned,
       is_locked: row.is_locked,
       last_activity_at: row.last_activity_at,
-      author_username: author?.username ?? null,
+      author_username: authorId ? (usernameMap.get(authorId) ?? null) : null,
       category_name: cat?.name ?? null,
     };
   });
 
-  const photos: VenuePhotoWithAuthor[] = (photosRes.data ?? []).map((row) => {
-    const author = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+  const photos: VenuePhotoWithAuthor[] = rawPhotos.map((row) => {
     const cab = Array.isArray(row.venue_cabinets) ? row.venue_cabinets[0] : row.venue_cabinets;
+    const uploaderId = (row as { uploaded_by?: string | null }).uploaded_by ?? null;
     return {
       ...row,
-      uploader_username: author?.username ?? null,
+      uploader_username: uploaderId ? (usernameMap.get(uploaderId) ?? null) : null,
       cabinet_label: cab?.label ?? null,
     };
   });
@@ -277,11 +368,10 @@ export async function getPublicVenueDetailBySlug(
       )
       .eq('venue_id', venue.id)
       .order('created_at', { ascending: true }),
-    supabase
-      .from('problem_reports')
-      .select('cabinet_id, severity, status')
-      .eq('venue_id', venue.id)
-      .in('status', ['open', 'acknowledged']),
+    supabase.rpc('get_public_venue_problem_reports', {
+      p_venue_id: venue.id,
+      p_limit: 100,
+    }),
     supabase
       .from('venue_photos')
       .select('id, cabinet_id, media_url, caption, photo_type, is_cover, created_at')
@@ -301,7 +391,13 @@ export async function getPublicVenueDetailBySlug(
     return { status: 'error', error: photosRes.error.message };
   }
 
-  const rawReports = reportsRes.data ?? [];
+  const rawReports = (
+    (reportsRes.data ?? []) as Array<{
+      cabinet_id: string | null;
+      severity: string;
+      status: string;
+    }>
+  ).filter((report) => report.status === 'open' || report.status === 'acknowledged');
   const openCountByCab = new Map<string, number>();
   const openHighSevByCab = new Set<string>();
   let openHighSeverityReportsCount = 0;

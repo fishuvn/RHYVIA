@@ -259,6 +259,12 @@ describe('Public venue HTTP API routes', () => {
       photos?: Record<string, unknown>[];
     }) {
       return {
+        rpc: async (fnName: string) => {
+          if (fnName === 'get_public_venue_problem_reports') {
+            return { data: options.reports ?? [], error: null };
+          }
+          throw new Error(`Unexpected rpc query: ${fnName}`);
+        },
         from: (table: string) => {
           if (table === 'venues') {
             return {

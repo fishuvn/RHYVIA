@@ -1,5 +1,6 @@
 'use server';
 
+import { headers } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
@@ -10,7 +11,17 @@ import {
   ok,
   type ActionResult,
 } from '@/lib/errors';
+import { extractTrustedClientIp, verifyTurnstileToken } from '@/lib/security/turnstile';
 import { problemReportSchema } from '@/lib/validation/schemas';
+
+async function resolveActionClientIp(): Promise<string | undefined> {
+  try {
+    const hdrs = await headers();
+    return extractTrustedClientIp(hdrs);
+  } catch {
+    return undefined;
+  }
+}
 
 const uuidSchema = z.string().uuid();
 const resolveOwnNoteSchema = z.string().trim().min(3, 'Add a brief resolution note.').max(1000);
@@ -26,10 +37,20 @@ export async function submitProblemReportAction(input: {
   mediaId?: string | null;
   mediaUrl?: string | null;
   mediaType?: 'image' | 'video' | null;
+  turnstileToken?: string | null;
 }): Promise<ActionResult<{ id: string }>> {
   const { profile } = await getCurrentUserWithProfile();
   const guard = checkWritePermission(profile);
   if (!guard.ok) return guard;
+
+  const turnstileCheck = await verifyTurnstileToken({
+    token: input.turnstileToken ?? null,
+    expectedAction: 'problem_report',
+    clientIp: await resolveActionClientIp(),
+  });
+  if (!turnstileCheck.ok) {
+    return fail('FORBIDDEN', turnstileCheck.message);
+  }
 
   if (input.mediaId && !uuidSchema.safeParse(input.mediaId).success) {
     return fail('VALIDATION_ERROR', 'Invalid media ID.');
