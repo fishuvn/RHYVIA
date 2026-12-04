@@ -895,19 +895,27 @@ try {
     });
     assert.equal(upsVpUserB.status, 403, `UPSERT /venue_photos as userB must fail (403), got ${upsVpUserB.status}: ${upsVpUserB.text}`);
 
+    // Seed MOD_U-owned valid media so mod UPSERT passes BEFORE INSERT and genuinely enters ON CONFLICT (id) DO UPDATE -> BEFORE UPDATE
+    const M_MOD_OWN_VP = '31700000-0000-4000-8000-000000000001';
+    const M_MOD_OWN_RM = '31700000-0000-4000-8000-000000000002';
+    insertMedia({ id: M_MOD_OWN_VP, ownerId: MOD_U, purpose: 'venue_photo', entityType: 'venue', entityId: VENUE_1 });
+    insertMedia({ id: M_MOD_OWN_RM, ownerId: MOD_U, purpose: 'report_media', entityType: 'problem_report', entityId: VENUE_1 });
+
     const upsVpMod = await restFetch('/venue_photos', tokens.mod, {
       method: 'POST',
       prefer: 'resolution=merge-duplicates',
-      body: { id: preIds.vpA, venue_id: VENUE_1, uploaded_by: MOD_U, media_url: 'https://x.test/u.jpg', media_id: M_PRE_VP_B, photo_type: 'atmosphere' },
+      body: { id: preIds.vpA, venue_id: VENUE_1, uploaded_by: MOD_U, media_url: 'https://x.test/u.jpg', media_id: M_MOD_OWN_VP, photo_type: 'atmosphere' },
     });
-    assert.equal(upsVpMod.status, 403, `UPSERT /venue_photos as mod must fail (403), got ${upsVpMod.status}: ${upsVpMod.text}`);
+    assert.equal(upsVpMod.status, 403, `UPSERT /venue_photos as mod (ON CONFLICT DO UPDATE) must fail (403), got ${upsVpMod.status}: ${upsVpMod.text}`);
+    assert.match(upsVpMod.text, /IMMUTABLE_VENUE_PHOTO_MEDIA|IMMUTABLE_VENUE_PHOTO_FIELDS/);
 
     const upsPrMod = await restFetch('/problem_reports', tokens.mod, {
       method: 'POST',
       prefer: 'resolution=merge-duplicates',
-      body: { id: preIds.prA, venue_id: VENUE_1, reporter_id: MOD_U, category: 'other', severity: 'low', title: 'Upsert PR', description: 'Upsert attempt on report.', media_id: M_PRE_RM_B },
+      body: { id: preIds.prA, venue_id: VENUE_1, reporter_id: MOD_U, category: 'other', severity: 'low', title: 'Upsert PR', description: 'Upsert attempt on report.', media_id: M_MOD_OWN_RM },
     });
-    assert.equal(upsPrMod.status, 403, `UPSERT /problem_reports as mod must fail (403), got ${upsPrMod.status}: ${upsPrMod.text}`);
+    assert.equal(upsPrMod.status, 403, `UPSERT /problem_reports as mod (ON CONFLICT DO UPDATE) must fail (403), got ${upsPrMod.status}: ${upsPrMod.text}`);
+    assert.match(upsPrMod.text, /IMMUTABLE_REPORT_FIELDS/);
 
     // A9 (F-4 #3): service_role JWT with forged `sub` claim fails closed (auth.uid() IS NULL required for v_is_privileged)
     const serviceRoleWithSub = signJwt({ role: 'service_role', sub: USER_B });
@@ -943,6 +951,9 @@ try {
       ['NULL uploaded_by + venue_id change', { uploaded_by: null, venue_id: VENUE_2 }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
       ['non-null owner reassignment to USER_B', { uploaded_by: USER_B }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
       ['non-null venue reassignment to VENUE_2', { venue_id: VENUE_2 }, 400, /INVALID_MEDIA_ENTITY_BINDING/],
+      ['non-null owner + deleted media_id', { media_id: M_F1_DELETED_VP }, 400, /MEDIA_NOT_ACTIVE/],
+      ['non-null owner + wrong-purpose report_media', { media_id: M_PRE_RM_A }, 400, /INVALID_MEDIA_PURPOSE/],
+      ['non-null owner + non-existent UUID (privileged P0002)', { media_id: M_NONEXISTENT }, 500, /MEDIA_NOT_FOUND/],
     ]) {
       const r = await restFetch(`/venue_photos?id=eq.${preIds.vpA}`, tokens.serviceRole, { method: 'PATCH', body });
       assert.equal(r.status, expectedStatus, `F-1 venue_photos (${desc}) expected ${expectedStatus}, got ${r.status}: ${r.text}`);
@@ -987,9 +998,13 @@ try {
     assert.match(badOrphanVp.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
     const badOrphanVpVenue = await restFetch(`/venue_photos?id=eq.${orphanVpId}`, tokens.serviceRole, { method: 'PATCH', body: { venue_id: VENUE_2 } });
     assert.equal(badOrphanVpVenue.status, 403, `Orphaned venue_photo venue_id change must fail (403), got ${badOrphanVpVenue.status}: ${badOrphanVpVenue.text}`);
+    assert.match(badOrphanVpVenue.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
     const badOrphanPr = await restFetch(`/problem_reports?id=eq.${orphanPrId}`, tokens.serviceRole, { method: 'PATCH', body: { media_id: M_F1_DELETED_VP } });
     assert.equal(badOrphanPr.status, 403, `Orphaned problem_report media_id attach must fail (403), got ${badOrphanPr.status}: ${badOrphanPr.text}`);
     assert.match(badOrphanPr.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
+    const badOrphanPrVenue = await restFetch(`/problem_reports?id=eq.${orphanPrId}`, tokens.serviceRole, { method: 'PATCH', body: { venue_id: VENUE_2 } });
+    assert.equal(badOrphanPrVenue.status, 403, `Orphaned problem_report venue_id change must fail (403), got ${badOrphanPrVenue.status}: ${badOrphanPrVenue.text}`);
+    assert.match(badOrphanPrVenue.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
 
     // Clean up temporary F-1 probe rows so exact pre-existing counts remain deterministic
     psql(`DELETE FROM public.venue_photos WHERE id = '${orphanVpId}'; DELETE FROM public.problem_reports WHERE id = '${orphanPrId}';`);

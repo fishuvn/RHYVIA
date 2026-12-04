@@ -167,6 +167,10 @@ describe('Staging target deployment safety guard', () => {
 
       if (operation === 'migrate') {
         expect(guardRes.plan.sqlFiles).toEqual([...diskMigrations, 'supabase/seed.sql']);
+      } else {
+        expect(guardRes.plan.sqlFiles).toEqual(
+          diskMigrations.filter((f) => f >= 'supabase/migrations/202612010001_')
+        );
       }
 
       const cliStdout = execFileSync(
