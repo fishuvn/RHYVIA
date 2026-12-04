@@ -720,7 +720,12 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(eAuth).toMatch(/CREATE TRIGGER trg_venue_photos_guard_media_attach/i);
     expect(eAuth).toMatch(/CREATE TRIGGER trg_problem_reports_guard_media_attach/i);
     expect(eAuth).toMatch(/CREATE TRIGGER trg_problem_reports_enqueue_media_delete/i);
+    expect(eAuth).toContain('AND (v_is_privileged OR owner_id = v_expected_owner_id)');
+    expect(eAuth).toContain('AND (NEW.uploaded_by IS NULL OR NEW.uploaded_by IS NOT DISTINCT FROM OLD.uploaded_by)');
+    expect(eAuth).toContain('AND (NEW.reporter_id IS NULL OR NEW.reporter_id IS NOT DISTINCT FROM OLD.reporter_id)');
     expect(postRestoreAcls).toContain("'guard_entity_media_attach'");
+    expect(postRestoreAcls).toContain("has_table_privilege('anon', 'public.media_deletion_outbox', 'TRUNCATE')");
+    expect(postRestoreAcls).toContain("has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRIGGER')");
     expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(eAuthDown).toMatch(/DROP FUNCTION IF EXISTS public\.guard_entity_media_attach\(\);/i);

@@ -788,7 +788,7 @@ try {
     assert.match(r5v.text, /IMMUTABLE_VENUE_PHOTO_FIELDS/);
     assert.equal(psql(`SELECT media_id || '|' || uploaded_by || '|' || venue_id FROM public.venue_photos WHERE id = '${preIds.vpB}';`), `${M_PRE_VP_B}|${USER_B}|${VENUE_1}`);
 
-    // A5c/A5d: moderator tries to mutate/clear problem_reports.media_id directly via PostgREST
+    // A5c/A5d/A5e: moderator tries to mutate/clear problem_reports.media_id, reporter_id, or venue_id directly via PostgREST
     const r5c = await restFetch(`/problem_reports?id=eq.${preIds.prA}`, tokens.mod, {
       method: 'PATCH',
       body: { media_id: M_PRE_RM_B },
@@ -801,7 +801,22 @@ try {
     });
     assert.equal(r5d.status, 403, `A5d mod direct report media_id clear must be 403, got ${r5d.status}: ${r5d.text}`);
     assert.match(r5d.text, /IMMUTABLE_REPORT_FIELDS/);
-    assert.equal(psql(`SELECT media_id FROM public.problem_reports WHERE id = '${preIds.prA}';`), M_PRE_RM_A);
+    const r5e = await restFetch(`/problem_reports?id=eq.${preIds.prA}`, tokens.mod, {
+      method: 'PATCH',
+      body: { reporter_id: USER_B },
+    });
+    assert.equal(r5e.status, 403, `A5e mod report reporter_id overwrite must be 403, got ${r5e.status}: ${r5e.text}`);
+    assert.match(r5e.text, /IMMUTABLE_REPORT_FIELDS/);
+    const r5f = await restFetch(`/problem_reports?id=eq.${preIds.prA}`, tokens.mod, {
+      method: 'PATCH',
+      body: { venue_id: VENUE_2 },
+    });
+    assert.equal(r5f.status, 403, `A5f mod report venue_id overwrite must be 403, got ${r5f.status}: ${r5f.text}`);
+    assert.match(r5f.text, /IMMUTABLE_REPORT_FIELDS/);
+    assert.equal(
+      psql(`SELECT media_id || '|' || reporter_id || '|' || venue_id FROM public.problem_reports WHERE id = '${preIds.prA}';`),
+      `${M_PRE_RM_A}|${USER_A}|${VENUE_1}`
+    );
 
     // A6: admin tries to attach foreign media or clear userA's avatar_media_id via profiles_update_admin
     const r6a = await restFetch(`/profiles?id=eq.${USER_A}`, tokens.admin, {
@@ -819,19 +834,165 @@ try {
     assert.match(r6b.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
     assert.equal(psql(`SELECT avatar_media_id FROM public.profiles WHERE id = '${USER_A}';`), M_PRE_AVATAR_A);
 
-    // A7: anon direct writes blocked
-    const r7a = await restFetch(`/profiles?id=eq.${USER_A}`, tokens.anon, {
-      method: 'PATCH',
-      prefer: 'return=representation',
-      body: { avatar_media_id: M_PRE_AVATAR_A },
-    });
-    assert.ok(r7a.status === 401 || r7a.status === 403 || (r7a.status === 200 && Array.isArray(r7a.json) && r7a.json.length === 0));
+    // A7: anon direct writes blocked (F-7: real attempted mutations + POST /profiles negative tests)
+    for (const badBody of [{ avatar_media_id: null }, { avatar_media_id: M_B_AVATAR }]) {
+      const r7a = await restFetch(`/profiles?id=eq.${USER_A}`, tokens.anon, {
+        method: 'PATCH',
+        prefer: 'return=representation',
+        body: badBody,
+      });
+      assert.ok(
+        r7a.status === 401 || r7a.status === 403 || (r7a.status === 200 && Array.isArray(r7a.json) && r7a.json.length === 0),
+        `A7a anon PATCH /profiles must reject or affect 0 rows, got ${r7a.status}: ${r7a.text}`
+      );
+    }
+    assert.equal(psql(`SELECT avatar_media_id FROM public.profiles WHERE id = '${USER_A}';`), M_PRE_AVATAR_A);
+
+    for (const [label, tok] of [
+      ['anon', tokens.anon],
+      ['userA', tokens.userA],
+      ['admin', tokens.admin],
+    ]) {
+      const rPostProfile = await restFetch('/profiles', tok, {
+        method: 'POST',
+        body: { id: '55555555-5555-4555-8555-555555555555', username: `forged_${label}`, avatar_media_id: M_PRE_AVATAR_A },
+      });
+      assert.ok(rPostProfile.status === 401 || rPostProfile.status === 403, `A7 POST /profiles as ${label} must be 401/403, got ${rPostProfile.status}: ${rPostProfile.text}`);
+    }
 
     const r7b = await restFetch('/venue_photos', tokens.anon, {
       method: 'POST',
       body: { venue_id: VENUE_1, uploaded_by: USER_A, media_url: 'https://x.test/a.jpg', media_id: M_PRE_VP_A, photo_type: 'atmosphere' },
     });
     assert.ok(r7b.status === 401 || r7b.status === 403, `A7b anon insert must be 401/403, got ${r7b.status}`);
+
+    // A8 (F-4 #1): PostgREST UPSERT (Prefer: resolution=merge-duplicates) across profiles, venue_photos, problem_reports
+    const upsProfileCross = await restFetch('/profiles', tokens.userB, {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates',
+      body: { id: USER_A, username: 'alice_media', avatar_media_id: M_B_AVATAR },
+    });
+    assert.equal(upsProfileCross.status, 403, `UPSERT /profiles cross-user must fail (403), got ${upsProfileCross.status}: ${upsProfileCross.text}`);
+
+    const upsProfileOwnVictim = await restFetch('/profiles', tokens.userB, {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates',
+      body: { id: USER_B, username: 'bob_media', avatar_media_id: M_PRE_AVATAR_A },
+    });
+    assert.equal(upsProfileOwnVictim.status, 403, `UPSERT /profiles own with victim media must fail (403), got ${upsProfileOwnVictim.status}: ${upsProfileOwnVictim.text}`);
+
+    const upsProfileAdmin = await restFetch('/profiles', tokens.admin, {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates',
+      body: { id: USER_A, username: 'alice_media', avatar_media_id: M_B_AVATAR },
+    });
+    assert.equal(upsProfileAdmin.status, 403, `UPSERT /profiles as admin on userA must fail (403), got ${upsProfileAdmin.status}: ${upsProfileAdmin.text}`);
+
+    const upsVpUserB = await restFetch('/venue_photos', tokens.userB, {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates',
+      body: { id: preIds.vpA, venue_id: VENUE_1, uploaded_by: USER_B, media_url: 'https://x.test/u.jpg', media_id: M_PRE_VP_B, photo_type: 'atmosphere' },
+    });
+    assert.equal(upsVpUserB.status, 403, `UPSERT /venue_photos as userB must fail (403), got ${upsVpUserB.status}: ${upsVpUserB.text}`);
+
+    const upsVpMod = await restFetch('/venue_photos', tokens.mod, {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates',
+      body: { id: preIds.vpA, venue_id: VENUE_1, uploaded_by: MOD_U, media_url: 'https://x.test/u.jpg', media_id: M_PRE_VP_B, photo_type: 'atmosphere' },
+    });
+    assert.equal(upsVpMod.status, 403, `UPSERT /venue_photos as mod must fail (403), got ${upsVpMod.status}: ${upsVpMod.text}`);
+
+    const upsPrMod = await restFetch('/problem_reports', tokens.mod, {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates',
+      body: { id: preIds.prA, venue_id: VENUE_1, reporter_id: MOD_U, category: 'other', severity: 'low', title: 'Upsert PR', description: 'Upsert attempt on report.', media_id: M_PRE_RM_B },
+    });
+    assert.equal(upsPrMod.status, 403, `UPSERT /problem_reports as mod must fail (403), got ${upsPrMod.status}: ${upsPrMod.text}`);
+
+    // A9 (F-4 #3): service_role JWT with forged `sub` claim fails closed (auth.uid() IS NULL required for v_is_privileged)
+    const serviceRoleWithSub = signJwt({ role: 'service_role', sub: USER_B });
+    const srSubProfile = await restFetch(`/profiles?id=eq.${USER_A}`, serviceRoleWithSub, {
+      method: 'PATCH',
+      body: { avatar_media_id: M_B_AVATAR },
+    });
+    assert.equal(srSubProfile.status, 403, `service_role JWT with forged sub on profiles must fail closed (403), got ${srSubProfile.status}: ${srSubProfile.text}`);
+    assert.match(srSubProfile.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
+
+    const srSubVp = await restFetch(`/venue_photos?id=eq.${preIds.vpA}`, serviceRoleWithSub, {
+      method: 'PATCH',
+      body: { media_id: M_PRE_VP_B },
+    });
+    assert.equal(srSubVp.status, 403, `service_role JWT with forged sub on venue_photos must fail closed (403), got ${srSubVp.status}: ${srSubVp.text}`);
+    assert.match(srSubVp.text, /IMMUTABLE_VENUE_PHOTO_MEDIA/);
+
+    // A10 (F-1 & F-4 #2): service_role UPDATE validation (owner/venue/NULL-owner bypasses blocked; legitimate FK SET NULL preserved)
+    const M_F1_DELETED_VP = '31800000-0000-4000-8000-000000000001';
+    const M_F1_DELETED_RM = '31800000-0000-4000-8000-000000000002';
+    const M_F1_VP_OK = '31800000-0000-4000-8000-000000000003';
+    const M_F1_RM_OK = '31800000-0000-4000-8000-000000000004';
+    insertMedia({ id: M_F1_DELETED_VP, ownerId: USER_A, purpose: 'venue_photo', status: 'deleted', deletionStatus: 'deleted', entityType: 'venue', entityId: VENUE_1 });
+    insertMedia({ id: M_F1_DELETED_RM, ownerId: USER_A, purpose: 'report_media', status: 'deleted', deletionStatus: 'deleted', entityType: 'problem_report', entityId: VENUE_1 });
+    insertMedia({ id: M_F1_VP_OK, ownerId: USER_A, purpose: 'venue_photo', entityType: 'venue', entityId: VENUE_1 });
+    insertMedia({ id: M_F1_RM_OK, ownerId: USER_A, purpose: 'report_media', entityType: 'problem_report', entityId: VENUE_1 });
+
+    // venue_photos F-1 negative cases under service_role
+    for (const [desc, body, expectedStatus, expectedRe] of [
+      ['NULL uploaded_by + private report_media + venue change', { uploaded_by: null, media_id: M_PRE_RM_B, venue_id: VENUE_2 }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['NULL uploaded_by + deleted venue_photo', { uploaded_by: null, media_id: M_F1_DELETED_VP }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['NULL uploaded_by + valid media_id change', { uploaded_by: null, media_id: M_F1_VP_OK }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['NULL uploaded_by + venue_id change', { uploaded_by: null, venue_id: VENUE_2 }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['non-null owner reassignment to USER_B', { uploaded_by: USER_B }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['non-null venue reassignment to VENUE_2', { venue_id: VENUE_2 }, 400, /INVALID_MEDIA_ENTITY_BINDING/],
+    ]) {
+      const r = await restFetch(`/venue_photos?id=eq.${preIds.vpA}`, tokens.serviceRole, { method: 'PATCH', body });
+      assert.equal(r.status, expectedStatus, `F-1 venue_photos (${desc}) expected ${expectedStatus}, got ${r.status}: ${r.text}`);
+      assert.match(r.text, expectedRe);
+    }
+
+    // problem_reports F-1 negative cases under service_role
+    for (const [desc, body, expectedStatus, expectedRe] of [
+      ['NULL reporter_id + deleted venue_photo + venue change', { reporter_id: null, media_id: M_F1_DELETED_VP, venue_id: VENUE_2 }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['NULL reporter_id + deleted report_media', { reporter_id: null, media_id: M_F1_DELETED_RM }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['NULL reporter_id + valid report_media change', { reporter_id: null, media_id: M_F1_RM_OK }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['NULL reporter_id + venue_id change', { reporter_id: null, venue_id: VENUE_2 }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['non-null reporter reassignment to USER_B', { reporter_id: USER_B }, 403, /FORBIDDEN_MEDIA_OWNERSHIP/],
+      ['non-null venue reassignment to VENUE_2', { venue_id: VENUE_2 }, 400, /INVALID_MEDIA_ENTITY_BINDING/],
+    ]) {
+      const r = await restFetch(`/problem_reports?id=eq.${preIds.prA}`, tokens.serviceRole, { method: 'PATCH', body });
+      assert.equal(r.status, expectedStatus, `F-1 problem_reports (${desc}) expected ${expectedStatus}, got ${r.status}: ${r.text}`);
+      assert.match(r.text, expectedRe);
+    }
+
+    // Already-orphaned venue_photos & problem_reports rows (NULL owner) STILL reject changing media_id/venue_id,
+    // while legitimate FK ON DELETE SET NULL (clearing ONLY uploaded_by/reporter_id with media_id & venue_id unchanged) succeeds!
+    const orphanVpId = psql(`
+      INSERT INTO public.venue_photos (venue_id, uploaded_by, media_url, media_id, photo_type)
+      VALUES ('${VENUE_1}', '${USER_A}', 'https://media-staging.rhyvia.app/f1-vp.jpg', '${M_F1_VP_OK}', 'atmosphere')
+      RETURNING id;
+    `);
+    const orphanPrId = psql(`
+      INSERT INTO public.problem_reports (venue_id, reporter_id, category, severity, title, description, media_id)
+      VALUES ('${VENUE_1}', '${USER_A}', 'other', 'low', 'F1 orphan PR', 'Testing legitimate SET NULL.', '${M_F1_RM_OK}')
+      RETURNING id;
+    `);
+    // Legitimate FK SET NULL equivalent (only owner -> NULL, media_id & venue_id unchanged) MUST succeed
+    const okSetNullVp = await restFetch(`/venue_photos?id=eq.${orphanVpId}`, tokens.serviceRole, { method: 'PATCH', body: { uploaded_by: null } });
+    assert.equal(okSetNullVp.status, 204, `Legitimate SET NULL on venue_photos.uploaded_by must succeed, got ${okSetNullVp.status}: ${okSetNullVp.text}`);
+    const okSetNullPr = await restFetch(`/problem_reports?id=eq.${orphanPrId}`, tokens.serviceRole, { method: 'PATCH', body: { reporter_id: null } });
+    assert.equal(okSetNullPr.status, 204, `Legitimate SET NULL on problem_reports.reporter_id must succeed, got ${okSetNullPr.status}: ${okSetNullPr.text}`);
+
+    // Now on already-orphaned rows, attempting to attach private/deleted media or swap venue_id MUST FAIL!
+    const badOrphanVp = await restFetch(`/venue_photos?id=eq.${orphanVpId}`, tokens.serviceRole, { method: 'PATCH', body: { media_id: M_PRE_RM_B } });
+    assert.equal(badOrphanVp.status, 403, `Orphaned venue_photo media_id attach must fail (403), got ${badOrphanVp.status}: ${badOrphanVp.text}`);
+    assert.match(badOrphanVp.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
+    const badOrphanVpVenue = await restFetch(`/venue_photos?id=eq.${orphanVpId}`, tokens.serviceRole, { method: 'PATCH', body: { venue_id: VENUE_2 } });
+    assert.equal(badOrphanVpVenue.status, 403, `Orphaned venue_photo venue_id change must fail (403), got ${badOrphanVpVenue.status}: ${badOrphanVpVenue.text}`);
+    const badOrphanPr = await restFetch(`/problem_reports?id=eq.${orphanPrId}`, tokens.serviceRole, { method: 'PATCH', body: { media_id: M_F1_DELETED_VP } });
+    assert.equal(badOrphanPr.status, 403, `Orphaned problem_report media_id attach must fail (403), got ${badOrphanPr.status}: ${badOrphanPr.text}`);
+    assert.match(badOrphanPr.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
+
+    // Clean up temporary F-1 probe rows so exact pre-existing counts remain deterministic
+    psql(`DELETE FROM public.venue_photos WHERE id = '${orphanVpId}'; DELETE FROM public.problem_reports WHERE id = '${orphanPrId}';`);
 
     // Verify exact DB post-state: zero unauthorized rows created, victim media untouched
     assert.equal(Number(psql(`SELECT count(*) FROM public.venue_photos;`)), vpCountBefore);
@@ -840,7 +1001,7 @@ try {
     assert.deepEqual(getMediaState(M_PRE_VP_A), { status: 'ready', deletion_status: 'active', outbox_count: 0, outbox_reasons: [] });
     assert.deepEqual(getMediaState(M_PRE_RM_A), { status: 'ready', deletion_status: 'active', outbox_count: 0, outbox_reasons: [] });
   }
-  console.log('[media-security] PASS: Matrix A (Cross-user attach rejection & anti-oracle).');
+  console.log('[media-security] PASS: Matrix A (Cross-user attach, anti-oracle, UPSERT, service_role+sub, F-1 NULL-owner & F-7 anon).');
 
   // ---------------------------------------------------------------------------
   // 3. Matrix B: Cross-user clear/delete & UNREFERENCED poisoned-row defense
@@ -1010,11 +1171,20 @@ try {
     const vpBefore = Number(psql(`SELECT count(*) FROM public.venue_photos;`));
     const prBefore = Number(psql(`SELECT count(*) FROM public.problem_reports;`));
 
-    // Profile rejects venue_photo, report_media, private-visibility avatar, & wrong-profile entity_id
+    // F-4 #4: entity_type mismatches (including 'venue_change_request')
+    const M_ENT_TYPE_AV_VENUE = '32500000-0000-4000-8000-000000000001';
+    const M_ENT_TYPE_VP_VCR = '32500000-0000-4000-8000-000000000002';
+    const M_ENT_TYPE_RM_VENUE = '32500000-0000-4000-8000-000000000003';
+    insertMedia({ id: M_ENT_TYPE_AV_VENUE, ownerId: USER_A, purpose: 'avatar', entityType: 'venue', entityId: USER_A });
+    insertMedia({ id: M_ENT_TYPE_VP_VCR, ownerId: USER_A, purpose: 'venue_photo', entityType: 'venue_change_request', entityId: VENUE_1 });
+    insertMedia({ id: M_ENT_TYPE_RM_VENUE, ownerId: USER_A, purpose: 'report_media', entityType: 'venue', entityId: VENUE_1 });
+
+    // Profile rejects venue_photo, report_media, private-visibility avatar, wrong entity_type, & wrong-profile entity_id
     for (const [wrongId, expectedMsg] of [
       [M_A_VP_2, /INVALID_MEDIA_PURPOSE/],
       [M_A_RM_2, /INVALID_MEDIA_PURPOSE/],
       [M_A_AVATAR_PRIVATE_VIS, /INVALID_MEDIA_PURPOSE/],
+      [M_ENT_TYPE_AV_VENUE, /INVALID_MEDIA_ENTITY_BINDING/],
       [M_A_AVATAR_WRONG_ENTITY, /INVALID_MEDIA_ENTITY_BINDING/],
     ]) {
       const res = await restFetch(`/profiles?id=eq.${USER_A}`, tokens.userA, {
@@ -1026,11 +1196,12 @@ try {
     }
     assert.equal(psql(`SELECT avatar_media_id FROM public.profiles WHERE id = '${USER_A}';`), M_PRE_AVATAR_A);
 
-    // venue_photos rejects avatar, report_media, private-visibility venue_photo, & wrong venue entity_id
+    // venue_photos rejects avatar, report_media, private-visibility venue_photo, venue_change_request entity_type, & wrong venue entity_id
     for (const [wrongId, expectedMsg] of [
       [M_A_AVATAR_2, /INVALID_MEDIA_PURPOSE/],
       [M_A_RM_2, /INVALID_MEDIA_PURPOSE/],
       [M_A_VP_PRIVATE_VIS, /INVALID_MEDIA_PURPOSE/],
+      [M_ENT_TYPE_VP_VCR, /INVALID_MEDIA_ENTITY_BINDING/],
       [M_A_VP_VENUE2, /INVALID_MEDIA_ENTITY_BINDING/],
     ]) {
       const res = await restFetch('/venue_photos', tokens.userA, {
@@ -1041,10 +1212,11 @@ try {
       assert.match(res.text, expectedMsg);
     }
 
-    // problem_reports rejects avatar, venue_photo, and report_media bound to VENUE_2
+    // problem_reports rejects avatar, venue_photo, wrong entity_type ('venue'), and report_media bound to VENUE_2
     for (const [wrongId, expectedMsg] of [
       [M_A_AVATAR_2, /INVALID_MEDIA_PURPOSE/],
       [M_A_VP_2, /INVALID_MEDIA_PURPOSE/],
+      [M_ENT_TYPE_RM_VENUE, /INVALID_MEDIA_ENTITY_BINDING/],
       [M_A_RM_VENUE2, /INVALID_MEDIA_ENTITY_BINDING/],
     ]) {
       const res = await restFetch('/problem_reports', tokens.userA, {
@@ -1057,8 +1229,20 @@ try {
 
     assert.equal(Number(psql(`SELECT count(*) FROM public.venue_photos;`)), vpBefore);
     assert.equal(Number(psql(`SELECT count(*) FROM public.problem_reports;`)), prBefore);
+
+    // F-4 #5: problem_reports self-bound entity_id = NEW.id succeeds cleanly
+    const PR_SELF_ID = '32600000-0000-4000-8000-000000000001';
+    const M_RM_SELF_BOUND = '32600000-0000-4000-8000-000000000002';
+    insertMedia({ id: M_RM_SELF_BOUND, ownerId: USER_A, purpose: 'report_media', entityType: 'problem_report', entityId: PR_SELF_ID });
+    const selfBoundRes = await restFetch('/problem_reports', tokens.userA, {
+      method: 'POST',
+      prefer: 'return=representation',
+      body: { id: PR_SELF_ID, venue_id: VENUE_1, reporter_id: USER_A, category: 'other', severity: 'low', title: 'Self-bound report', description: 'Report media bound directly to report ID.', media_id: M_RM_SELF_BOUND },
+    });
+    assert.equal(selfBoundRes.status, 201, `Self-bound problem_report (entity_id = NEW.id) must succeed (201), got ${selfBoundRes.status}: ${selfBoundRes.text}`);
+    assert.equal(selfBoundRes.json[0].media_id, M_RM_SELF_BOUND);
   }
-  console.log('[media-security] PASS: Matrix D (Wrong-purpose, visibility & entity-binding rejection).');
+  console.log('[media-security] PASS: Matrix D (Wrong-purpose, visibility, entity_type/venue_change_request, self-bound report & entity-binding).');
 
   // ---------------------------------------------------------------------------
   // 6. Matrix E: Non-ready / deleted / queued media rejection
@@ -1227,30 +1411,122 @@ try {
     assert.deepEqual(bmodDel.json, [], 'Banned moderator DELETE on venue_photos must affect 0 rows');
 
     // F6: Hosted GoTrue supabase_auth_admin DELETE FROM auth.users cascade with avatar + venue_photo + problem_report
-    // PLUS moderator takedown of the resulting orphaned venue_photo (uploaded_by IS NULL, owner_id IS NULL)
-    const cascadeVpId = psql(`
-      UPDATE public.profiles SET avatar_media_id = '${M_CASCADE_AVATAR}' WHERE id = '${CASCADE_U}';
-      INSERT INTO public.problem_reports (venue_id, reporter_id, category, severity, title, description, media_id)
-      VALUES ('${VENUE_1}', '${CASCADE_U}', 'other', 'low', 'Cascade report', 'Testing GoTrue auth.users delete.', '${M_CASCADE_RM}');
-      INSERT INTO public.venue_photos (venue_id, uploaded_by, media_url, media_id, photo_type)
-      VALUES ('${VENUE_1}', '${CASCADE_U}', 'https://media-staging.rhyvia.app/cas-vp.jpg', '${M_CASCADE_VP}', 'atmosphere')
+    // PLUS moderator takedown of orphaned venue_photo AND venue DELETE cascade for active + orphaned problem_reports
+    const vCasRm = psql(`
+      INSERT INTO public.venues (slug, name, address, city, country_code, lat, lng)
+      VALUES ('cas-rm-venue', 'Cas RM Venue', '3 St', 'Tokyo', 'JP', 35.3, 139.3)
       RETURNING id;
     `);
+    const M_VENUE_DEL_RM_OWNED = '31900000-0000-4000-8000-000000000001';
+    insertMedia({ id: M_VENUE_DEL_RM_OWNED, ownerId: USER_A, purpose: 'report_media', entityType: 'problem_report', entityId: vCasRm });
+    psql(`UPDATE public.media_objects SET entity_id = '${vCasRm}' WHERE id = '${M_CASCADE_RM}';`);
+
+    const cascadeIds = JSON.parse(
+      psql(`
+        WITH upd_p AS (
+          UPDATE public.profiles SET avatar_media_id = '${M_CASCADE_AVATAR}' WHERE id = '${CASCADE_U}' RETURNING id
+        ),
+        pr_cas AS (
+          INSERT INTO public.problem_reports (venue_id, reporter_id, category, severity, title, description, media_id)
+          VALUES ('${vCasRm}', '${CASCADE_U}', 'other', 'low', 'Cascade report', 'Testing GoTrue auth.users delete.', '${M_CASCADE_RM}')
+          RETURNING id
+        ),
+        pr_owned AS (
+          INSERT INTO public.problem_reports (venue_id, reporter_id, category, severity, title, description, media_id)
+          VALUES ('${vCasRm}', '${USER_A}', 'other', 'low', 'Owned venue cascade report', 'Testing venue DELETE cascade on owned report_media.', '${M_VENUE_DEL_RM_OWNED}')
+          RETURNING id
+        ),
+        vp_cas AS (
+          INSERT INTO public.venue_photos (venue_id, uploaded_by, media_url, media_id, photo_type)
+          VALUES ('${VENUE_1}', '${CASCADE_U}', 'https://media-staging.rhyvia.app/cas-vp.jpg', '${M_CASCADE_VP}', 'atmosphere')
+          RETURNING id
+        )
+        SELECT json_build_object('vpId', (SELECT id FROM vp_cas), 'prCasId', (SELECT id FROM pr_cas));
+      `)
+    );
     psql(`DELETE FROM auth.users WHERE id = '${CASCADE_U}';`, { user: 'supabase_auth_admin' });
     assert.deepEqual(
       getMediaState(M_CASCADE_AVATAR),
       { status: 'pending_delete', deletion_status: 'queued', outbox_count: 1, outbox_reasons: ['account_delete'] },
       'supabase_auth_admin auth.users cascade must enqueue avatar account_delete'
     );
-    assert.equal(psql(`SELECT COALESCE(uploaded_by::text, '') FROM public.venue_photos WHERE id = '${cascadeVpId}';`), '');
+    assert.equal(psql(`SELECT COALESCE(uploaded_by::text, '') FROM public.venue_photos WHERE id = '${cascadeIds.vpId}';`), '');
+    assert.equal(psql(`SELECT COALESCE(reporter_id::text, '') FROM public.problem_reports WHERE id = '${cascadeIds.prCasId}';`), '');
+    // Report media attached to surviving orphaned problem_report must remain ready/active until report/venue is deleted
+    assert.deepEqual(getMediaState(M_CASCADE_RM), { status: 'ready', deletion_status: 'active', outbox_count: 0, outbox_reasons: [] });
+
+    // Deleting the venue cascades BOTH orphaned (M_CASCADE_RM) AND owned (M_VENUE_DEL_RM_OWNED) problem_reports -> both enqueued!
+    psql(`DELETE FROM public.venues WHERE id = '${vCasRm}';`);
+    assert.deepEqual(
+      getMediaState(M_CASCADE_RM),
+      { status: 'pending_delete', deletion_status: 'queued', outbox_count: 1, outbox_reasons: ['entity_delete'] },
+      'Venue DELETE cascade must enqueue orphaned problem_reports.media_id'
+    );
+    assert.deepEqual(
+      getMediaState(M_VENUE_DEL_RM_OWNED),
+      { status: 'pending_delete', deletion_status: 'queued', outbox_count: 1, outbox_reasons: ['entity_delete'] },
+      'Venue DELETE cascade must enqueue owned problem_reports.media_id'
+    );
+
     // Moderator deletes the orphaned venue_photo -> MUST enqueue R2 cleanup cleanly (no silent orphan!)
-    const modDelOrphan = await restFetch(`/venue_photos?id=eq.${cascadeVpId}`, tokens.mod, { method: 'DELETE' });
+    const modDelOrphan = await restFetch(`/venue_photos?id=eq.${cascadeIds.vpId}`, tokens.mod, { method: 'DELETE' });
     assert.equal(modDelOrphan.status, 204, `Mod deleting orphaned venue_photo must succeed, got ${modDelOrphan.status}`);
     assert.deepEqual(
       getMediaState(M_CASCADE_VP),
       { status: 'pending_delete', deletion_status: 'queued', outbox_count: 1, outbox_reasons: ['entity_delete'] },
       'Mod deleting orphaned venue_photo must enqueue R2 cleanup'
     );
+
+    // F6b (F-4 #7): Moderator RPC regressions (mod_update_problem_report, mod_resolve_content_flag, approve_venue_change_request -> sync_approved_venue_photos)
+    const modUpdRep = await restFetch('/rpc/mod_update_problem_report', tokens.mod, {
+      method: 'POST',
+      body: { p_report_id: preIds.prA, p_status: 'acknowledged', p_resolution_note: 'Investigating hardware report.' },
+    });
+    assert.equal(modUpdRep.status, 200, `mod_update_problem_report must return 200, got ${modUpdRep.status}: ${modUpdRep.text}`);
+    assert.equal(psql(`SELECT status || '|' || media_id FROM public.problem_reports WHERE id = '${preIds.prA}';`), `acknowledged|${M_PRE_RM_A}`);
+
+    const flagId = psql(`
+      INSERT INTO public.content_flags (reporter_id, target_type, target_id, reason)
+      VALUES ('${USER_B}', 'problem_report', '${preIds.prA}', 'spam')
+      RETURNING id;
+    `);
+    const modResFlag = await restFetch('/rpc/mod_resolve_content_flag', tokens.mod, {
+      method: 'POST',
+      body: { p_flag_id: flagId, p_status: 'resolved', p_hide_target: true },
+    });
+    assert.equal(modResFlag.status, 200, `mod_resolve_content_flag(p_hide_target=true) must return 200, got ${modResFlag.status}: ${modResFlag.text}`);
+    assert.equal(psql(`SELECT status || '|' || media_id FROM public.problem_reports WHERE id = '${preIds.prA}';`), `dismissed|${M_PRE_RM_A}`);
+
+    const changeReqId = psql(`
+      INSERT INTO public.venue_change_requests (request_type, submitted_by, reason, payload)
+      VALUES (
+        'create_venue',
+        '${USER_A}',
+        'Adding new arcade listing for F-4 regression.',
+        jsonb_build_object(
+          'name', 'Synced Arcade',
+          'slug', 'synced-arcade-f4',
+          'address', '9-9 Ikebukuro',
+          'city', 'Tokyo',
+          'country_code', 'JP',
+          'lat', 35.729,
+          'lng', 139.710,
+          'photos', jsonb_build_array(
+            jsonb_build_object('media_url', 'https://media-staging.rhyvia.app/synced.jpg', 'caption', 'Synced entrance', 'photo_type', 'entrance')
+          )
+        )
+      )
+      RETURNING id;
+    `);
+    const approveRes = await restFetch('/rpc/approve_venue_change_request', tokens.mod, {
+      method: 'POST',
+      body: { p_request_id: changeReqId, p_review_note: 'Approved for F-4 regression.', p_mark_verified: true, p_force_apply: false },
+    });
+    assert.equal(approveRes.status, 200, `approve_venue_change_request + sync_approved_venue_photos must return 200, got ${approveRes.status}: ${approveRes.text}`);
+    const syncedCount = Number(
+      psql(`SELECT count(*) FROM public.venue_photos WHERE media_url = 'https://media-staging.rhyvia.app/synced.jpg' AND media_id IS NULL AND uploaded_by = '${USER_A}';`)
+    );
+    assert.equal(syncedCount, 1, 'sync_approved_venue_photos must insert synced venue_photos row cleanly with media_id IS NULL');
 
     // F7: service_role scoped outbox drain completes queued staging jobs cleanly
     const claimed = await restFetch('/rpc/claim_media_deletion_jobs', tokens.serviceRole, {
@@ -1745,7 +2021,39 @@ try {
     assert.equal(doneLateFail, 'completed', 'G5 terminal completed job must ignore late failure callback');
     assert.deepEqual(getMediaState(M_OB_OK), { status: 'deleted', deletion_status: 'deleted', outbox_count: 1, outbox_reasons: ['entity_delete'] });
   }
-  console.log('[media-security] PASS: Matrix G (All 6 real concurrent PostgreSQL interleavings + outbox collision/retry/dead-letter verified).');
+
+  // G6 (F-5): Unauthorized cross-user probe MUST NOT block on or lock victim's media_objects row
+  {
+    const M_F5_VICTIM = '34000000-0000-4000-8000-000000000031';
+    insertMedia({ id: M_F5_VICTIM, ownerId: USER_A, purpose: 'avatar', entityType: 'profile', entityId: USER_A });
+    const sLock = createInteractivePsqlSession('rhyvia_g6_victim_lock');
+    try {
+      sLock.send(`
+        BEGIN;
+        SELECT id FROM public.media_objects WHERE id = '${M_F5_VICTIM}' FOR UPDATE;
+        SELECT 'G6_VICTIM_LOCKED';
+      `);
+      await sLock.waitForMarker('G6_VICTIM_LOCKED');
+
+      const started = Date.now();
+      const probe = await restFetch(`/profiles?id=eq.${USER_B}`, tokens.userB, {
+        method: 'PATCH',
+        body: { avatar_media_id: M_F5_VICTIM },
+      });
+      const elapsedMs = Date.now() - started;
+      assert.equal(probe.status, 403, `G6 unauthorized probe must return 403, got ${probe.status}: ${probe.text}`);
+      assert.match(probe.text, /FORBIDDEN_MEDIA_OWNERSHIP/);
+      assert.ok(elapsedMs < 2000, `G6 unauthorized probe must NOT block on victim's FOR UPDATE lock (took ${elapsedMs}ms)`);
+
+      sLock.send(`COMMIT; SELECT 'G6_UNLOCKED';`);
+      await sLock.waitForMarker('G6_UNLOCKED');
+      const lockOut = await sLock.close();
+      assert.equal(lockOut.stderr.trim(), '', `G6 lock holder unexpected stderr: ${lockOut.stderr}`);
+    } finally {
+      await sLock.close().catch(() => {});
+    }
+  }
+  console.log('[media-security] PASS: Matrix G (All 7 real concurrent PostgreSQL interleavings + F-5 non-locking probe + outbox collision/retry/dead-letter verified).');
   console.log('[media-security] ALL MEDIA DELETION AUTH, POSTGREST & CONCURRENCY TESTS PASSED!');
 } finally {
   for (const name of [PGRST_CONTAINER, PG_CONTAINER]) {

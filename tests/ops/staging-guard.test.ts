@@ -120,6 +120,7 @@ describe('Staging target deployment safety guard', () => {
     expect(stdout).toContain(`Target Project Ref : ${SAMPLE_STAGING_REF}`);
     expect(stdout).toContain('DRY-RUN PASSED. No remote commands were executed.');
     expect(stdout).toContain('202612020001_m3_venue_discovery.sql');
+    expect(stdout).toContain('202612040003_gate_e_media_deletion_auth_hardening.sql');
 
     // Unclassified local ref must exit non-zero
     expect(() =>
@@ -138,6 +139,48 @@ describe('Staging target deployment safety guard', () => {
         stdio: 'pipe',
       })
     ).toThrow();
+  });
+
+  it('keeps scripts/staging-migrate.mjs, lib/ops/staging-guard.ts, and supabase/migrations/ in exact parity', () => {
+    const scriptPath = path.join(ROOT, 'scripts/staging-migrate.mjs');
+    const cleanEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: 'test',
+      PATH: process.env.PATH ?? '',
+    };
+
+    const diskMigrations = fs
+      .readdirSync(path.join(ROOT, 'supabase/migrations'))
+      .filter((f) => f.endsWith('.sql'))
+      .sort()
+      .map((f) => `supabase/migrations/${f}`);
+
+    for (const operation of ['migrate', 'reapply'] as const) {
+      const guardRes = validateStagingTarget({
+        projectRef: SAMPLE_STAGING_REF,
+        origin: ALLOWED_STAGING_ORIGIN,
+        operation,
+        prodProjectRef: SAMPLE_PROD_REF,
+        dryRun: true,
+      });
+      expect(guardRes.ok).toBe(true);
+      if (!guardRes.ok) continue;
+
+      if (operation === 'migrate') {
+        expect(guardRes.plan.sqlFiles).toEqual([...diskMigrations, 'supabase/seed.sql']);
+      }
+
+      const cliStdout = execFileSync(
+        process.execPath,
+        [scriptPath, '--project-ref', SAMPLE_STAGING_REF, '--operation', operation, '--dry-run'],
+        { env: cleanEnv, encoding: 'utf8' }
+      );
+      const cliFiles = cliStdout
+        .split('\n')
+        .map((line) => line.match(/^\s+-\s+(supabase\/\S+\.sql)\s*$/)?.[1])
+        .filter((file): file is string => Boolean(file));
+
+      expect(cliFiles).toEqual([...guardRes.plan.sqlFiles]);
+    }
   });
 });
 

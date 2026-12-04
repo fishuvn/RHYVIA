@@ -120,11 +120,10 @@ BEGIN
         END IF;
         RETURN NEW;
       ELSIF NEW.media_id IS NULL
-         OR NEW.uploaded_by IS NULL
          OR (
            NEW.media_id IS NOT DISTINCT FROM OLD.media_id
-           AND NEW.uploaded_by IS NOT DISTINCT FROM OLD.uploaded_by
            AND NEW.venue_id IS NOT DISTINCT FROM OLD.venue_id
+           AND (NEW.uploaded_by IS NULL OR NEW.uploaded_by IS NOT DISTINCT FROM OLD.uploaded_by)
          ) THEN
         RETURN NEW;
       END IF;
@@ -157,11 +156,10 @@ BEGIN
         END IF;
         RETURN NEW;
       ELSIF NEW.media_id IS NULL
-         OR NEW.reporter_id IS NULL
          OR (
            NEW.media_id IS NOT DISTINCT FROM OLD.media_id
-           AND NEW.reporter_id IS NOT DISTINCT FROM OLD.reporter_id
            AND NEW.venue_id IS NOT DISTINCT FROM OLD.venue_id
+           AND (NEW.reporter_id IS NULL OR NEW.reporter_id IS NOT DISTINCT FROM OLD.reporter_id)
          ) THEN
         RETURN NEW;
       END IF;
@@ -187,10 +185,14 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- Lock target media_objects row to serialize attach vs concurrent delete/enqueue
+  -- Lock target media_objects row to serialize attach vs concurrent delete/enqueue.
+  -- Scope the FOR UPDATE filter for non-privileged callers so unauthorized probes
+  -- never acquire row locks on another user's media_objects row while preserving the
+  -- identical 42501 FORBIDDEN_MEDIA_OWNERSHIP anti-oracle response.
   SELECT * INTO v_media
     FROM public.media_objects
    WHERE id = v_new_media_id
+     AND (v_is_privileged OR owner_id = v_expected_owner_id)
      FOR UPDATE;
 
   IF NOT FOUND THEN
