@@ -14,8 +14,18 @@ export type RouteAccessDecision =
       reason: 'unauthenticated' | 'banned' | 'forbidden';
     };
 
+export function normalizeRoutePathname(pathname: string): string {
+  const trimmed = pathname.trim().toLowerCase().replace(/\/{2,}/g, '/');
+  if (!trimmed || trimmed === '/') {
+    return '/';
+  }
+  const withoutTrailingSlash = trimmed.replace(/\/+$/, '');
+  return withoutTrailingSlash || '/';
+}
+
 function matchesPrefix(pathname: string, prefix: string): boolean {
-  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+  const normalized = normalizeRoutePathname(pathname);
+  return normalized === prefix || normalized.startsWith(`${prefix}/`);
 }
 
 export function evaluateRouteAccess(

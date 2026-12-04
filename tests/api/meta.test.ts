@@ -94,4 +94,115 @@ describe('GET /api/v1/meta', () => {
     const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
     expect(Object.keys(json).sort()).toEqual(Object.keys(fixture).sort());
   });
+
+  it('returns active maintenance with no-store Cache-Control when maintenance_active is true', async () => {
+    mockIsConfigured.mockReturnValue(true);
+    mockCreateClient.mockResolvedValue({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: {
+                min_android_version_code: 1,
+                recommended_android_version_code: 1,
+                min_ios_build: 1,
+                recommended_ios_build: 1,
+                maintenance_active: true,
+                maintenance_message: '  Database upgrade in progress.  ',
+                map_style_light_url: 'https://tiles.openfreemap.org/styles/liberty',
+                map_style_dark_url: 'https://tiles.openfreemap.org/styles/dark',
+                feature_flags: null,
+                updated_at: '2026-12-05T00:00:00.000Z',
+              },
+              error: null,
+            }),
+          }),
+        }),
+      }),
+    });
+
+    const res = await GET();
+    const json = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store, max-age=0');
+    expect(json.maintenance).toEqual({
+      active: true,
+      message: 'Database upgrade in progress.',
+    });
+  });
+
+  it('fails open with no-store Cache-Control when app_config row is missing or query fails, and clears stale inactive message', async () => {
+    mockIsConfigured.mockReturnValue(true);
+
+    // Missing row (data: null, error: null)
+    mockCreateClient.mockResolvedValueOnce({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: null, error: null }),
+          }),
+        }),
+      }),
+    });
+    const missingRes = await GET();
+    const missingJson = await missingRes.json();
+    expect(missingRes.status).toBe(200);
+    expect(missingRes.headers.get('Cache-Control')).toBe('no-store, max-age=0');
+    expect(missingJson.maintenance).toEqual({ active: false, message: null });
+
+    // Query error
+    mockCreateClient.mockResolvedValueOnce({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: null, error: { message: 'db down' } }),
+          }),
+        }),
+      }),
+    });
+    const errRes = await GET();
+    const errJson = await errRes.json();
+    expect(errRes.status).toBe(200);
+    expect(errRes.headers.get('Cache-Control')).toBe('no-store, max-age=0');
+    expect(errJson.maintenance).toEqual({ active: false, message: null });
+
+    // Thrown network error
+    mockCreateClient.mockRejectedValueOnce(new Error('network down'));
+    const throwRes = await GET();
+    const throwJson = await throwRes.json();
+    expect(throwRes.status).toBe(200);
+    expect(throwRes.headers.get('Cache-Control')).toBe('no-store, max-age=0');
+    expect(throwJson.maintenance).toEqual({ active: false, message: null });
+
+    // Inactive maintenance clears stale DB message and preserves public cache header
+    mockCreateClient.mockResolvedValueOnce({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: {
+                min_android_version_code: 1,
+                recommended_android_version_code: 1,
+                min_ios_build: 1,
+                recommended_ios_build: 1,
+                maintenance_active: false,
+                maintenance_message: 'Old stale message',
+                map_style_light_url: 'https://tiles.openfreemap.org/styles/liberty',
+                map_style_dark_url: 'https://tiles.openfreemap.org/styles/dark',
+                feature_flags: null,
+                updated_at: '2026-12-05T00:00:00.000Z',
+              },
+              error: null,
+            }),
+          }),
+        }),
+      }),
+    });
+    const inactiveRes = await GET();
+    const inactiveJson = await inactiveRes.json();
+    expect(inactiveRes.status).toBe(200);
+    expect(inactiveRes.headers.get('Cache-Control')).toContain('s-maxage=60');
+    expect(inactiveJson.maintenance).toEqual({ active: false, message: null });
+  });
 });
