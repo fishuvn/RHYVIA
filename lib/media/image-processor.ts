@@ -133,37 +133,75 @@ export function sniffImageMimeType(bytes: Uint8Array): AllowedMediaImageMime | n
   return null;
 }
 
-function parseExifOrientation(exifSegment: Uint8Array): number {
-  // Expected: "Exif\0\0" followed by TIFF header ("II" or "MM")
+/**
+ * Parses the EXIF Orientation tag (0x0112) from a raw JPEG APP1 payload.
+ * Returns:
+ * - `null` if the APP1 payload is not an EXIF segment (`Exif\0\0`) or has a malformed TIFF/IFD header
+ * - `1..8` if a valid EXIF header is present (defaults to `1` when tag 0x0112 is absent or invalid)
+ */
+export function parseExifOrientation(exifSegment: Uint8Array): number | null {
+  // Expected: "Exif\0\0" followed by 8-byte TIFF header ("II" or "MM", magic 42, IFD0 offset)
   if (exifSegment.length < 14 || asciiAt(exifSegment, 0, 6) !== 'Exif\0\0') {
-    return 1;
+    return null;
   }
   const tiffStart = 6;
   const endian = asciiAt(exifSegment, tiffStart, 2);
   const littleEndian = endian === 'II';
-  if (!littleEndian && endian !== 'MM') return 1;
+  if (!littleEndian && endian !== 'MM') return null;
 
   const read16 = (off: number) =>
     littleEndian ? readUint16LE(exifSegment, off) : readUint16BE(exifSegment, off);
   const read32 = (off: number) =>
     littleEndian ? readUint32LE(exifSegment, off) : readUint32BE(exifSegment, off);
 
-  if (read16(tiffStart + 2) !== 42) return 1;
+  if (read16(tiffStart + 2) !== 42) return null;
   const ifdOffset = read32(tiffStart + 4);
+  if (ifdOffset < 8) return null;
   const ifdPos = tiffStart + ifdOffset;
-  if (ifdPos + 2 > exifSegment.length) return 1;
+  if (ifdPos < tiffStart + 8 || ifdPos + 2 > exifSegment.length) return null;
 
   const entryCount = read16(ifdPos);
-  for (let i = 0; i < entryCount; i += 1) {
+  const maxEntries = Math.floor((exifSegment.length - (ifdPos + 2)) / 12);
+  const countToScan = Math.min(entryCount, maxEntries);
+  for (let i = 0; i < countToScan; i += 1) {
     const entryPos = ifdPos + 2 + i * 12;
-    if (entryPos + 12 > exifSegment.length) break;
     const tag = read16(entryPos);
     if (tag === 0x0112) {
+      const fieldType = read16(entryPos + 2);
+      const valueCount = read32(entryPos + 4);
+      // EXIF 2.32: Orientation tag MUST be SHORT (type 3), count 1, value 1..8
+      if (fieldType !== 3 || valueCount !== 1) return 1;
       const value = read16(entryPos + 8);
-      if (value >= 1 && value <= 8) return value;
+      return value >= 1 && value <= 8 ? value : 1;
     }
   }
   return 1;
+}
+
+/**
+ * Synthesizes a minimal 36-byte JPEG APP1 EXIF segment containing ONLY the
+ * TIFF IFD0 Orientation tag (0x0112) for valid non-default orientations (2..8).
+ * Contains zero GPS, camera, device, timestamp, thumbnail, or other metadata.
+ */
+export function buildMinimalOrientationExifSegment(orientation: number): Uint8Array {
+  if (!Number.isInteger(orientation) || orientation < 2 || orientation > 8) {
+    throw new RangeError(`Orientation must be an integer between 2 and 8; got ${orientation}.`);
+  }
+  return new Uint8Array([
+    0xff, 0xe1, // APP1 marker
+    0x00, 0x22, // Segment length = 34 (2 length bytes + 32 payload bytes)
+    0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // "Exif\0\0"
+    0x4d, 0x4d, // Big-endian TIFF ("MM")
+    0x00, 0x2a, // TIFF magic (42)
+    0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8 bytes from TIFF start
+    0x00, 0x01, // IFD0 entry count = 1
+    0x01, 0x12, // Tag 0x0112 (Orientation)
+    0x00, 0x03, // Type 3 (SHORT)
+    0x00, 0x00, 0x00, 0x01, // Count = 1
+    0x00, orientation, // Orientation value (2..8), left-aligned in BE 4-byte field
+    0x00, 0x00, // Value field padding
+    0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0 (no IFD1/thumbnail)
+  ]);
 }
 
 function inspectAndStripJpeg(bytes: Uint8Array): {
@@ -179,10 +217,15 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
   }
 
   const kept: Uint8Array[] = [bytes.subarray(0, 2)];
+  const MAX_PRE_SOS_SEGMENTS = 4096;
+  let segmentCount = 0;
+  let orientationInsertIndex = 1;
+  let seenNonApp0Segment = false;
   let pos = 2;
   let width = 0;
   let height = 0;
   let orientation = 1;
+  let parsedPrimaryExif = false;
   let metadataRemoved = false;
   let reachedSos = false;
 
@@ -197,14 +240,25 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
     const marker = bytes[pos];
     pos += 1;
 
+    segmentCount += 1;
+    if (segmentCount > MAX_PRE_SOS_SEGMENTS) {
+      return { ok: false, message: 'JPEG exceeds maximum pre-scan segment limit.' };
+    }
+
     // EOI
     if (marker === 0xd9) {
       kept.push(new Uint8Array([0xff, 0xd9]));
       break;
     }
 
-    // Standalone restart / TEM markers
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+    // Restart markers (RST0..RST7) are invalid outside entropy-coded SOS scan data (ITU-T T.81)
+    if (marker >= 0xd0 && marker <= 0xd7) {
+      return { ok: false, message: 'Unexpected JPEG restart marker before scan data.' };
+    }
+
+    // Standalone TEM marker
+    if (marker === 0x01) {
+      seenNonApp0Segment = true;
       kept.push(new Uint8Array([0xff, marker]));
       continue;
     }
@@ -251,13 +305,22 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
       (marker >= 0xe2 && marker <= 0xef);
 
     if (isMetadataMarker) {
-      if (marker === 0xe1) {
+      if (marker === 0xe1 && !parsedPrimaryExif) {
         const parsedOrientation = parseExifOrientation(segPayload);
-        if (parsedOrientation !== 1) orientation = parsedOrientation;
+        if (parsedOrientation !== null) {
+          orientation = parsedOrientation;
+          parsedPrimaryExif = true;
+        }
       }
       metadataRemoved = true;
     } else {
       kept.push(bytes.subarray(segStart, segEnd));
+      if (marker === 0xe0 && !seenNonApp0Segment) {
+        // Keep JFIF APP0 immediately after SOI; insert minimal Orientation APP1 right after APP0
+        orientationInsertIndex = kept.length;
+      } else {
+        seenNonApp0Segment = true;
+      }
     }
 
     pos = segEnd;
@@ -265,6 +328,12 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
 
   if (!reachedSos || width <= 0 || height <= 0) {
     return { ok: false, message: 'JPEG image missing valid frame dimensions or scan data.' };
+  }
+
+  // Re-emit a minimal Orientation-only EXIF APP1 segment for orientations 2..8 so
+  // portrait/mirrored photos render upright after stripping all identifying metadata.
+  if (orientation >= 2 && orientation <= 8) {
+    kept.splice(orientationInsertIndex, 0, buildMinimalOrientationExifSegment(orientation));
   }
 
   // Normalize reported display dimensions for rotated orientations (5..8 swap width & height)
@@ -550,6 +619,14 @@ export class LocalSafeImageProcessor implements MediaImageProcessor {
       }
       width = parsed.width;
       height = parsed.height;
+    }
+
+    if (sanitizedBytes.byteLength > input.maxBytes) {
+      return {
+        ok: false,
+        code: 'OVERSIZED',
+        message: `Sanitized image payload exceeds maximum allowed size (${input.maxBytes} bytes).`,
+      };
     }
 
     if (width > MEDIA_MAX_IMAGE_DIMENSION || height > MEDIA_MAX_IMAGE_DIMENSION) {

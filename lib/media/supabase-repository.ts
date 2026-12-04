@@ -176,6 +176,29 @@ export async function resolveMediaApiActor(request: Request): Promise<AuthGuardP
   return profile ?? null;
 }
 
+function toRepositoryError(
+  context: string,
+  error: { code?: string | null; message?: string | null }
+): MediaProviderError {
+  const detail = error.message?.trim() || 'unknown database error';
+  if (error.code === '42501') {
+    return new MediaProviderError('AUTH_ERROR', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 403,
+    });
+  }
+  if (error.code === '42P01' || error.code === 'PGRST205') {
+    return new MediaProviderError('UNCONFIGURED', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 503,
+    });
+  }
+  return new MediaProviderError('PROVIDER_ERROR', `${context}: ${detail}`, {
+    retryable: true,
+    httpStatus: 503,
+  });
+}
+
 export class SupabaseMediaRepository implements MediaRepository {
   constructor(private readonly admin: SupabaseClient) {}
 
@@ -185,7 +208,10 @@ export class SupabaseMediaRepository implements MediaRepository {
       .select('*')
       .eq('id', mediaId)
       .maybeSingle<MediaObjectRow>();
-    if (error || !data) return null;
+    if (error) {
+      throw toRepositoryError('Failed to look up media object', error);
+    }
+    if (!data) return null;
     return mapMediaRow(data);
   }
 
@@ -199,13 +225,19 @@ export class SupabaseMediaRepository implements MediaRepository {
       .eq('owner_id', ownerId)
       .eq('client_request_id', clientRequestId)
       .maybeSingle<MediaObjectRow>();
-    if (error || !data) return null;
+    if (error) {
+      throw toRepositoryError('Failed to look up media authorization by clientRequestId', error);
+    }
+    if (!data) return null;
     return mapMediaRow(data);
   }
 
   async getUserQuotaUsage(ownerId: string, windowSeconds: number): Promise<MediaUsageQuotaSnapshot> {
     const cutoff = new Date(Date.now() - windowSeconds * 1000).toISOString();
-    const [{ data: activeRows }, { count: recentCount }] = await Promise.all([
+    const [
+      { data: activeRows, error: activeError },
+      { count: recentCount, error: recentError },
+    ] = await Promise.all([
       this.admin
         .from('media_objects')
         .select('byte_size, expected_byte_size')
@@ -217,6 +249,13 @@ export class SupabaseMediaRepository implements MediaRepository {
         .eq('owner_id', ownerId)
         .gte('created_at', cutoff),
     ]);
+
+    if (activeError) {
+      throw toRepositoryError('Failed to query active media quota usage', activeError);
+    }
+    if (recentError) {
+      throw toRepositoryError('Failed to query recent media upload authorizations', recentError);
+    }
 
     let activeTotalBytes = 0;
     const rows = (activeRows ?? []) as Array<{ byte_size: number | null; expected_byte_size: number }>;
@@ -269,7 +308,10 @@ export class SupabaseMediaRepository implements MediaRepository {
       .single<MediaObjectRow>();
 
     if (error || !data) {
-      throw new Error(`Failed to create pending media object: ${error?.message ?? 'unknown'}`);
+      throw toRepositoryError(
+        'Failed to create pending media object',
+        error ?? { message: 'missing returned row' }
+      );
     }
     return mapMediaRow(data);
   }
@@ -281,7 +323,10 @@ export class SupabaseMediaRepository implements MediaRepository {
       .eq('id', mediaId)
       .eq('status', 'pending_upload')
       .select('id');
-    return !error && Array.isArray(data) && data.length === 1;
+    if (error) {
+      throw toRepositoryError('Failed to mark media object processing', error);
+    }
+    return Array.isArray(data) && data.length === 1;
   }
 
   async markReady(input: {
@@ -315,7 +360,10 @@ export class SupabaseMediaRepository implements MediaRepository {
       .single<MediaObjectRow>();
 
     if (error || !data) {
-      throw new Error(`Failed to mark media ready: ${error?.message ?? 'unknown'}`);
+      throw toRepositoryError(
+        'Failed to mark media ready',
+        error ?? { message: 'missing returned row' }
+      );
     }
     return mapMediaRow(data);
   }
@@ -324,9 +372,10 @@ export class SupabaseMediaRepository implements MediaRepository {
     const { error } = await this.admin
       .from('media_objects')
       .update({ status: 'failed', failure_code: failureCode.slice(0, 64) })
-      .eq('id', mediaId);
+      .eq('id', mediaId)
+      .eq('status', 'processing');
     if (error) {
-      throw new Error(`Failed to mark media failed: ${error.message}`);
+      throw toRepositoryError('Failed to mark media failed', error);
     }
   }
 
@@ -336,7 +385,50 @@ export class SupabaseMediaRepository implements MediaRepository {
       .update({ status: 'deleted', deletion_status: 'deleted', deleted_at: deletedAt })
       .eq('id', mediaId);
     if (error) {
-      throw new Error(`Failed to mark media deleted: ${error.message}`);
+      throw toRepositoryError('Failed to mark media deleted', error);
+    }
+  }
+
+  async detachMediaFromEntities(record: MediaObjectRecord): Promise<void> {
+    switch (record.purpose) {
+      case 'avatar': {
+        const { error } = await this.admin
+          .from('profiles')
+          .update({ avatar_media_id: null, avatar_url: null })
+          .eq('avatar_media_id', record.id);
+        if (error) {
+          throw toRepositoryError('Failed to clear profile avatar media reference', error);
+        }
+        return;
+      }
+      case 'venue_photo': {
+        const { error } = await this.admin
+          .from('venue_photos')
+          .delete()
+          .eq('media_id', record.id);
+        if (error) {
+          throw toRepositoryError('Failed to delete venue photo media reference', error);
+        }
+        return;
+      }
+      case 'report_media': {
+        const { error } = await this.admin
+          .from('problem_reports')
+          .update({ media_id: null, media_url: null, media_type: null })
+          .eq('media_id', record.id);
+        if (error) {
+          throw toRepositoryError('Failed to clear problem report media reference', error);
+        }
+        return;
+      }
+      default: {
+        const exhaustive: never = record.purpose;
+        throw new MediaProviderError(
+          'PROVIDER_ERROR',
+          `Unsupported media purpose for entity cleanup: ${String(exhaustive)}`,
+          { retryable: false, httpStatus: 500 }
+        );
+      }
     }
   }
 
@@ -354,7 +446,7 @@ export class SupabaseMediaRepository implements MediaRepository {
       .eq('id', input.mediaId)
       .neq('deletion_status', 'deleted');
     if (updateError) {
-      throw new Error(`Failed to queue media for deletion: ${updateError.message}`);
+      throw toRepositoryError('Failed to queue media for deletion', updateError);
     }
 
     const { error: insertError } = await this.admin.from('media_deletion_outbox').insert({
@@ -367,7 +459,7 @@ export class SupabaseMediaRepository implements MediaRepository {
       last_error_code: input.lastErrorCode?.slice(0, 64) ?? null,
     });
     if (insertError && insertError.code !== '23505') {
-      throw new Error(`Failed to enqueue media deletion outbox job: ${insertError.message}`);
+      throw toRepositoryError('Failed to enqueue media deletion outbox job', insertError);
     }
   }
 
@@ -549,7 +641,7 @@ export class SupabaseMediaRepository implements MediaRepository {
         })
         .eq('id', input.actorId);
       if (error) {
-        throw new Error(`Failed to attach avatar media to profile: ${error.message}`);
+        throw toRepositoryError('Failed to attach avatar media to profile', error);
       }
     } else if (input.record.purpose === 'venue_photo' && input.record.entityId && input.photoType) {
       const { error } = await this.admin.from('venue_photos').insert({
@@ -563,7 +655,7 @@ export class SupabaseMediaRepository implements MediaRepository {
         is_cover: false,
       });
       if (error) {
-        throw new Error(`Failed to attach venue photo media: ${error.message}`);
+        throw toRepositoryError('Failed to attach venue photo media', error);
       }
     }
   }

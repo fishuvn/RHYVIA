@@ -109,6 +109,7 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   ignoreSweepScope = false;
   markProcessingCalls: string[] = [];
   enqueueCalls: string[] = [];
+  detachCalls: string[] = [];
 
   async findById(mediaId: string): Promise<MediaObjectRecord | null> {
     return this.records.get(mediaId) ?? null;
@@ -154,6 +155,9 @@ class SharedInMemoryMediaRepository implements MediaRepository {
       rec.deletionStatus = 'deleted';
       rec.deletedAt = deletedAt;
     }
+  }
+  async detachMediaFromEntities(record: MediaObjectRecord): Promise<void> {
+    this.detachCalls.push(record.id);
   }
   async markPendingDeleteAndEnqueue(input: {
     mediaId: string;
@@ -325,7 +329,26 @@ describe('Gate E2.3 — R-01 Deterministic Media Storage Routing & Outbox Isolat
     }
     expect(stagingPublic.deletedKeys).toHaveLength(0);
     expect(stagingPrivate.deletedKeys).toHaveLength(0);
+    expect(repo.detachCalls).toHaveLength(0);
     expect(repo.records.get(prodRecord.id)?.deletionStatus).toBe('active');
+
+    // 1b. Even an already-deleted foreign-bucket production record must fail closed with
+    //     409 STORAGE_ROUTE_MISMATCH before touching shared entity tables via detachMediaFromEntities
+    const prodDeletedRecord = makeMediaRecord({
+      id: '33333333-3333-4333-8333-333333333399',
+      bucket: 'rhyvia',
+      objectKey: 'm/vp/2026/12/33333333-3333-4333-8333-333333333399/src.webp',
+      status: 'deleted',
+      deletionStatus: 'deleted',
+    });
+    repo.records.set(prodDeletedRecord.id, prodDeletedRecord);
+    const replayForeignRes = await stagingService.deleteMedia(USER_A, prodDeletedRecord.id);
+    expect(replayForeignRes.ok).toBe(false);
+    if (!replayForeignRes.ok) {
+      expect(replayForeignRes.httpStatus).toBe(409);
+      expect(replayForeignRes.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+    expect(repo.detachCalls).toHaveLength(0);
 
     // 2. Outbox job for production bucket 'rhyvia' forced into staging worker -> fails closed (UNKNOWN_BUCKET)
     repo.outbox.set('job-prod', {
