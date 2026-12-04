@@ -193,7 +193,13 @@ function toRepositoryError(
       httpStatus: 503,
     });
   }
-  if (error.code === '23505') {
+  if (error.code === 'P0002' || detail.includes('MEDIA_NOT_FOUND')) {
+    return new MediaProviderError('NOT_FOUND', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 404,
+    });
+  }
+  if (error.code === '23505' || (error.code === 'P0001' && detail.includes('MEDIA_NOT_ACTIVE'))) {
     return new MediaProviderError('CONFLICT', `${context}: ${detail}`, {
       retryable: false,
       httpStatus: 409,
@@ -779,8 +785,9 @@ export class SupabaseMediaRepository implements MediaRepository {
     cabinetId?: string | null;
   }): Promise<void> {
     // Re-verify the media record is still ready & active immediately before attaching.
-    // Note: without a DB-level RPC/trigger migration, this pre-check + post-write compensating
-    // detach narrows and cleans up concurrent delete races but is NOT atomic DB enforcement.
+    // Migration 202612040003 enforces atomic DB-level FOR UPDATE locking and ownership/purpose/
+    // active-state checks inside guard_entity_media_attach(); this pre-check + compensating
+    // detach provides defense-in-depth and preserves immediate 409 CONFLICT semantics.
     const latestMedia = await this.findById(input.record.id);
     if (!latestMedia || latestMedia.status !== 'ready' || latestMedia.deletionStatus !== 'active') {
       throw new MediaProviderError(

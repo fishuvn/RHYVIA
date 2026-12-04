@@ -217,6 +217,7 @@ try {
     'enqueue_notification',
     'consume_rate_limit',
     'enforce_write_rate_limit',
+    'guard_entity_media_attach',
     'guard_problem_report_media_update',
     'handle_new_user',
     'notify_on_forum_post',
@@ -282,8 +283,8 @@ try {
 
   for (const fn of definers) {
     assert.ok(
-      Array.isArray(fn.config) && fn.config.some((c) => c.includes('pg_temp')),
-      `${fn.name} missing pinned pg_temp search_path`
+      Array.isArray(fn.config) && fn.config.includes('search_path=public, extensions, pg_temp'),
+      `${fn.name} missing exact pinned search_path=public, extensions, pg_temp (got ${JSON.stringify(fn.config)})`
     );
     assert.equal(fn.pub, false, `${fn.name} must NOT grant EXECUTE to PUBLIC`);
     assert.equal(fn.svc, true, `${fn.name} must grant EXECUTE to service_role`);
@@ -333,6 +334,8 @@ try {
     `SELECT public.complete_notification_delivery('${USER_A}'::uuid, 'sent', NULL, NULL, false);`,
     `SELECT public.enqueue_notification('${USER_A}'::uuid, '${USER_B}'::uuid, 'forum_reply', 'Hi', 'Body', '/forum', NULL, NULL, 'k1');`,
     `SELECT public.consume_rate_limit('${USER_A}'::uuid, 'create_reply', 60, 10);`,
+    "SELECT * FROM public.claim_media_deletion_jobs(10, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']);",
+    `SELECT * FROM public.complete_media_deletion_job('${USER_A}'::uuid, true, NULL);`,
   ];
 
   for (const role of ['anon', 'authenticated']) {
@@ -374,6 +377,8 @@ try {
         GRANT EXECUTE ON FUNCTION public.complete_notification_delivery(uuid, text, text, timestamptz, boolean) TO anon, authenticated;
         GRANT EXECUTE ON FUNCTION public.enqueue_notification(uuid, uuid, text, text, text, text, text, uuid, text) TO anon, authenticated;
         GRANT EXECUTE ON FUNCTION public.consume_rate_limit(uuid, text, integer, integer) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.claim_media_deletion_jobs(integer, integer, text, text[]) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.complete_media_deletion_job(uuid, boolean, text) TO anon, authenticated;
         SET LOCAL ROLE ${role};
         SET LOCAL request.jwt.claim.sub = '${USER_A}';
         ${stmt}
@@ -384,7 +389,7 @@ try {
       assert.match(err, /FORBIDDEN/i, `Internal guard must reject ${role} with FORBIDDEN for: ${stmt}`);
     }
   }
-  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 4 service-only RPCs.');
+  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 6 service-only RPCs.');
 
   // -------------------------------------------------------------------------
   // 4. Positive tests: anon reads, authenticated triggers/RPCs, mod/admin, service_role
@@ -924,7 +929,35 @@ try {
         'auth_vr_sel', has_table_privilege('authenticated', 'public.venue_revisions', 'SELECT'),
         'auth_vr_ins', has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT'),
         'auth_vr_upd', has_table_privilege('authenticated', 'public.venue_revisions', 'UPDATE'),
-        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE')
+        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE'),
+        'anon_ob_sel', has_table_privilege('anon', 'public.media_deletion_outbox', 'SELECT'),
+        'anon_ob_ins', has_table_privilege('anon', 'public.media_deletion_outbox', 'INSERT'),
+        'anon_ob_upd', has_table_privilege('anon', 'public.media_deletion_outbox', 'UPDATE'),
+        'anon_ob_del', has_table_privilege('anon', 'public.media_deletion_outbox', 'DELETE'),
+        'anon_ob_trn', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'anon_ob_ref', has_table_privilege('anon', 'public.media_deletion_outbox', 'REFERENCES'),
+        'anon_ob_trg', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRIGGER'),
+        'auth_ob_sel', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'SELECT'),
+        'auth_ob_ins', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'INSERT'),
+        'auth_ob_upd', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'UPDATE'),
+        'auth_ob_del', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'DELETE'),
+        'auth_ob_trn', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'auth_ob_ref', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'REFERENCES'),
+        'auth_ob_trg', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRIGGER'),
+        'anon_mo_sel', has_table_privilege('anon', 'public.media_objects', 'SELECT'),
+        'anon_mo_ins', has_table_privilege('anon', 'public.media_objects', 'INSERT'),
+        'anon_mo_upd', has_table_privilege('anon', 'public.media_objects', 'UPDATE'),
+        'anon_mo_del', has_table_privilege('anon', 'public.media_objects', 'DELETE'),
+        'anon_mo_trn', has_table_privilege('anon', 'public.media_objects', 'TRUNCATE'),
+        'anon_mo_ref', has_table_privilege('anon', 'public.media_objects', 'REFERENCES'),
+        'anon_mo_trg', has_table_privilege('anon', 'public.media_objects', 'TRIGGER'),
+        'auth_mo_sel', has_table_privilege('authenticated', 'public.media_objects', 'SELECT'),
+        'auth_mo_ins', has_table_privilege('authenticated', 'public.media_objects', 'INSERT'),
+        'auth_mo_upd', has_table_privilege('authenticated', 'public.media_objects', 'UPDATE'),
+        'auth_mo_del', has_table_privilege('authenticated', 'public.media_objects', 'DELETE'),
+        'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
+        'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
+        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER')
       );
       `,
       { db: 'source_sb' }
@@ -942,6 +975,34 @@ try {
       auth_vr_ins: false,
       auth_vr_upd: false,
       auth_vr_del: false,
+      anon_ob_sel: false,
+      anon_ob_ins: false,
+      anon_ob_upd: false,
+      anon_ob_del: false,
+      anon_ob_trn: false,
+      anon_ob_ref: false,
+      anon_ob_trg: false,
+      auth_ob_sel: false,
+      auth_ob_ins: false,
+      auth_ob_upd: false,
+      auth_ob_del: false,
+      auth_ob_trn: false,
+      auth_ob_ref: false,
+      auth_ob_trg: false,
+      anon_mo_sel: true,
+      anon_mo_ins: false,
+      anon_mo_upd: false,
+      anon_mo_del: false,
+      anon_mo_trn: false,
+      anon_mo_ref: false,
+      anon_mo_trg: false,
+      auth_mo_sel: true,
+      auth_mo_ins: false,
+      auth_mo_upd: false,
+      auth_mo_del: false,
+      auth_mo_trn: false,
+      auth_mo_ref: false,
+      auth_mo_trg: false,
     },
     'M0-SEC-L1 pre-restore sanity: source_sb table privileges must match live posture'
   );
@@ -1077,7 +1138,35 @@ try {
         'auth_vr_sel', has_table_privilege('authenticated', 'public.venue_revisions', 'SELECT'),
         'auth_vr_ins', has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT'),
         'auth_vr_upd', has_table_privilege('authenticated', 'public.venue_revisions', 'UPDATE'),
-        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE')
+        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE'),
+        'anon_ob_sel', has_table_privilege('anon', 'public.media_deletion_outbox', 'SELECT'),
+        'anon_ob_ins', has_table_privilege('anon', 'public.media_deletion_outbox', 'INSERT'),
+        'anon_ob_upd', has_table_privilege('anon', 'public.media_deletion_outbox', 'UPDATE'),
+        'anon_ob_del', has_table_privilege('anon', 'public.media_deletion_outbox', 'DELETE'),
+        'anon_ob_trn', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'anon_ob_ref', has_table_privilege('anon', 'public.media_deletion_outbox', 'REFERENCES'),
+        'anon_ob_trg', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRIGGER'),
+        'auth_ob_sel', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'SELECT'),
+        'auth_ob_ins', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'INSERT'),
+        'auth_ob_upd', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'UPDATE'),
+        'auth_ob_del', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'DELETE'),
+        'auth_ob_trn', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'auth_ob_ref', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'REFERENCES'),
+        'auth_ob_trg', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRIGGER'),
+        'anon_mo_sel', has_table_privilege('anon', 'public.media_objects', 'SELECT'),
+        'anon_mo_ins', has_table_privilege('anon', 'public.media_objects', 'INSERT'),
+        'anon_mo_upd', has_table_privilege('anon', 'public.media_objects', 'UPDATE'),
+        'anon_mo_del', has_table_privilege('anon', 'public.media_objects', 'DELETE'),
+        'anon_mo_trn', has_table_privilege('anon', 'public.media_objects', 'TRUNCATE'),
+        'anon_mo_ref', has_table_privilege('anon', 'public.media_objects', 'REFERENCES'),
+        'anon_mo_trg', has_table_privilege('anon', 'public.media_objects', 'TRIGGER'),
+        'auth_mo_sel', has_table_privilege('authenticated', 'public.media_objects', 'SELECT'),
+        'auth_mo_ins', has_table_privilege('authenticated', 'public.media_objects', 'INSERT'),
+        'auth_mo_upd', has_table_privilege('authenticated', 'public.media_objects', 'UPDATE'),
+        'auth_mo_del', has_table_privilege('authenticated', 'public.media_objects', 'DELETE'),
+        'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
+        'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
+        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER')
       );
       `,
       { db: 'restore_verify' }
@@ -1147,7 +1236,7 @@ try {
   );
   assert.equal(Number(restoredRlsOffAfterDump), 0, 'NEW-H2: all 24 restored tables must retain RLS enabled');
   psql('DROP DATABASE restore_verify; DROP DATABASE source_sb;');
-  console.log('[pg-security] PASS: Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 disposable Supabase-default-privileges pg_dump/pg_restore + post_restore_reapply_acls.sql verified (42/42 RHYVIA definers + untouched rls_auto_enable + venue_revisions write revocations + 24/24 RLS).');
+  console.log(`[pg-security] PASS: Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 disposable Supabase-default-privileges pg_dump/pg_restore + post_restore_reapply_acls.sql verified (${expectedClassified.size}/${expectedClassified.size} RHYVIA definers + untouched rls_auto_enable + table write revocations + 24/24 RLS).`);
 
   // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
   // and re-applying all migrations + seed restores full schema & RLS cleanly.

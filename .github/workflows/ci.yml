@@ -72,6 +72,7 @@ jobs:
   pg-and-postgrest-security:
     name: PostgreSQL & PostgREST Privacy Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: verify
     steps:
       - name: Checkout repository
@@ -87,3 +88,6 @@ jobs:
 
       - name: Run Direct PostgREST HTTP Privacy Suite (7 Roles)
         run: node scripts/test-postgrest-privacy.mjs
+
+      - name: Run Media Deletion Auth, PostgREST & Concurrency Suite
+        run: node scripts/test-media-security.mjs

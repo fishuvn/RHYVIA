@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AuthGuardProfile } from '@/lib/errors';
+import { mapSupabaseActionError, type AuthGuardProfile } from '@/lib/errors';
 import type { MediaStorageProvider } from '@/lib/media/provider';
 import { MediaService } from '@/lib/media/service';
 import { SupabaseMediaRepository } from '@/lib/media/supabase-repository';
@@ -809,5 +809,83 @@ describe('H-3: SupabaseMediaRepository PostgREST Query-Chain & Filter Verificati
       httpStatus: 503,
       retryable: false,
     });
+  });
+
+  it('maps 202612040003 DB trigger error codes accurately in toRepositoryError and mapSupabaseActionError (F-3)', async () => {
+    const db = createPostgrestTestDb();
+    const repo = new SupabaseMediaRepository(db.admin);
+
+    const mediaId = '11111111-1111-4111-8111-111111111171';
+    const venueId = '44444444-4444-4444-8444-444444444471';
+    db.tables.media_objects.push(
+      makeMediaObjectRow({
+        id: mediaId,
+        owner_id: USER_A.id,
+        purpose: 'venue_photo',
+        status: 'ready',
+        deletion_status: 'active',
+        entity_type: 'venue',
+        entity_id: venueId,
+      })
+    );
+    const vpRec = (await repo.findById(mediaId))!;
+
+    const repoErrorCases: Array<{
+      dbError: DbError;
+      expected: { code: string; httpStatus: number; retryable: boolean };
+    }> = [
+      {
+        dbError: { code: 'P0002', message: 'MEDIA_NOT_FOUND' },
+        expected: { code: 'NOT_FOUND', httpStatus: 404, retryable: false },
+      },
+      {
+        dbError: { code: 'P0001', message: 'MEDIA_NOT_ACTIVE' },
+        expected: { code: 'CONFLICT', httpStatus: 409, retryable: false },
+      },
+      {
+        dbError: { code: 'P0001', message: 'INVALID_MEDIA_PURPOSE' },
+        expected: { code: 'INVALID_INPUT', httpStatus: 400, retryable: false },
+      },
+      {
+        dbError: { code: 'P0001', message: 'INVALID_MEDIA_ENTITY_BINDING' },
+        expected: { code: 'INVALID_INPUT', httpStatus: 400, retryable: false },
+      },
+      {
+        dbError: { code: '42501', message: 'FORBIDDEN_MEDIA_OWNERSHIP' },
+        expected: { code: 'AUTH_ERROR', httpStatus: 403, retryable: false },
+      },
+    ];
+
+    for (const { dbError, expected } of repoErrorCases) {
+      db.injectError('venue_photos:insert', dbError);
+      await expect(
+        repo.attachMediaToEntity({
+          record: vpRec,
+          actorId: USER_A.id,
+          canonicalUrl: 'https://media-staging.rhyvia.app/vp-err.png',
+          photoType: 'atmosphere',
+        })
+      ).rejects.toMatchObject(expected);
+    }
+
+    // Action-level error mapping in lib/errors.ts
+    const actionCases: Array<[DbError, string]> = [
+      [{ code: 'P0002', message: 'MEDIA_NOT_FOUND' }, 'NOT_FOUND'],
+      [{ code: 'P0001', message: 'MEDIA_NOT_ACTIVE' }, 'CONFLICT'],
+      [{ code: 'P0001', message: 'INVALID_MEDIA_PURPOSE' }, 'VALIDATION_ERROR'],
+      [{ code: 'P0001', message: 'INVALID_MEDIA_ENTITY_BINDING' }, 'VALIDATION_ERROR'],
+      [{ code: '42501', message: 'FORBIDDEN_MEDIA_OWNERSHIP' }, 'FORBIDDEN'],
+      [{ code: '42501', message: 'IMMUTABLE_VENUE_PHOTO_MEDIA' }, 'FORBIDDEN'],
+      [{ code: '42501', message: 'IMMUTABLE_VENUE_PHOTO_FIELDS' }, 'FORBIDDEN'],
+      [{ code: '42501', message: 'IMMUTABLE_REPORT_FIELDS' }, 'FORBIDDEN'],
+    ];
+
+    for (const [dbError, expectedCode] of actionCases) {
+      const res = mapSupabaseActionError('testAction', dbError, 'Fallback error.');
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe(expectedCode);
+      }
+    }
   });
 });
