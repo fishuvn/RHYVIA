@@ -142,6 +142,7 @@ export interface OutboxDrainBatchResult {
   retried: number;
   routingRejected?: number;
   completionErrors?: number;
+  budgetExhausted?: boolean;
 }
 
 const UUID_REGEX =
@@ -414,10 +415,22 @@ export class MediaService {
       return mapRepositoryError(caught, 'Could not verify existing media upload authorization.');
     }
     if (existing) {
+      // Fail closed on foreign-bucket/provider records BEFORE inspecting payload fields.
+      let existingStorage: MediaStorageProvider;
+      try {
+        existingStorage = this.resolveStorageRoute(existing.provider, existing.bucket);
+      } catch {
+        return err(
+          409,
+          'STORAGE_ROUTE_MISMATCH',
+          'Existing upload authorization belongs to a storage bucket not owned by this environment.'
+        );
+      }
       if (
         existing.purpose !== input.purpose ||
         existing.mimeType !== mimeType ||
-        existing.expectedByteSize !== input.byteSize
+        existing.expectedByteSize !== input.byteSize ||
+        existing.entityId !== entityId
       ) {
         return err(
           409,
@@ -430,16 +443,6 @@ export class MediaService {
           60,
           Math.floor((new Date(existing.uploadExpiresAt).getTime() - now.getTime()) / 1000)
         );
-        let existingStorage: MediaStorageProvider;
-        try {
-          existingStorage = this.resolveStorageRoute(existing.provider, existing.bucket);
-        } catch {
-          return err(
-            409,
-            'STORAGE_ROUTE_MISMATCH',
-            'Existing upload authorization belongs to a storage bucket not owned by this environment.'
-          );
-        }
         let grant: Awaited<ReturnType<MediaStorageProvider['createPresignedUpload']>>;
         try {
           grant = await existingStorage.createPresignedUpload({
@@ -740,6 +743,13 @@ export class MediaService {
       if (latest && (latest.status === 'deleted' || latest.status === 'pending_delete')) {
         return err(409, 'CONFLICT', 'Media object has already been deleted.');
       }
+      if (latest && latest.status === 'failed') {
+        return err(
+          409,
+          'CONFLICT',
+          'This upload failed verification. Request a new upload authorization.'
+        );
+      }
       return err(409, 'CONFLICT', 'Media upload is already being processed.', true);
     }
 
@@ -775,6 +785,24 @@ export class MediaService {
       if (!processed.ok) {
         await this.failAndScheduleCleanup(record, processed.code);
         return err(400, 'VALIDATION_ERROR', processed.message);
+      }
+
+      // Re-check media state immediately before writing sanitized bytes to R2 so a
+      // concurrent deleteMedia does not race with putObject and resurrect the object.
+      const preWrite = await this.repo.findById(record.id);
+      if (preWrite && preWrite.status === 'ready' && preWrite.deletionStatus === 'active') {
+        return completeReadyReplay(preWrite);
+      }
+      if (!preWrite || preWrite.status !== 'processing' || preWrite.deletionStatus !== 'active') {
+        if (preWrite?.status === 'failed') {
+          return err(
+            409,
+            'CONFLICT',
+            'This upload failed verification. Request a new upload authorization.',
+            false
+          );
+        }
+        return err(409, 'CONFLICT', 'Media object has already been deleted.', false);
       }
 
       // Always persist validated sanitized bytes with explicit authoritative Content-Type
@@ -816,9 +844,12 @@ export class MediaService {
       if (!finalized) {
         // Lost concurrency race (e.g. concurrent deleteMedia transitioned status out of
         // 'processing'). Clean up any just-written storage object and NEVER attach it.
+        let cleanupConfirmedOrQueued = false;
         try {
           const cleanupOutcome = await recordStorage.deleteObject(record.objectKey);
-          if (!cleanupOutcome.deleted) {
+          if (cleanupOutcome.deleted) {
+            cleanupConfirmedOrQueued = true;
+          } else {
             await this.repo.markPendingDeleteAndEnqueue({
               mediaId: record.id,
               provider: record.provider,
@@ -828,6 +859,7 @@ export class MediaService {
               lastErrorCode: 'RACE_CLEANUP_UNCONFIRMED',
               forceEnqueueIfDeleted: true,
             });
+            cleanupConfirmedOrQueued = true;
           }
         } catch {
           try {
@@ -840,9 +872,18 @@ export class MediaService {
               lastErrorCode: 'RACE_CLEANUP_FAILED',
               forceEnqueueIfDeleted: true,
             });
+            cleanupConfirmedOrQueued = true;
           } catch {
-            // Best-effort cleanup; caller still receives deterministic 409 CONFLICT
+            cleanupConfirmedOrQueued = false;
           }
+        }
+        if (!cleanupConfirmedOrQueued) {
+          return err(
+            503,
+            'INTERNAL_ERROR',
+            'Media upload was superseded while finalizing, and storage cleanup could not be queued. Please retry deletion.',
+            true
+          );
         }
         return err(
           409,
@@ -903,18 +944,45 @@ export class MediaService {
       };
     } catch (caught) {
       const failureCode = caught instanceof MediaProviderError ? caught.code : 'PROCESSING_ERROR';
+      // Always schedule durable R2 cleanup when finalizing fails so uploaded/oversized
+      // objects are never orphaned, and NEVER return retryable: true on a terminal
+      // 'failed'/'pending_delete'/'deleted' record whose next /complete call would hit 409.
       try {
-        await this.repo.markFailed(record.id, failureCode);
+        await this.failAndScheduleCleanup(record, failureCode);
       } catch {
-        // Best-effort status transition; do not mask the structured error response on DB outage
+        // Best-effort cleanup; do not mask the structured error response on DB outage
       }
       if (caught instanceof MediaProviderError) {
+        if (caught.code === 'PAYLOAD_TOO_LARGE') {
+          return err(
+            400,
+            'VALIDATION_ERROR',
+            'Unsupported media MIME type or byte size exceeds policy limit.',
+            false
+          );
+        }
+        if (caught.code === 'INVALID_INPUT') {
+          return err(
+            400,
+            'VALIDATION_ERROR',
+            'Uploaded media metadata failed validation. Request a new upload authorization.',
+            false
+          );
+        }
+        if (caught.code === 'CONFLICT') {
+          return err(
+            409,
+            'CONFLICT',
+            'Media upload conflicted with an existing state. Request a new upload authorization.',
+            false
+          );
+        }
         if (caught.code === 'RATE_LIMITED') {
           return err(
             caught.httpStatus && caught.httpStatus >= 400 ? caught.httpStatus : 429,
             'RATE_LIMITED',
-            'Media storage is temporarily rate limited. Please retry shortly.',
-            true
+            'Media storage is temporarily rate limited. Request a new upload authorization shortly.',
+            false
           );
         }
         if (caught.code === 'AUTH_ERROR') {
@@ -926,11 +994,16 @@ export class MediaService {
         return err(
           caught.httpStatus && caught.httpStatus >= 400 ? caught.httpStatus : 502,
           'INTERNAL_ERROR',
-          'Could not finalize uploaded media.',
-          caught.retryable
+          'Could not finalize uploaded media. Request a new upload authorization.',
+          false
         );
       }
-      return err(500, 'INTERNAL_ERROR', 'Could not finalize uploaded media.', true);
+      return err(
+        500,
+        'INTERNAL_ERROR',
+        'Could not finalize uploaded media. Request a new upload authorization.',
+        false
+      );
     }
   }
 
@@ -1301,23 +1374,30 @@ export class MediaService {
    */
   async processDeletionOutboxBatch(
     limit = 25,
-    leaseSeconds = 60
+    leaseSeconds = 60,
+    options?: { deadlineMs?: number; maxDurationMs?: number; claimBatchSize?: number }
   ): Promise<OutboxDrainBatchResult> {
     const scopes = this.getOwnedStorageScopes();
-    const jobs: MediaDeletionOutboxRecord[] = [];
-    let remaining = limit;
+    const deadlineMs =
+      options?.deadlineMs ??
+      (options?.maxDurationMs !== undefined
+        ? this.now().getTime() + Math.max(0, options.maxDurationMs)
+        : undefined);
+    // When a wall-clock execution deadline is enforced, claim in bounded micro-batches
+    // (default 1 job per claim) so a slow R2 timeout can never strand dozens of already-claimed
+    // jobs in 'processing' when the execution budget runs out.
+    const claimChunkSize = Math.max(
+      1,
+      Math.min(options?.claimBatchSize ?? (deadlineMs !== undefined ? 1 : limit), Math.max(1, limit))
+    );
 
-    for (const scope of scopes) {
-      if (remaining <= 0) break;
-      const batch = await this.repo.claimDeletionJobs(remaining, leaseSeconds, scope);
-      jobs.push(...batch);
-      remaining -= batch.length;
-    }
-
+    let claimed = 0;
     let completed = 0;
     let retried = 0;
     let routingRejected = 0;
     let completionErrors = 0;
+    let budgetExhausted = false;
+    let remaining = limit;
 
     const recordCompletion = async (
       jobId: string,
@@ -1339,7 +1419,7 @@ export class MediaService {
       }
     };
 
-    for (const job of jobs) {
+    const processSingleJob = async (job: MediaDeletionOutboxRecord): Promise<void> => {
       let jobStorage: MediaStorageProvider;
       try {
         jobStorage = this.resolveStorageRoute(job.provider, job.bucket);
@@ -1349,7 +1429,7 @@ export class MediaService {
         routingRejected += 1;
         const persisted = await recordCompletion(job.id, false, errorCode);
         if (persisted) retried += 1;
-        continue;
+        return;
       }
 
       // 1. Execute remote object deletion independently from DB completion
@@ -1402,14 +1482,40 @@ export class MediaService {
         if (jobSucceeded) completed += 1;
         else retried += 1;
       }
+    };
+
+    for (const scope of scopes) {
+      while (remaining > 0) {
+        if (deadlineMs !== undefined && this.now().getTime() >= deadlineMs) {
+          budgetExhausted = true;
+          break;
+        }
+        const toClaim = Math.min(remaining, claimChunkSize);
+        const batch = await this.repo.claimDeletionJobs(toClaim, leaseSeconds, scope);
+        if (batch.length === 0) {
+          break;
+        }
+        claimed += batch.length;
+        remaining -= batch.length;
+        for (const job of batch) {
+          await processSingleJob(job);
+        }
+        if (batch.length < toClaim) {
+          break;
+        }
+      }
+      if (budgetExhausted || remaining <= 0) {
+        break;
+      }
     }
 
     return {
-      claimed: jobs.length,
+      claimed,
       completed,
       retried,
       ...(routingRejected > 0 ? { routingRejected } : {}),
       ...(completionErrors > 0 ? { completionErrors } : {}),
+      ...(budgetExhausted ? { budgetExhausted: true } : {}),
     };
   }
 

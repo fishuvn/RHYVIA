@@ -235,7 +235,9 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
   let seenNonApp0Segment = false;
   let seenJfifApp0 = false;
   let seenSof = false;
+  let sofMarker = 0;
   let sofComponentCount = 0;
+  const sofComponentIds = new Set<number>();
   let adobeApp14Payload: Uint8Array | null = null;
   let adobeColorTransform: number | null = null;
   let pos = 2;
@@ -321,9 +323,35 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
       if (
         scanComponents < 1 ||
         scanComponents > 4 ||
+        scanComponents > sofComponentCount ||
         segPayload.length !== 4 + scanComponents * 2
       ) {
         return { ok: false, message: 'Malformed JPEG SOS header length.' };
+      }
+      const seenScanComponents = new Set<number>();
+      for (let j = 0; j < scanComponents; j += 1) {
+        const compBase = 1 + j * 2;
+        const cs = segPayload[compBase];
+        const td = segPayload[compBase + 1] >> 4;
+        const ta = segPayload[compBase + 1] & 0x0f;
+        if (!sofComponentIds.has(cs) || seenScanComponents.has(cs) || td > 3 || ta > 3) {
+          return { ok: false, message: 'Malformed JPEG SOS component specification.' };
+        }
+        seenScanComponents.add(cs);
+      }
+      const spectralBase = 1 + scanComponents * 2;
+      const ss = segPayload[spectralBase];
+      const se = segPayload[spectralBase + 1];
+      const ah = segPayload[spectralBase + 2] >> 4;
+      const al = segPayload[spectralBase + 2] & 0x0f;
+      if (ss > se || se > 63 || ah > 13 || al > 13) {
+        return { ok: false, message: 'Malformed JPEG SOS spectral or approximation bounds.' };
+      }
+      if (
+        (sofMarker === 0xc0 || sofMarker === 0xc1) &&
+        (ss !== 0 || se !== 63 || ah !== 0 || al !== 0)
+      ) {
+        return { ok: false, message: 'Invalid JPEG SOS spectral parameters for sequential frame.' };
       }
 
       let scanPos = segEnd;
@@ -385,8 +413,8 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
         return { ok: false, message: 'Truncated JPEG SOF frame.' };
       }
       const precision = segPayload[0];
-      if (precision !== 8 && precision !== 12) {
-        return { ok: false, message: 'Unsupported JPEG sample precision.' };
+      if (precision !== 8) {
+        return { ok: false, message: 'Unsupported JPEG sample precision (only 8-bit is supported).' };
       }
       const componentCount = segPayload[5];
       if (
@@ -396,11 +424,23 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
       ) {
         return { ok: false, message: 'Malformed JPEG SOF frame length.' };
       }
+      for (let i = 0; i < componentCount; i += 1) {
+        const compBase = 6 + i * 3;
+        const ci = segPayload[compBase];
+        const hi = segPayload[compBase + 1] >> 4;
+        const vi = segPayload[compBase + 1] & 0x0f;
+        const tqi = segPayload[compBase + 2];
+        if (sofComponentIds.has(ci) || hi < 1 || hi > 4 || vi < 1 || vi > 4 || tqi > 3) {
+          return { ok: false, message: 'Malformed JPEG SOF component specification.' };
+        }
+        sofComponentIds.add(ci);
+      }
       height = readUint16BE(segPayload, 1);
       width = readUint16BE(segPayload, 3);
       if (width <= 0 || height <= 0) {
         return { ok: false, message: 'JPEG image missing valid frame dimensions.' };
       }
+      sofMarker = marker;
       sofComponentCount = componentCount;
       seenSof = true;
       seenNonApp0Segment = true;
@@ -410,9 +450,61 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
     }
 
     // Required structural coding tables (valid both before and between progressive scans):
-    // DHT (0xC4), DQT (0xDB), DRI (0xDD).
-    if (marker === 0xc4 || marker === 0xdb || marker === 0xdd) {
-      if (marker === 0xdd && segPayload.length !== 2) {
+    // DQT (0xDB), DHT (0xC4), DRI (0xDD), validated strictly per ITU-T T.81 §B.2.4.
+    if (marker === 0xdb) {
+      if (segPayload.length === 0) {
+        return { ok: false, message: 'Empty JPEG DQT segment.' };
+      }
+      let off = 0;
+      while (off < segPayload.length) {
+        const pq = segPayload[off] >> 4;
+        const tq = segPayload[off] & 0x0f;
+        if (pq > 1 || tq > 3) {
+          return { ok: false, message: 'Malformed JPEG DQT precision or table identifier.' };
+        }
+        const tableLen = 1 + 64 * (pq + 1);
+        if (off + tableLen > segPayload.length) {
+          return { ok: false, message: 'Truncated or malformed JPEG DQT table payload.' };
+        }
+        off += tableLen;
+      }
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
+    }
+
+    if (marker === 0xc4) {
+      if (segPayload.length === 0) {
+        return { ok: false, message: 'Empty JPEG DHT segment.' };
+      }
+      let off = 0;
+      while (off < segPayload.length) {
+        if (off + 17 > segPayload.length) {
+          return { ok: false, message: 'Truncated JPEG DHT table header.' };
+        }
+        const tc = segPayload[off] >> 4;
+        const th = segPayload[off] & 0x0f;
+        if (tc > 1 || th > 3) {
+          return { ok: false, message: 'Malformed JPEG DHT class or table identifier.' };
+        }
+        let symbolCount = 0;
+        for (let i = 1; i <= 16; i += 1) {
+          symbolCount += segPayload[off + i];
+        }
+        if (symbolCount > 256 || off + 17 + symbolCount > segPayload.length) {
+          return { ok: false, message: 'Truncated or oversized JPEG DHT symbol table.' };
+        }
+        off += 17 + symbolCount;
+      }
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
+    }
+
+    if (marker === 0xdd) {
+      if (segPayload.length !== 2) {
         return { ok: false, message: 'Malformed JPEG DRI segment length.' };
       }
       seenNonApp0Segment = true;

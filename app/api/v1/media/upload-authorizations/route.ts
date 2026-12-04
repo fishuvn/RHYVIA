@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import {
+  MAX_MEDIA_REQUEST_BODY_BYTES,
+  readBoundedTextBody,
+} from '@/lib/media/request-body';
+import {
   createConfiguredMediaService,
   resolveMediaApiActor,
 } from '@/lib/media/supabase-repository';
@@ -30,6 +34,16 @@ export async function POST(request: Request) {
         { status: 401, headers: ERROR_HEADERS }
       );
     }
+    if (actor.is_banned) {
+      return NextResponse.json(
+        {
+          code: 'SUSPENDED',
+          error: 'Your account is suspended and cannot upload media.',
+          retryable: false,
+        },
+        { status: 403, headers: ERROR_HEADERS }
+      );
+    }
 
     const configured = createConfiguredMediaService();
     if (!configured.ok) {
@@ -46,9 +60,29 @@ export async function POST(request: Request) {
       );
     }
 
+    const bodyRead = await readBoundedTextBody(request, MAX_MEDIA_REQUEST_BODY_BYTES);
+    if (!bodyRead.ok) {
+      return NextResponse.json(
+        {
+          code: 'VALIDATION_ERROR',
+          error: bodyRead.tooLarge
+            ? 'Upload authorization payload exceeds maximum allowed size.'
+            : 'Invalid JSON request body.',
+          retryable: false,
+        },
+        { status: bodyRead.tooLarge ? 413 : 400, headers: ERROR_HEADERS }
+      );
+    }
+    if (bodyRead.text.trim().length === 0) {
+      return NextResponse.json(
+        { code: 'VALIDATION_ERROR', error: 'Invalid JSON request body.', retryable: false },
+        { status: 400, headers: ERROR_HEADERS }
+      );
+    }
+
     let body: unknown;
     try {
-      body = await request.json();
+      body = JSON.parse(bodyRead.text);
     } catch {
       return NextResponse.json(
         { code: 'VALIDATION_ERROR', error: 'Invalid JSON request body.', retryable: false },

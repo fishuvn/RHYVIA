@@ -84,14 +84,16 @@ export async function POST(request: Request) {
     const options = parseOutboxDrainOptions(request);
     const swept = await configured.service.sweepExpiredPendingUploads(options.sweepLimit);
     const elapsedAfterSweep = Date.now() - startedAt;
-    const budgetExhausted = elapsedAfterSweep >= options.maxDurationMs;
+    const preDrainBudgetExhausted = elapsedAfterSweep >= options.maxDurationMs;
 
-    const drained = budgetExhausted
+    const drained = preDrainBudgetExhausted
       ? { claimed: 0, completed: 0, retried: 0 }
       : await configured.service.processDeletionOutboxBatch(
           options.drainLimit,
-          options.leaseSeconds
+          options.leaseSeconds,
+          { maxDurationMs: Math.max(0, options.maxDurationMs - elapsedAfterSweep) }
         );
+    const budgetExhausted = preDrainBudgetExhausted || Boolean(drained.budgetExhausted);
 
     const durationMs = Date.now() - startedAt;
 
@@ -140,7 +142,7 @@ export async function POST(request: Request) {
   } catch (caught) {
     const durationMs = Date.now() - startedAt;
     if (caught instanceof MediaProviderError) {
-      const httpStatus = caught.httpStatus ?? 503;
+      const httpStatus = caught.code === 'AUTH_ERROR' ? 503 : (caught.httpStatus ?? 503);
       const safeErrorMessage =
         caught.code === 'UNCONFIGURED'
           ? 'Outbox worker dependency is unconfigured or awaiting migration.'

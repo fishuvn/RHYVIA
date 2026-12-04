@@ -148,6 +148,9 @@ class SharedInMemoryMediaRepository implements MediaRepository {
       rec.failureCode = failureCode;
     }
   }
+  nowIso = '2026-12-03T12:00:00.000Z';
+  retryBackoffMs = 0;
+
   async markDeleted(
     mediaId: string,
     deletedAt: string,
@@ -161,6 +164,9 @@ class SharedInMemoryMediaRepository implements MediaRepository {
       !allowedCurrentStatuses.includes(rec.status)
     ) {
       return false;
+    }
+    if (rec.status === 'deleted') {
+      return true;
     }
     rec.status = 'deleted';
     rec.deletionStatus = 'deleted';
@@ -200,6 +206,13 @@ class SharedInMemoryMediaRepository implements MediaRepository {
         existing.objectKey === input.objectKey &&
         (existing.status === 'pending' || existing.status === 'processing')
       ) {
+        if (existing.status === 'processing') {
+          throw new MediaProviderError(
+            'PROVIDER_ERROR',
+            'A media deletion job for this object is currently processing; retry to confirm cleanup.',
+            { retryable: true, httpStatus: 503 }
+          );
+        }
         return;
       }
     }
@@ -221,19 +234,35 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   }
   async claimDeletionJobs(
     limit: number,
-    _leaseSeconds: number,
+    leaseSeconds: number,
     scope: MediaStorageScope
   ): Promise<MediaDeletionOutboxRecord[]> {
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!this.ignoreClaimScope && (!cleanProvider || cleanBuckets.length === 0)) {
+      throw new MediaProviderError('UNKNOWN_BUCKET', 'OUTBOX_SCOPE_REQUIRED', {
+        retryable: false,
+        httpStatus: 400,
+      });
+    }
+    const nowMs = Date.parse(this.nowIso);
+    const leaseUntil = new Date(nowMs + leaseSeconds * 1000).toISOString();
     const claimed: MediaDeletionOutboxRecord[] = [];
     for (const job of this.outbox.values()) {
-      if (job.status !== 'pending' || claimed.length >= limit) continue;
+      const duePending = job.status === 'pending' && Date.parse(job.nextAttemptAt) <= nowMs;
+      const expiredLease =
+        job.status === 'processing' &&
+        job.leaseExpiresAt !== null &&
+        Date.parse(job.leaseExpiresAt) <= nowMs;
+      if ((!duePending && !expiredLease) || claimed.length >= limit) continue;
       if (!this.ignoreClaimScope) {
-        if (job.provider !== scope.provider || !scope.buckets.includes(job.bucket)) {
+        if (job.provider !== cleanProvider || !cleanBuckets.includes(job.bucket)) {
           continue;
         }
       }
       job.status = 'processing';
       job.attempts += 1;
+      job.leaseExpiresAt = leaseUntil;
       claimed.push(job);
     }
     return claimed;
@@ -244,19 +273,28 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     errorCode?: string | null
   ): Promise<void> {
     const job = this.outbox.get(jobId);
-    if (!job) return;
+    if (!job) {
+      throw new MediaProviderError('NOT_FOUND', 'Outbox job was not found during completion', {
+        retryable: false,
+        httpStatus: 404,
+      });
+    }
+    if (job.status === 'completed') {
+      return;
+    }
+    job.leaseExpiresAt = null;
     if (succeeded) {
       job.status = 'completed';
       job.lastErrorCode = null;
       if (job.mediaObjectId) {
-        await this.markDeleted(job.mediaObjectId, '2026-12-03T12:00:00.000Z');
+        await this.markDeleted(job.mediaObjectId, this.nowIso);
       }
     } else if (job.attempts >= job.maxAttempts) {
       job.status = 'dead_letter';
       job.lastErrorCode = errorCode ?? 'DELETE_FAILED';
       if (job.mediaObjectId) {
         const rec = this.records.get(job.mediaObjectId);
-        if (rec) {
+        if (rec && rec.deletionStatus !== 'deleted') {
           rec.deletionStatus = 'failed';
           rec.failureCode = job.lastErrorCode;
         }
@@ -264,6 +302,9 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     } else {
       job.status = 'pending';
       job.lastErrorCode = errorCode ?? 'DELETE_FAILED';
+      job.nextAttemptAt = new Date(
+        Date.parse(this.nowIso) + this.retryBackoffMs * job.attempts
+      ).toISOString();
     }
   }
   async listExpiredPendingUploads(
@@ -271,9 +312,10 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     limit: number,
     scope: MediaStorageScope
   ): Promise<MediaObjectRecord[]> {
+    const nowMs = Date.parse(nowIso);
     return [...this.records.values()]
       .filter((r) => {
-        if (r.status !== 'pending_upload' || r.uploadExpiresAt > nowIso) return false;
+        if (r.status !== 'pending_upload' || Date.parse(r.uploadExpiresAt) > nowMs) return false;
         if (!this.ignoreSweepScope) {
           return r.provider === scope.provider && scope.buckets.includes(r.bucket);
         }

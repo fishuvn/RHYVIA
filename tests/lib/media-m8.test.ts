@@ -549,6 +549,9 @@ class InMemoryMediaRepo implements MediaRepository {
     ) {
       return false;
     }
+    if (rec.status === 'deleted') {
+      return true;
+    }
     rec.status = 'deleted';
     rec.deletionStatus = 'deleted';
     rec.deletedAt = deletedAt;
@@ -620,7 +623,8 @@ class InMemoryMediaRepo implements MediaRepository {
       rec.status = 'pending_delete';
       rec.deletionStatus = 'queued';
     }
-    // Deduplicate active outbox jobs for the same object (mirrors idx_media_deletion_outbox_active_object)
+    // Deduplicate active outbox jobs (mirrors idx_media_deletion_outbox_active_object + H-1):
+    // 'pending' -> idempotent no-op; 'processing' -> throw retryable 503 so new work is not silently dropped.
     for (const existing of this.outbox.values()) {
       if (
         existing.provider === input.provider &&
@@ -628,6 +632,13 @@ class InMemoryMediaRepo implements MediaRepository {
         existing.objectKey === input.objectKey &&
         (existing.status === 'pending' || existing.status === 'processing')
       ) {
+        if (existing.status === 'processing') {
+          throw new MediaProviderError(
+            'PROVIDER_ERROR',
+            'A media deletion job for this object is currently processing; retry to confirm cleanup.',
+            { retryable: true, httpStatus: 503 }
+          );
+        }
         return;
       }
     }
@@ -1841,17 +1852,17 @@ describe('F-C05 JPEG Orientation Preservation Without Retaining Identifying EXIF
       ...makeSegment(0xe0, jfifWithThumb),
       ...makeSegment(0xe0, jfxxThumb),
       ...makeSegment(0xe1, exifOrientation6),
-      ...makeSegment(0xdb, [0x00, 0x01, 0x02, 0x03]), // DQT
+      ...makeSegment(0xdb, [0x00, ...new Array(64).fill(16)]), // valid 65-byte 8-bit DQT
       ...makeSegment(0xc2, makeSofPayload(1600, 1200, 3)), // SOF2 progressive
       ...makeSegment(0xdd, [0x00, 0x04]), // DRI
-      ...makeSegment(0xc4, [0x00, 0x01, 0x02]), // DHT #1
+      ...makeSegment(0xc4, [0x00, 0x00, 0x01, ...new Array(14).fill(0), 0x00]), // valid 18-byte DHT #1
       ...makeSosHeader(1), // SOS #1
       0x11, 0xff, 0x00, 0x22, // byte-stuffed 0xFF00 inside scan #1
       0xff, 0xd0, // valid RST0 inside scan #1
       0x33, 0x44,
       ...makeSegment(0xe1, [...ascii('Exif\0\0INTER_SCAN_GPS_LEAK')]), // inter-scan APP1
       ...makeSegment(0xfe, ascii('INTER_SCAN_COMMENT_SECRET')), // inter-scan COM
-      ...makeSegment(0xc4, [0x01, 0x05, 0x06]), // DHT #2
+      ...makeSegment(0xc4, [0x10, 0x00, 0x01, ...new Array(14).fill(0), 0x01]), // valid 18-byte DHT #2
       ...makeSosHeader(1), // SOS #2
       0x55, 0xff, 0x00, 0x66,
       0xff, 0xd9, // EOI
@@ -2351,7 +2362,7 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
     ).rejects.toMatchObject({ code: 'UNCONFIGURED', httpStatus: 503, retryable: false });
   });
 
-  it('completeUpload never leaks raw DB error messages, handles expired-upload enqueue errors, and preserves ready status if attachMediaToEntity fails', async () => {
+  it('completeUpload never leaks raw DB error messages and preserves ready status if attachMediaToEntity fails', async () => {
     const harness = createHarness();
     const auth = await harness.service.authorizeUpload(USER_A, {
       purpose: 'avatar',
@@ -3020,15 +3031,15 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       cacheControl: 'public, max-age=31536000, immutable',
     });
 
-    const origGetBytes = h2.provider.getObjectBytes.bind(h2.provider);
+    const origPut2 = h2.provider.putObject.bind(h2.provider);
     const concurrentDelResults: Array<Awaited<ReturnType<MediaService['deleteMedia']>>> = [];
-    h2.provider.getObjectBytes = async (key, max) => {
-      const bytes = await origGetBytes(key, max);
-      // Simulate deleteMedia arriving mid-flight while completeUpload holds bytes before putObject
+    h2.provider.putObject = async (input) => {
+      const putRes = await origPut2(input);
+      // Simulate deleteMedia arriving right after putObject completes (before markReady)
       concurrentDelResults.push(await h2.service.deleteMedia(USER_A, auth2.data.mediaId));
       // Force completeUpload's immediate race-cleanup deleteObject to fail once so outbox must clean it
       h2.provider.failNextDelete = true;
-      return bytes;
+      return putRes;
     };
 
     const racedComplete = await h2.service.completeUpload(USER_A, auth2.data.mediaId);
@@ -3523,14 +3534,389 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
     expect((await harness.repo.findById(vp.mediaId))?.deletionStatus).toBe('deleted');
   });
 
-  it('Low-severity route hardening: all 5 media routes return private no-store JSON errors, mask env/bucket names on 503, parse chunked /complete bodies without Content-Length, and catch outbox-drain construction throws', async () => {
+  it('Pass-3 H-1, H-2 & M-4: pre-putObject delete check, processing-outbox 23505 protection, completeUpload failure cleanup with retryable=false, and outbox-drain maxDurationMs enforcement', async () => {
+    // 1. H-1 (pre-putObject check): if deleteMedia transitions to pending_delete during processing,
+    //    completeUpload detects it BEFORE calling putObject and never re-writes the R2 object
+    const hPre = createHarness();
+    const authPre = await hPre.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '97000000-0000-4000-8000-000000000001',
+    });
+    expect(authPre.ok).toBe(true);
+    if (!authPre.ok) return;
+    await hPre.provider.putObject({
+      objectKey: authPre.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    const origGet = hPre.provider.getObjectBytes.bind(hPre.provider);
+    let putCalled = false;
+    const origPut = hPre.provider.putObject.bind(hPre.provider);
+    hPre.provider.getObjectBytes = async (key, max) => {
+      const bytes = await origGet(key, max);
+      await hPre.service.deleteMedia(USER_A, authPre.data.mediaId);
+      return bytes;
+    };
+    hPre.provider.putObject = async (input) => {
+      putCalled = true;
+      return origPut(input);
+    };
+    const preWriteBlocked = await hPre.service.completeUpload(USER_A, authPre.data.mediaId);
+    expect(preWriteBlocked.ok).toBe(false);
+    expect(preWriteBlocked.httpStatus).toBe(409);
+    expect(putCalled).toBe(false);
+
+    // 2. H-1 (processing outbox 23505 interleavings):
+    //    (a) Orphaned-object interleaving: lost markReady + deleteObject fails while existing outbox job is 'processing' -> 503 retryable (not silent drop)
+    const hRace = createHarness();
+    const authRace = await hRace.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '97000000-0000-4000-8000-000000000002',
+    });
+    expect(authRace.ok).toBe(true);
+    if (!authRace.ok) return;
+    await hRace.provider.putObject({
+      objectKey: authRace.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    const origRacePut = hRace.provider.putObject.bind(hRace.provider);
+    hRace.provider.putObject = async (input) => {
+      const r = await origRacePut(input);
+      // Simulate deleteMedia enqueued job AND an outbox worker already claimed it ('processing')
+      await hRace.service.deleteMedia(USER_A, authRace.data.mediaId);
+      const job = [...hRace.repo.outbox.values()][0]!;
+      job.status = 'processing';
+      hRace.provider.failNextDelete = true;
+      return r;
+    };
+    const race503 = await hRace.service.completeUpload(USER_A, authRace.data.mediaId);
+    expect(race503.ok).toBe(false);
+    expect(race503.httpStatus).toBe(503);
+    if (!race503.ok) expect(race503.error.retryable).toBe(true);
+
+    //    (b) Dangling-reference interleaving: compensateDeletedAttachment detach fails while outbox job is 'processing' -> surfaces 503 (never returns 200)
+    const hDang = createHarness();
+    const vpAuth = await hDang.service.authorizeUpload(USER_A, {
+      purpose: 'venue_photo',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '97000000-0000-4000-8000-000000000003',
+      entityId: '77777777-7777-4777-8777-777777777790',
+    });
+    expect(vpAuth.ok).toBe(true);
+    if (!vpAuth.ok) return;
+    await hDang.provider.putObject({
+      objectKey: vpAuth.data.objectKey,
+      body: buildTestPng(400, 400),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    hDang.repo.beforeAttachWrite = async ({ record }) => {
+      hDang.repo.beforeAttachWrite = null;
+      hDang.provider.failNextDelete = true;
+      await hDang.service.deleteMedia(USER_A, record.id);
+      const job = [...hDang.repo.outbox.values()][0]!;
+      job.status = 'processing';
+      hDang.repo.failNextDetach = new MediaProviderError('PROVIDER_ERROR', 'Transient detach error', {
+        retryable: true,
+        httpStatus: 503,
+      });
+    };
+    const dangRes = await hDang.service.completeUpload(USER_A, vpAuth.data.mediaId, {
+      photoType: 'cabinet',
+    });
+    expect(dangRes.ok).toBe(false);
+    expect(dangRes.httpStatus).toBe(503);
+
+    // 3. H-2 (completeUpload failures): permanent PAYLOAD_TOO_LARGE & transient putObject TIMEOUT
+    //    both schedule R2 cleanup and return retryable: false (never retryable: true on terminal 'failed')
+    const hFail = createHarness();
+    const oversizeAuth = await hFail.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '97000000-0000-4000-8000-000000000004',
+    });
+    expect(oversizeAuth.ok).toBe(true);
+    if (!oversizeAuth.ok) return;
+    await hFail.provider.putObject({
+      objectKey: oversizeAuth.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    hFail.provider.getObjectBytes = async () => {
+      throw new MediaProviderError('PAYLOAD_TOO_LARGE', 'Stream exceeded maxBytes', {
+        retryable: false,
+        httpStatus: 413,
+      });
+    };
+    const oversizeRes = await hFail.service.completeUpload(USER_A, oversizeAuth.data.mediaId);
+    expect(oversizeRes.ok).toBe(false);
+    expect(oversizeRes.httpStatus).toBe(400);
+    if (!oversizeRes.ok) {
+      expect(oversizeRes.error.code).toBe('VALIDATION_ERROR');
+      expect(oversizeRes.error.retryable).toBe(false);
+    }
+    expect(hFail.provider.objects.has(oversizeAuth.data.objectKey)).toBe(false);
+
+    // Transient putObject TIMEOUT + immediate deleteObject outage -> enqueues outbox, returns retryable: false,
+    // client retry gets 409, and outbox drain removes the orphaned R2 object cleanly
+    const hTrans = createHarness();
+    const transAuth = await hTrans.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '97000000-0000-4000-8000-000000000005',
+    });
+    expect(transAuth.ok).toBe(true);
+    if (!transAuth.ok) return;
+    await hTrans.provider.putObject({
+      objectKey: transAuth.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    hTrans.provider.putObject = async () => {
+      hTrans.provider.failNextDelete = true;
+      throw new MediaProviderError('TIMEOUT', 'R2 putObject timed out', {
+        retryable: true,
+        httpStatus: 504,
+      });
+    };
+    const transRes = await hTrans.service.completeUpload(USER_A, transAuth.data.mediaId);
+    expect(transRes.ok).toBe(false);
+    expect(transRes.httpStatus).toBe(504);
+    if (!transRes.ok) expect(transRes.error.retryable).toBe(false);
+    expect(hTrans.repo.outbox.size).toBe(1);
+    const transRetry = await hTrans.service.completeUpload(USER_A, transAuth.data.mediaId);
+    expect(transRetry.ok).toBe(false);
+    expect(transRetry.httpStatus).toBe(409);
+    // Outbox drain removes the R2 object cleanly
+    const transDrain = await hTrans.service.processDeletionOutboxBatch(10, 60);
+    expect(transDrain).toEqual({ claimed: 1, completed: 1, retried: 0 });
+    expect(hTrans.provider.objects.has(transAuth.data.objectKey)).toBe(false);
+
+    // 4. M-4 (outbox-drain execution deadline): slow R2 operations exhaust deadlineMs;
+    //    worker stops claiming remaining jobs with budgetExhausted: true and ZERO jobs stranded in 'processing'
+    const hBudget = createHarness();
+    let clockMs = Date.parse('2026-12-04T15:00:00.000Z');
+    hBudget.setTime(new Date(clockMs));
+    for (let i = 1; i <= 4; i += 1) {
+      const mId = `98000000-0000-4000-8000-00000000000${i}`;
+      await hBudget.repo.createPendingMedia({
+        id: mId,
+        ownerId: USER_A.id,
+        provider: 'cloudflare_r2',
+        bucket: 'rhyvia-media-staging',
+        objectKey: `m/av/2026/12/${mId}/src.png`,
+        purpose: 'avatar',
+        visibility: 'public',
+        mimeType: 'image/png',
+        expectedByteSize: 1024,
+        clientRequestId: `98000000-0000-4000-8000-00000000001${i}`,
+        entityType: 'profile',
+        entityId: USER_A.id,
+        uploadExpiresAt: '2026-12-04T15:05:00.000Z',
+      });
+      await hBudget.repo.markPendingDeleteAndEnqueue({
+        mediaId: mId,
+        provider: 'cloudflare_r2',
+        bucket: 'rhyvia-media-staging',
+        objectKey: `m/av/2026/12/${mId}/src.png`,
+        reason: 'user_delete',
+      });
+    }
+    const origBudgetDelete = hBudget.provider.deleteObject.bind(hBudget.provider);
+    hBudget.provider.deleteObject = async (key) => {
+      // Each R2 delete takes 6,000ms -> 2 jobs consume 12,000ms > 10,000ms deadline
+      clockMs += 6_000;
+      hBudget.setTime(new Date(clockMs));
+      return origBudgetDelete(key);
+    };
+    const budgetResult = await hBudget.service.processDeletionOutboxBatch(25, 60, {
+      deadlineMs: clockMs + 10_000,
+    });
+    expect(budgetResult).toEqual({ claimed: 2, completed: 2, retried: 0, budgetExhausted: true });
+    const statuses = [...hBudget.repo.outbox.values()].map((j) => j.status);
+    expect(statuses.filter((s) => s === 'completed')).toHaveLength(2);
+    expect(statuses.filter((s) => s === 'pending')).toHaveLength(2);
+    expect(statuses.filter((s) => s === 'processing')).toHaveLength(0);
+  });
+
+  it('Pass-3 M-2, M-3 & Low JPEG: validates DQT/DHT framing, rejects PII byte smuggling & 12-bit SOF0/SOF1/SOF2 & bad SOF/SOS headers, preserves 8-bit SOF0/SOF1/SOF2 + APP14 + EXIF orientation', async () => {
+    const processor = new LocalSafeImageProcessor();
+    const ascii = (s: string) => Array.from(s).map((c) => c.charCodeAt(0));
+    const makeSegment = (marker: number, payload: number[]) => {
+      const len = payload.length + 2;
+      return [0xff, marker, (len >>> 8) & 0xff, len & 0xff, ...payload];
+    };
+    const validDqt8 = makeSegment(0xdb, [0x00, ...new Array(64).fill(16)]);
+    const validDqt16 = makeSegment(0xdb, [0x11, ...new Array(128).fill(8)]);
+    const validDht = makeSegment(0xc4, [0x00, 0x00, 0x01, ...new Array(14).fill(0), 0x00]);
+    const makeSof = (marker: number, precision: number, components: number) => {
+      const compBytes: number[] = [];
+      for (let i = 1; i <= components; i += 1) compBytes.push(i, 0x11, 0);
+      return makeSegment(marker, [precision, 0x00, 0x64, 0x00, 0x64, components, ...compBytes]);
+    };
+    const validSos = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xff, 0xd9];
+
+    // 1. Valid 8-bit SOF0, SOF1, SOF2 with valid DQT (8-bit + 16-bit) & DHT + Adobe APP14 + EXIF orientation 6
+    const exif6 = makeSegment(0xe1, [
+      ...ascii('Exif\0\0MM'), 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08,
+      0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+    ]);
+    const adobeYcck = makeSegment(0xee, [...ascii('Adobe'), 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    for (const { label, sofMarker } of [
+      { label: '8-bit SOF0', sofMarker: 0xc0 },
+      { label: '8-bit SOF1', sofMarker: 0xc1 },
+      { label: '8-bit SOF2', sofMarker: 0xc2 },
+    ]) {
+      const okJpeg = new Uint8Array([
+        0xff, 0xd8,
+        ...exif6,
+        ...adobeYcck,
+        ...validDqt8,
+        ...validDqt16,
+        ...validDht,
+        ...makeSof(sofMarker, 8, 4),
+        ...validSos,
+      ]);
+      const res = await processor.processImage({
+        bytes: okJpeg,
+        claimedMimeType: 'image/jpeg',
+        maxBytes: 8 * 1024 * 1024,
+      });
+      expect(res.ok, label).toBe(true);
+      if (res.ok) {
+        expect(res.data.orientation, label).toBe(6);
+        const app14s = extractJpegSegments(res.data.sanitizedBytes).filter((s) => s.marker === 0xee);
+        expect(app14s, label).toHaveLength(1);
+      }
+    }
+
+    // 2. Adversarial rejections: reported DQT PII smuggling, malformed/empty/trailing DQT & DHT,
+    //    12-bit SOF0/SOF1/SOF2, bad SOF component params, and mismatched SOS component/spectral bounds
+    const adversarialCases: Array<{ label: string; bytes: Uint8Array }> = [
+      {
+        label: 'DQT PII byte smuggling blob',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSegment(0xdb, ascii('SECRET_PII_BLOB_SMUGGLED')),
+          ...makeSof(0xc0, 8, 1),
+          ...validSos,
+        ]),
+      },
+      {
+        label: 'empty DQT segment',
+        bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x02, ...makeSof(0xc0, 8, 1), ...validSos]),
+      },
+      {
+        label: 'DQT with trailing arbitrary bytes after valid 65-byte table',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSegment(0xdb, [0x00, ...new Array(64).fill(16), 0xde, 0xad]),
+          ...makeSof(0xc0, 8, 1),
+          ...validSos,
+        ]),
+      },
+      {
+        label: 'DQT invalid pq=2',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSegment(0xdb, [0x20, ...new Array(64).fill(16)]),
+          ...makeSof(0xc0, 8, 1),
+          ...validSos,
+        ]),
+      },
+      {
+        label: 'empty DHT segment',
+        bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xc4, 0x00, 0x02, ...makeSof(0xc0, 8, 1), ...validSos]),
+      },
+      {
+        label: 'DHT with trailing arbitrary bytes',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSegment(0xc4, [0x00, 0x00, 0x01, ...new Array(14).fill(0), 0x00, 0x99]),
+          ...makeSof(0xc0, 8, 1),
+          ...validSos,
+        ]),
+      },
+      {
+        label: 'DHT invalid tc=2',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSegment(0xc4, [0x20, ...new Array(16).fill(0)]),
+          ...makeSof(0xc0, 8, 1),
+          ...validSos,
+        ]),
+      },
+      {
+        label: '12-bit SOF0',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeSof(0xc0, 12, 1), ...validSos]),
+      },
+      {
+        label: '12-bit SOF1',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeSof(0xc1, 12, 1), ...validSos]),
+      },
+      {
+        label: '12-bit SOF2',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeSof(0xc2, 12, 1), ...validSos]),
+      },
+      {
+        label: 'SOS component count exceeds SOF component count',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSof(0xc0, 8, 1),
+          0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xff, 0xd9,
+        ]),
+      },
+      {
+        label: 'SOS references undeclared component ID',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSof(0xc0, 8, 1),
+          0xff, 0xda, 0x00, 0x08, 0x01, 0x09, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xff, 0xd9,
+        ]),
+      },
+      {
+        label: 'SOF0 with non-sequential SOS spectral bounds (Se=10)',
+        bytes: new Uint8Array([
+          0xff, 0xd8,
+          ...makeSof(0xc0, 8, 1),
+          0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x0a, 0x00, 0xaa, 0xff, 0xd9,
+        ]),
+      },
+    ];
+    for (const { label, bytes } of adversarialCases) {
+      const r = await processor.processImage({
+        bytes,
+        claimedMimeType: 'image/jpeg',
+        maxBytes: 8 * 1024 * 1024,
+      });
+      expect(r.ok, label).toBe(false);
+      if (!r.ok) expect(r.code, label).toBe('CORRUPT_IMAGE');
+    }
+  });
+
+  it('Pass-3 M-1 & M-5 route hardening: all 5 media routes enforce auth, pre-body ban checks, 16KB body bounds, 503 masking, private no-store headers, and error envelopes', async () => {
     const actorSpy = vi.spyOn(supabaseRepoModule, 'resolveMediaApiActor');
     const cfgSpy = vi.spyOn(supabaseRepoModule, 'createConfiguredMediaService');
     const origSecret = process.env.RHYVIA_MEDIA_WORKER_SECRET;
     const origEnv = process.env.RHYVIA_APP_ENV;
-    const origAllow = process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN;
+    const origAllowStaging = process.env.RHYVIA_MEDIA_WORKER_ALLOW_STAGING;
+    const origR2Bucket = process.env.CLOUDFLARE_R2_BUCKET;
+    const origR2PrivBucket = process.env.CLOUDFLARE_R2_PRIVATE_BUCKET;
     try {
-      // 1. Public 503 masking on /url, /upload-authorizations, /complete, and DELETE /[mediaId]
+      // 1. Public 503 masking on ALL 4 user-facing routes (/url, /upload-authorizations, /complete, DELETE /[mediaId])
       cfgSpy.mockReturnValue({
         ok: false,
         code: 'UNCONFIGURED',
@@ -3538,54 +3924,204 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       });
       actorSpy.mockResolvedValue(USER_A);
 
-      const url503 = await mediaUrlRoute(
-        new Request('https://rhyvia.app/api/v1/media/33333333-3333-4333-8333-333333333301/url'),
-        { params: Promise.resolve({ mediaId: '33333333-3333-4333-8333-333333333301' }) }
-      );
-      expect(url503.status).toBe(503);
-      expect(url503.headers.get('cache-control')).toContain('no-store');
-      expect(url503.headers.get('vary')).toContain('Authorization');
-      const urlBody = await url503.json();
-      expect(urlBody.code).toBe('UNCONFIGURED');
-      expect(urlBody.error).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
-      expect(urlBody.error).not.toContain('CLOUDFLARE_R2');
-      expect(urlBody.error).not.toContain('rhyvia');
+      for (const [label, res] of [
+        [
+          'GET /url',
+          await mediaUrlRoute(
+            new Request('https://rhyvia.app/api/v1/media/33333333-3333-4333-8333-333333333301/url'),
+            { params: Promise.resolve({ mediaId: '33333333-3333-4333-8333-333333333301' }) }
+          ),
+        ],
+        [
+          'POST /upload-authorizations',
+          await uploadAuthorizationsRoute(
+            new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({}),
+            })
+          ),
+        ],
+        [
+          'POST /complete',
+          await completeMediaRoute(
+            new Request('https://rhyvia.app/api/v1/media/33333333-3333-4333-8333-333333333301/complete', {
+              method: 'POST',
+            }),
+            { params: Promise.resolve({ mediaId: '33333333-3333-4333-8333-333333333301' }) }
+          ),
+        ],
+        [
+          'DELETE /[mediaId]',
+          await deleteMediaRoute(
+            new Request('https://rhyvia.app/api/v1/media/33333333-3333-4333-8333-333333333301', {
+              method: 'DELETE',
+            }),
+            { params: Promise.resolve({ mediaId: '33333333-3333-4333-8333-333333333301' }) }
+          ),
+        ],
+      ] as const) {
+        expect(res.status, label).toBe(503);
+        expect(res.headers.get('cache-control'), label).toContain('no-store');
+        expect(res.headers.get('vary'), label).toContain('Authorization');
+        const body = await res.json();
+        expect(body.code, label).toBe('UNCONFIGURED');
+        expect(body.error, label).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
+        expect(body.error, label).not.toContain('CLOUDFLARE_R2');
+        expect(body.error, label).not.toContain('rhyvia');
+      }
 
-      const auth503 = await uploadAuthorizationsRoute(
+      // 2. M-1: POST /upload-authorizations — 401, pre-body 403 SUSPENDED (even on oversized body),
+      //    413 chunked & Content-Length, 400 empty/bad JSON/Zod, 201 success + entityId replay conflict
+      const routeHarness = createHarness();
+      cfgSpy.mockReturnValue({ ok: true, service: routeHarness.service });
+
+      actorSpy.mockResolvedValueOnce(null);
+      const auth401 = await uploadAuthorizationsRoute(
+        new Request('https://rhyvia.app/api/v1/media/upload-authorizations', { method: 'POST', body: '{}' })
+      );
+      expect(auth401.status).toBe(401);
+      expect(auth401.headers.get('cache-control')).toContain('no-store');
+
+      // Banned user is rejected with 403 SUSPENDED BEFORE reading oversized chunked payload
+      actorSpy.mockResolvedValueOnce(BANNED_USER);
+      const authBannedOversize = await uploadAuthorizationsRoute(
+        new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
+          method: 'POST',
+          body: JSON.stringify({ pad: 'x'.repeat(25_000) }),
+        })
+      );
+      expect(authBannedOversize.status).toBe(403);
+      expect((await authBannedOversize.json()).code).toBe('SUSPENDED');
+
+      actorSpy.mockResolvedValue(USER_A);
+      // Oversized chunked payload (no Content-Length) -> 413
+      const chunkedAuthReq = new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
+        method: 'POST',
+        body: JSON.stringify({ pad: 'a'.repeat(20_000) }),
+      });
+      expect(chunkedAuthReq.headers.get('content-length')).toBeNull();
+      const auth413Chunked = await uploadAuthorizationsRoute(chunkedAuthReq);
+      expect(auth413Chunked.status).toBe(413);
+      expect(auth413Chunked.headers.get('cache-control')).toContain('no-store');
+
+      // Oversized Content-Length header fast-path -> 413
+      const auth413Header = await uploadAuthorizationsRoute(
+        new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
+          method: 'POST',
+          headers: { 'Content-Length': '99999' },
+          body: '{}',
+        })
+      );
+      expect(auth413Header.status).toBe(413);
+
+      // Empty & Zod-invalid payloads -> 400
+      const auth400Empty = await uploadAuthorizationsRoute(
+        new Request('https://rhyvia.app/api/v1/media/upload-authorizations', { method: 'POST' })
+      );
+      expect(auth400Empty.status).toBe(400);
+      const auth400Zod = await uploadAuthorizationsRoute(
+        new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
+          method: 'POST',
+          body: JSON.stringify({ purpose: 'invalid_purpose' }),
+        })
+      );
+      expect(auth400Zod.status).toBe(400);
+
+      // Valid 201 upload-authorization + entityId mismatch on same clientRequestId -> 409 CONFLICT
+      const venueId = '77777777-7777-4777-8777-777777777740';
+      const venueId2 = '77777777-7777-4777-8777-777777777741';
+      const auth201 = await uploadAuthorizationsRoute(
         new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
+          body: JSON.stringify({
+            purpose: 'venue_photo',
+            mimeType: 'image/png',
+            byteSize: 2048,
+            clientRequestId: '96000000-0000-4000-8000-000000000001',
+            entityId: venueId,
+          }),
         })
       );
-      expect(auth503.status).toBe(503);
-      expect(auth503.headers.get('cache-control')).toContain('no-store');
-      const authBody = await auth503.json();
-      expect(authBody.error).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
+      expect(auth201.status).toBe(201);
+      expect(auth201.headers.get('cache-control')).toContain('no-store');
+      const vpAuthData = await auth201.json();
 
-      // 2. /complete parses JSON payload even when Content-Length header is omitted (HTTP/2 / chunked)
-      const routeHarness = createHarness();
-      const venueId = '77777777-7777-4777-8777-777777777740';
-      const vpAuth = await routeHarness.service.authorizeUpload(USER_A, {
-        purpose: 'venue_photo',
-        mimeType: 'image/png',
-        byteSize: 2048,
-        clientRequestId: '96000000-0000-4000-8000-000000000001',
-        entityId: venueId,
-      });
-      expect(vpAuth.ok).toBe(true);
-      if (!vpAuth.ok) return;
+      const authEntityMismatch = await uploadAuthorizationsRoute(
+        new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
+          method: 'POST',
+          body: JSON.stringify({
+            purpose: 'venue_photo',
+            mimeType: 'image/png',
+            byteSize: 2048,
+            clientRequestId: '96000000-0000-4000-8000-000000000001',
+            entityId: venueId2,
+          }),
+        })
+      );
+      expect(authEntityMismatch.status).toBe(409);
+
+      // 3. POST /complete: pre-body 403 SUSPENDED, Content-Length 413, chunked 413, Zod 400, bad JSON 400, chunked 200
       await routeHarness.provider.putObject({
-        objectKey: vpAuth.data.objectKey,
+        objectKey: vpAuthData.objectKey,
         body: buildTestPng(400, 400),
         contentType: 'image/png',
         cacheControl: 'public, max-age=31536000, immutable',
       });
-      cfgSpy.mockReturnValue({ ok: true, service: routeHarness.service });
 
-      // Construct Request with JSON body and explicitly NO Content-Length header
+      actorSpy.mockResolvedValueOnce(BANNED_USER);
+      const compBanned = await completeMediaRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/complete`, {
+          method: 'POST',
+          body: JSON.stringify({ pad: 'x'.repeat(25_000) }),
+        }),
+        { params: Promise.resolve({ mediaId: vpAuthData.mediaId }) }
+      );
+      expect(compBanned.status).toBe(403);
+      expect((await compBanned.json()).code).toBe('SUSPENDED');
+
+      const comp413Header = await completeMediaRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/complete`, {
+          method: 'POST',
+          headers: { 'Content-Length': '99999' },
+          body: '{}',
+        }),
+        { params: Promise.resolve({ mediaId: vpAuthData.mediaId }) }
+      );
+      expect(comp413Header.status).toBe(413);
+
+      const comp413Chunked = await completeMediaRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/complete`, {
+          method: 'POST',
+          body: JSON.stringify({ caption: 'a'.repeat(20_000) }),
+        }),
+        { params: Promise.resolve({ mediaId: vpAuthData.mediaId }) }
+      );
+      expect(comp413Chunked.status).toBe(413);
+      expect(comp413Chunked.headers.get('cache-control')).toContain('no-store');
+
+      const comp400Zod = await completeMediaRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/complete`, {
+          method: 'POST',
+          body: JSON.stringify({ photoType: 'invalid_type' }),
+        }),
+        { params: Promise.resolve({ mediaId: vpAuthData.mediaId }) }
+      );
+      expect(comp400Zod.status).toBe(400);
+
+      const badJsonRes = await completeMediaRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/complete`, {
+          method: 'POST',
+          body: '{broken-json',
+        }),
+        { params: Promise.resolve({ mediaId: vpAuthData.mediaId }) }
+      );
+      expect(badJsonRes.status).toBe(400);
+      expect(badJsonRes.headers.get('cache-control')).toContain('no-store');
+
       const chunkedReq = new Request(
-        `https://rhyvia.app/api/v1/media/${vpAuth.data.mediaId}/complete`,
+        `https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/complete`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -3594,39 +4130,104 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       );
       expect(chunkedReq.headers.get('content-length')).toBeNull();
       const completeRes = await completeMediaRoute(chunkedReq, {
-        params: Promise.resolve({ mediaId: vpAuth.data.mediaId }),
+        params: Promise.resolve({ mediaId: vpAuthData.mediaId }),
       });
       expect(completeRes.status).toBe(200);
       expect(completeRes.headers.get('cache-control')).toContain('no-store');
-      // Venue photo was actually attached (photoType was NOT silently dropped)
       expect(routeHarness.repo.venuePhotos.size).toBe(1);
 
-      // Malformed JSON without Content-Length returns 400 with private no-store headers
-      const badJsonRes = await completeMediaRoute(
-        new Request(`https://rhyvia.app/api/v1/media/${vpAuth.data.mediaId}/complete`, {
-          method: 'POST',
-          body: '{broken-json',
-        }),
-        { params: Promise.resolve({ mediaId: vpAuth.data.mediaId }) }
+      // 4. GET /url: 200 public (no Vary), 400 invalid variant, 404 missing, private 403/200 (no-store + Vary)
+      const pubUrl200 = await mediaUrlRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/url?variant=card`),
+        { params: Promise.resolve({ mediaId: vpAuthData.mediaId }) }
       );
-      expect(badJsonRes.status).toBe(400);
-      expect(badJsonRes.headers.get('cache-control')).toContain('no-store');
+      expect(pubUrl200.status).toBe(200);
+      expect(pubUrl200.headers.get('cache-control')).toBe('public, max-age=300');
+      expect(pubUrl200.headers.get('vary')).toBeNull();
 
-      // Oversized /complete payload fails closed with 413 and private no-store headers (DoS bound)
-      const hugeRes = await completeMediaRoute(
-        new Request(`https://rhyvia.app/api/v1/media/${vpAuth.data.mediaId}/complete`, {
-          method: 'POST',
-          body: JSON.stringify({ caption: 'a'.repeat(20_000) }),
-        }),
-        { params: Promise.resolve({ mediaId: vpAuth.data.mediaId }) }
+      const badVariant400 = await mediaUrlRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuthData.mediaId}/url?variant=raw`),
+        { params: Promise.resolve({ mediaId: vpAuthData.mediaId }) }
       );
-      expect(hugeRes.status).toBe(413);
-      expect(hugeRes.headers.get('cache-control')).toContain('no-store');
+      expect(badVariant400.status).toBe(400);
+      expect(badVariant400.headers.get('cache-control')).toContain('no-store');
 
-      // 3. outbox-drain catches synchronous createConfiguredMediaService() throws inside try/catch
+      const privMedia = await seedReadyMedia(
+        routeHarness,
+        'report_media',
+        '96000000-0000-4000-8000-000000000002'
+      );
+      actorSpy.mockResolvedValueOnce(USER_B);
+      const priv403 = await mediaUrlRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${privMedia.mediaId}/url`),
+        { params: Promise.resolve({ mediaId: privMedia.mediaId }) }
+      );
+      expect(priv403.status).toBe(403);
+      expect(priv403.headers.get('cache-control')).toContain('no-store');
+      expect(priv403.headers.get('vary')).toContain('Authorization');
+
+      actorSpy.mockResolvedValueOnce(USER_A);
+      const priv200 = await mediaUrlRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${privMedia.mediaId}/url`),
+        { params: Promise.resolve({ mediaId: privMedia.mediaId }) }
+      );
+      expect(priv200.status).toBe(200);
+      expect(priv200.headers.get('cache-control')).toContain('no-store');
+      expect(priv200.headers.get('vary')).toContain('Authorization');
+
+      // 5. POST /internal/outbox-drain: 403 STAGING_WORKER_DISABLED masked, 503 AUTH_ERROR on 42501,
+      //    200 happy path, and 500 on synchronous createConfiguredMediaService() throw
       process.env.RHYVIA_MEDIA_WORKER_SECRET = 'test-worker-secret-at-least-32-chars-long';
+      process.env.RHYVIA_APP_ENV = 'staging';
+      delete process.env.RHYVIA_MEDIA_WORKER_ALLOW_STAGING;
+      const drainStaging403 = await outboxDrainRoute(
+        new Request('https://rhyvia.app/api/v1/media/internal/outbox-drain', {
+          method: 'POST',
+          headers: { 'X-Rhyvia-Media-Worker-Secret': process.env.RHYVIA_MEDIA_WORKER_SECRET },
+        })
+      );
+      expect(drainStaging403.status).toBe(403);
+      expect(drainStaging403.headers.get('cache-control')).toContain('no-store');
+      const stagingBody = await drainStaging403.json();
+      expect(stagingBody.code).toBe('STAGING_WORKER_DISABLED');
+      expect(stagingBody.error).not.toContain('RHYVIA_MEDIA_WORKER_ALLOW_STAGING');
+
+      // Production happy path 200 + AUTH_ERROR 42501 remapped to 503 (not 403) + synchronous throw 500
       process.env.RHYVIA_APP_ENV = 'production';
-      process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN = 'true';
+      process.env.CLOUDFLARE_R2_BUCKET = 'rhyvia';
+      process.env.CLOUDFLARE_R2_PRIVATE_BUCKET = 'rhyvia-media-private';
+      const drain200 = await outboxDrainRoute(
+        new Request('https://rhyvia.app/api/v1/media/internal/outbox-drain', {
+          method: 'POST',
+          headers: { 'X-Rhyvia-Media-Worker-Secret': process.env.RHYVIA_MEDIA_WORKER_SECRET },
+        })
+      );
+      expect(drain200.status).toBe(200);
+      const drain200Body = await drain200.json();
+      expect(drain200Body.ok).toBe(true);
+      expect(drain200Body.budgetExhausted).toBe(false);
+
+      const authErrService = {
+        sweepExpiredPendingUploads: async () => {
+          throw new MediaProviderError('AUTH_ERROR', 'permission denied for table media_objects', {
+            retryable: false,
+            httpStatus: 403,
+          });
+        },
+        processDeletionOutboxBatch: async () => ({ claimed: 0, completed: 0, retried: 0 }),
+      } as unknown as MediaService;
+      cfgSpy.mockReturnValueOnce({ ok: true, service: authErrService });
+      const drainAuth503 = await outboxDrainRoute(
+        new Request('https://rhyvia.app/api/v1/media/internal/outbox-drain', {
+          method: 'POST',
+          headers: { 'X-Rhyvia-Media-Worker-Secret': process.env.RHYVIA_MEDIA_WORKER_SECRET },
+        })
+      );
+      expect(drainAuth503.status).toBe(503);
+      const drainAuthBody = await drainAuth503.json();
+      expect(drainAuthBody.code).toBe('AUTH_ERROR');
+      expect(drainAuthBody.error).not.toContain('permission denied');
+
       cfgSpy.mockImplementationOnce(() => {
         throw new Error('INVALID_SUPABASE_URL_SYNCHRONOUS_THROW');
       });
@@ -3648,8 +4249,12 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       else process.env.RHYVIA_MEDIA_WORKER_SECRET = origSecret;
       if (origEnv === undefined) delete process.env.RHYVIA_APP_ENV;
       else process.env.RHYVIA_APP_ENV = origEnv;
-      if (origAllow === undefined) delete process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN;
-      else process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN = origAllow;
+      if (origAllowStaging === undefined) delete process.env.RHYVIA_MEDIA_WORKER_ALLOW_STAGING;
+      else process.env.RHYVIA_MEDIA_WORKER_ALLOW_STAGING = origAllowStaging;
+      if (origR2Bucket === undefined) delete process.env.CLOUDFLARE_R2_BUCKET;
+      else process.env.CLOUDFLARE_R2_BUCKET = origR2Bucket;
+      if (origR2PrivBucket === undefined) delete process.env.CLOUDFLARE_R2_PRIVATE_BUCKET;
+      else process.env.CLOUDFLARE_R2_PRIVATE_BUCKET = origR2PrivBucket;
     }
   });
 });

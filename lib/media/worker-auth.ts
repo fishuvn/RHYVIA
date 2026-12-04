@@ -89,7 +89,7 @@ export function parseOutboxDrainOptions(request: Request): OutboxDrainOptions {
   return {
     sweepLimit: clampInt(params.get('sweepLimit'), 50, 1, 100),
     drainLimit: clampInt(params.get('drainLimit'), 25, 1, 50),
-    leaseSeconds: clampInt(params.get('leaseSeconds'), 60, 15, 300),
+    leaseSeconds: clampInt(params.get('leaseSeconds'), 60, 30, 300),
     maxDurationMs: clampInt(params.get('maxDurationMs'), 20_000, 2_000, 25_000),
   };
 }

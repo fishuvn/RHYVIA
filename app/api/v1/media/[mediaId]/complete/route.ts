@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import {
+  MAX_MEDIA_REQUEST_BODY_BYTES,
+  readBoundedTextBody,
+} from '@/lib/media/request-body';
+import {
   createConfiguredMediaService,
   resolveMediaApiActor,
 } from '@/lib/media/supabase-repository';
@@ -17,57 +21,10 @@ const completeBodySchema = z
   })
   .optional();
 
-const MAX_COMPLETE_BODY_BYTES = 16_384;
-
 const ERROR_HEADERS = {
   'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL,
   Vary: 'Authorization, Cookie',
 };
-
-async function readBoundedTextBody(
-  request: Request,
-  maxBytes: number
-): Promise<{ ok: true; text: string } | { ok: false; tooLarge: boolean }> {
-  const contentLengthHeader = request.headers.get('content-length');
-  if (contentLengthHeader) {
-    const declared = Number(contentLengthHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      return { ok: false, tooLarge: true };
-    }
-  }
-  if (!request.body) {
-    return { ok: true, text: '' };
-  }
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        try {
-          await reader.cancel();
-        } catch {
-          // Best-effort stream cancel
-        }
-        return { ok: false, tooLarge: true };
-      }
-      chunks.push(value);
-    }
-  } catch {
-    return { ok: false, tooLarge: false };
-  }
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { ok: true, text: new TextDecoder('utf-8').decode(combined) };
-}
 
 export async function POST(
   request: Request,
@@ -79,6 +36,16 @@ export async function POST(
       return NextResponse.json(
         { code: 'UNAUTHENTICATED', error: 'Sign in to complete media upload.', retryable: false },
         { status: 401, headers: ERROR_HEADERS }
+      );
+    }
+    if (actor.is_banned) {
+      return NextResponse.json(
+        {
+          code: 'SUSPENDED',
+          error: 'Your account is suspended and cannot finalize media.',
+          retryable: false,
+        },
+        { status: 403, headers: ERROR_HEADERS }
       );
     }
 
@@ -99,7 +66,7 @@ export async function POST(
 
     const { mediaId } = await context.params;
     let parsedOptions: z.infer<typeof completeBodySchema>;
-    const bodyRead = await readBoundedTextBody(request, MAX_COMPLETE_BODY_BYTES);
+    const bodyRead = await readBoundedTextBody(request, MAX_MEDIA_REQUEST_BODY_BYTES);
     if (!bodyRead.ok) {
       return NextResponse.json(
         {
