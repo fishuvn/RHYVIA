@@ -75,9 +75,14 @@ export interface MediaRepository {
     exifStripped: boolean;
     variants: MediaVariantMap;
     finalizedAt: string;
-  }): Promise<MediaObjectRecord>;
+  }): Promise<MediaObjectRecord | null>;
   markFailed(mediaId: string, failureCode: string): Promise<void>;
-  markDeleted(mediaId: string, deletedAt: string): Promise<void>;
+  markDeleted(
+    mediaId: string,
+    deletedAt: string,
+    allowedCurrentStatuses?: readonly MediaObjectRecord['status'][]
+  ): Promise<boolean>;
+  detachMediaFromEntities(record: MediaObjectRecord): Promise<void>;
   markPendingDeleteAndEnqueue(input: {
     mediaId: string;
     provider: MediaObjectRecord['provider'];
@@ -85,6 +90,7 @@ export interface MediaRepository {
     objectKey: string;
     reason: MediaDeletionReason;
     lastErrorCode?: string | null;
+    forceEnqueueIfDeleted?: boolean;
   }): Promise<void>;
   claimDeletionJobs(
     limit: number,
@@ -136,6 +142,7 @@ export interface OutboxDrainBatchResult {
   retried: number;
   routingRejected?: number;
   completionErrors?: number;
+  budgetExhausted?: boolean;
 }
 
 const UUID_REGEX =
@@ -152,6 +159,42 @@ function err(
     httpStatus,
     error: { code, error: message, retryable },
   };
+}
+
+function mapRepositoryError(
+  caught: unknown,
+  fallbackMessage: string
+): MediaServiceResult<never> {
+  if (caught instanceof MediaProviderError) {
+    if (caught.code === 'AUTH_ERROR') {
+      // Service-role DB permission failures are server-side infrastructure errors,
+      // never misleading client 403 authorization rejections.
+      return err(503, 'INTERNAL_ERROR', fallbackMessage, false);
+    }
+    if (caught.code === 'UNCONFIGURED') {
+      return err(503, 'UNCONFIGURED', fallbackMessage, false);
+    }
+    if (caught.code === 'INVALID_INPUT') {
+      return err(400, 'VALIDATION_ERROR', fallbackMessage, false);
+    }
+    if (caught.code === 'CONFLICT') {
+      return err(409, 'CONFLICT', fallbackMessage, caught.retryable);
+    }
+    if (caught.code === 'NOT_FOUND') {
+      return err(404, 'NOT_FOUND', fallbackMessage, false);
+    }
+    if (caught.code === 'RATE_LIMITED') {
+      return err(
+        caught.httpStatus && caught.httpStatus >= 400 ? caught.httpStatus : 429,
+        'RATE_LIMITED',
+        'Media storage is temporarily rate limited. Please retry shortly.',
+        true
+      );
+    }
+    const status = caught.httpStatus && caught.httpStatus >= 400 ? caught.httpStatus : 503;
+    return err(status, 'INTERNAL_ERROR', fallbackMessage, caught.retryable);
+  }
+  return err(503, 'INTERNAL_ERROR', fallbackMessage, true);
 }
 
 function isModOrAdmin(actor: AuthGuardProfile | null): boolean {
@@ -365,12 +408,29 @@ export class MediaService {
     const now = this.now();
 
     // Idempotent retry for matching clientRequestId (only while pending & unexpired)
-    const existing = await this.repo.findByOwnerAndClientRequestId(actor.id, input.clientRequestId);
+    let existing: MediaObjectRecord | null;
+    try {
+      existing = await this.repo.findByOwnerAndClientRequestId(actor.id, input.clientRequestId);
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not verify existing media upload authorization.');
+    }
     if (existing) {
+      // Fail closed on foreign-bucket/provider records BEFORE inspecting payload fields.
+      let existingStorage: MediaStorageProvider;
+      try {
+        existingStorage = this.resolveStorageRoute(existing.provider, existing.bucket);
+      } catch {
+        return err(
+          409,
+          'STORAGE_ROUTE_MISMATCH',
+          'Existing upload authorization belongs to a storage bucket not owned by this environment.'
+        );
+      }
       if (
         existing.purpose !== input.purpose ||
         existing.mimeType !== mimeType ||
-        existing.expectedByteSize !== input.byteSize
+        existing.expectedByteSize !== input.byteSize ||
+        existing.entityId !== entityId
       ) {
         return err(
           409,
@@ -383,23 +443,18 @@ export class MediaService {
           60,
           Math.floor((new Date(existing.uploadExpiresAt).getTime() - now.getTime()) / 1000)
         );
-        let existingStorage: MediaStorageProvider;
+        let grant: Awaited<ReturnType<MediaStorageProvider['createPresignedUpload']>>;
         try {
-          existingStorage = this.resolveStorageRoute(existing.provider, existing.bucket);
-        } catch {
-          return err(
-            409,
-            'STORAGE_ROUTE_MISMATCH',
-            'Existing upload authorization belongs to a storage bucket not owned by this environment.'
-          );
+          grant = await existingStorage.createPresignedUpload({
+            objectKey: existing.objectKey,
+            contentType: existing.mimeType,
+            contentLength: existing.expectedByteSize,
+            expiresInSeconds: Math.min(this.delivery.uploadTtlSeconds, remainingSeconds),
+            now,
+          });
+        } catch (caught) {
+          return mapRepositoryError(caught, 'Could not create presigned upload URL.');
         }
-        const grant = await existingStorage.createPresignedUpload({
-          objectKey: existing.objectKey,
-          contentType: existing.mimeType,
-          contentLength: existing.expectedByteSize,
-          expiresInSeconds: Math.min(this.delivery.uploadTtlSeconds, remainingSeconds),
-          now,
-        });
         return {
           ok: true,
           httpStatus: 201,
@@ -424,10 +479,15 @@ export class MediaService {
     }
 
     // Per-user rate & storage quota enforcement
-    const quota = await this.repo.getUserQuotaUsage(
-      actor.id,
-      MEDIA_USER_QUOTA_LIMITS.authorizationWindowSeconds
-    );
+    let quota: MediaUsageQuotaSnapshot;
+    try {
+      quota = await this.repo.getUserQuotaUsage(
+        actor.id,
+        MEDIA_USER_QUOTA_LIMITS.authorizationWindowSeconds
+      );
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not verify account media storage quota.');
+    }
     if (quota.recentAuthorizations >= MEDIA_USER_QUOTA_LIMITS.maxAuthorizationsPerWindow) {
       return err(
         429,
@@ -457,29 +517,39 @@ export class MediaService {
     });
     const visibility = MEDIA_PURPOSE_VISIBILITY[input.purpose];
     const targetStorage = this.storageForVisibility(visibility);
-    const uploadGrant = await targetStorage.createPresignedUpload({
-      objectKey,
-      contentType: mimeType,
-      contentLength: input.byteSize,
-      expiresInSeconds: this.delivery.uploadTtlSeconds,
-      now,
-    });
+    let uploadGrant: Awaited<ReturnType<MediaStorageProvider['createPresignedUpload']>>;
+    try {
+      uploadGrant = await targetStorage.createPresignedUpload({
+        objectKey,
+        contentType: mimeType,
+        contentLength: input.byteSize,
+        expiresInSeconds: this.delivery.uploadTtlSeconds,
+        now,
+      });
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not create presigned upload URL.');
+    }
 
-    const record = await this.repo.createPendingMedia({
-      id: mediaId,
-      ownerId: actor.id,
-      provider: targetStorage.providerName,
-      bucket: targetStorage.bucket,
-      objectKey,
-      purpose: input.purpose,
-      visibility,
-      mimeType,
-      expectedByteSize: input.byteSize,
-      clientRequestId: input.clientRequestId,
-      entityType,
-      entityId,
-      uploadExpiresAt: uploadGrant.expiresAt,
-    });
+    let record: MediaObjectRecord;
+    try {
+      record = await this.repo.createPendingMedia({
+        id: mediaId,
+        ownerId: actor.id,
+        provider: targetStorage.providerName,
+        bucket: targetStorage.bucket,
+        objectKey,
+        purpose: input.purpose,
+        visibility,
+        mimeType,
+        expectedByteSize: input.byteSize,
+        clientRequestId: input.clientRequestId,
+        entityType,
+        entityId,
+        uploadExpiresAt: uploadGrant.expiresAt,
+      });
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not persist media upload authorization.');
+    }
 
     return {
       ok: true,
@@ -517,7 +587,12 @@ export class MediaService {
       return err(400, 'VALIDATION_ERROR', 'Invalid mediaId.');
     }
 
-    const record = await this.repo.findById(mediaId);
+    let record: MediaObjectRecord | null;
+    try {
+      record = await this.repo.findById(mediaId);
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not load media record.');
+    }
     if (!record) {
       return err(404, 'NOT_FOUND', 'Media record was not found.');
     }
@@ -541,15 +616,12 @@ export class MediaService {
       );
     }
 
-    // Idempotent duplicate completion for already-finalized ready assets
-    if (record.status === 'ready' && record.deletionStatus === 'active') {
+    const completeReadyReplay = async (
+      readyRecord: MediaObjectRecord
+    ): Promise<MediaServiceResult<CompleteUploadResponse>> => {
+      let replayResponse: CompleteUploadResponse;
       try {
-        return {
-          ok: true,
-          httpStatus: 200,
-          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
-          data: await this.buildCompleteResponse(record, true),
-        };
+        replayResponse = await this.buildCompleteResponse(readyRecord, true);
       } catch (caught) {
         if (
           caught instanceof MediaProviderError &&
@@ -561,8 +633,58 @@ export class MediaService {
             'Media object belongs to a storage provider or bucket not owned by this environment.'
           );
         }
-        throw caught;
+        return mapRepositoryError(caught, 'Could not build finalized media response.');
       }
+
+      // Idempotently ensure entity attachment completed (repairs missing attachment if
+      // an earlier completion finalized media_objects but failed during attachMediaToEntity).
+      if (this.repo.attachMediaToEntity && replayResponse.canonicalUrl) {
+        try {
+          await this.repo.attachMediaToEntity({
+            record: readyRecord,
+            actorId: actor.id,
+            canonicalUrl: replayResponse.canonicalUrl,
+            caption: options?.caption ?? null,
+            photoType: options?.photoType,
+            cabinetId: options?.cabinetId ?? null,
+          });
+        } catch (caught) {
+          if (caught instanceof MediaProviderError && caught.code === 'CONFLICT') {
+            return err(
+              409,
+              'CONFLICT',
+              caught.retryable
+                ? 'Target record changed concurrently while attaching media. Please retry.'
+                : 'Media object was deleted or superseded and cannot be attached.',
+              caught.retryable
+            );
+          }
+          if (caught instanceof MediaProviderError && caught.code === 'INVALID_INPUT') {
+            return err(
+              400,
+              'VALIDATION_ERROR',
+              'Could not attach media to the target record because the reference is invalid.',
+              false
+            );
+          }
+          return mapRepositoryError(
+            caught,
+            'Uploaded media was finalized, but attaching it to the target record failed. Please retry.'
+          );
+        }
+      }
+
+      return {
+        ok: true,
+        httpStatus: 200,
+        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        data: replayResponse,
+      };
+    };
+
+    // Idempotent duplicate completion for already-finalized ready assets
+    if (record.status === 'ready' && record.deletionStatus === 'active') {
+      return completeReadyReplay(record);
     }
 
     if (record.status === 'deleted' || record.status === 'pending_delete') {
@@ -578,14 +700,21 @@ export class MediaService {
 
     const now = this.now();
     if (new Date(record.uploadExpiresAt) <= now) {
-      await this.repo.markPendingDeleteAndEnqueue({
-        mediaId: record.id,
-        provider: record.provider,
-        bucket: record.bucket,
-        objectKey: record.objectKey,
-        reason: 'expired_pending',
-        lastErrorCode: 'UPLOAD_EXPIRED',
-      });
+      try {
+        await this.repo.markPendingDeleteAndEnqueue({
+          mediaId: record.id,
+          provider: record.provider,
+          bucket: record.bucket,
+          objectKey: record.objectKey,
+          reason: 'expired_pending',
+          lastErrorCode: 'UPLOAD_EXPIRED',
+        });
+      } catch (caught) {
+        return mapRepositoryError(
+          caught,
+          'Upload authorization has expired, but queueing cleanup failed. Please retry.'
+        );
+      }
       return err(
         410,
         'UPLOAD_EXPIRED',
@@ -595,30 +724,31 @@ export class MediaService {
     }
 
     // Guard against concurrent double-finalization
-    const acquired = await this.repo.markProcessing(record.id);
+    let acquired: boolean;
+    try {
+      acquired = await this.repo.markProcessing(record.id);
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not acquire media finalization lock.');
+    }
     if (!acquired) {
-      const latest = await this.repo.findById(record.id);
-      if (latest && latest.status === 'ready') {
-        try {
-          return {
-            ok: true,
-            httpStatus: 200,
-            cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
-            data: await this.buildCompleteResponse(latest, true),
-          };
-        } catch (caught) {
-          if (
-            caught instanceof MediaProviderError &&
-            (caught.code === 'UNKNOWN_BUCKET' || caught.code === 'PROVIDER_MISMATCH')
-          ) {
-            return err(
-              409,
-              'STORAGE_ROUTE_MISMATCH',
-              'Media object belongs to a storage provider or bucket not owned by this environment.'
-            );
-          }
-          throw caught;
-        }
+      let latest: MediaObjectRecord | null;
+      try {
+        latest = await this.repo.findById(record.id);
+      } catch (caught) {
+        return mapRepositoryError(caught, 'Could not reload media record.');
+      }
+      if (latest && latest.status === 'ready' && latest.deletionStatus === 'active') {
+        return completeReadyReplay(latest);
+      }
+      if (latest && (latest.status === 'deleted' || latest.status === 'pending_delete')) {
+        return err(409, 'CONFLICT', 'Media object has already been deleted.');
+      }
+      if (latest && latest.status === 'failed') {
+        return err(
+          409,
+          'CONFLICT',
+          'This upload failed verification. Request a new upload authorization.'
+        );
       }
       return err(409, 'CONFLICT', 'Media upload is already being processed.', true);
     }
@@ -657,6 +787,24 @@ export class MediaService {
         return err(400, 'VALIDATION_ERROR', processed.message);
       }
 
+      // Re-check media state immediately before writing sanitized bytes to R2 so a
+      // concurrent deleteMedia does not race with putObject and resurrect the object.
+      const preWrite = await this.repo.findById(record.id);
+      if (preWrite && preWrite.status === 'ready' && preWrite.deletionStatus === 'active') {
+        return completeReadyReplay(preWrite);
+      }
+      if (!preWrite || preWrite.status !== 'processing' || preWrite.deletionStatus !== 'active') {
+        if (preWrite?.status === 'failed') {
+          return err(
+            409,
+            'CONFLICT',
+            'This upload failed verification. Request a new upload authorization.',
+            false
+          );
+        }
+        return err(409, 'CONFLICT', 'Media object has already been deleted.', false);
+      }
+
       // Always persist validated sanitized bytes with explicit authoritative Content-Type
       // and Cache-Control (resolves F-C05: guarantees immutable public caching and private
       // no-store metadata even on EXIF-free uploads).
@@ -693,17 +841,99 @@ export class MediaService {
         finalizedAt: now.toISOString(),
       });
 
-      const response = await this.buildCompleteResponse(finalized, false);
+      if (!finalized) {
+        // Lost concurrency race (e.g. concurrent deleteMedia transitioned status out of
+        // 'processing'). Clean up any just-written storage object and NEVER attach it.
+        let cleanupConfirmedOrQueued = false;
+        try {
+          const cleanupOutcome = await recordStorage.deleteObject(record.objectKey);
+          if (cleanupOutcome.deleted) {
+            cleanupConfirmedOrQueued = true;
+          } else {
+            await this.repo.markPendingDeleteAndEnqueue({
+              mediaId: record.id,
+              provider: record.provider,
+              bucket: record.bucket,
+              objectKey: record.objectKey,
+              reason: 'failed_processing',
+              lastErrorCode: 'RACE_CLEANUP_UNCONFIRMED',
+              forceEnqueueIfDeleted: true,
+            });
+            cleanupConfirmedOrQueued = true;
+          }
+        } catch {
+          try {
+            await this.repo.markPendingDeleteAndEnqueue({
+              mediaId: record.id,
+              provider: record.provider,
+              bucket: record.bucket,
+              objectKey: record.objectKey,
+              reason: 'failed_processing',
+              lastErrorCode: 'RACE_CLEANUP_FAILED',
+              forceEnqueueIfDeleted: true,
+            });
+            cleanupConfirmedOrQueued = true;
+          } catch {
+            cleanupConfirmedOrQueued = false;
+          }
+        }
+        if (!cleanupConfirmedOrQueued) {
+          return err(
+            503,
+            'INTERNAL_ERROR',
+            'Media upload was superseded while finalizing, and storage cleanup could not be queued. Please retry deletion.',
+            true
+          );
+        }
+        return err(
+          409,
+          'CONFLICT',
+          'Media upload was deleted or superseded while finalizing.',
+          false
+        );
+      }
+
+      let response: CompleteUploadResponse;
+      try {
+        response = await this.buildCompleteResponse(finalized, false);
+      } catch (caught) {
+        return mapRepositoryError(caught, 'Could not build finalized media response.');
+      }
 
       if (this.repo.attachMediaToEntity && response.canonicalUrl) {
-        await this.repo.attachMediaToEntity({
-          record: finalized,
-          actorId: actor.id,
-          canonicalUrl: response.canonicalUrl,
-          caption: options?.caption ?? null,
-          photoType: options?.photoType,
-          cabinetId: options?.cabinetId ?? null,
-        });
+        try {
+          await this.repo.attachMediaToEntity({
+            record: finalized,
+            actorId: actor.id,
+            canonicalUrl: response.canonicalUrl,
+            caption: options?.caption ?? null,
+            photoType: options?.photoType,
+            cabinetId: options?.cabinetId ?? null,
+          });
+        } catch (caught) {
+          if (caught instanceof MediaProviderError && caught.code === 'CONFLICT') {
+            return err(
+              409,
+              'CONFLICT',
+              caught.retryable
+                ? 'Target record changed concurrently while attaching media. Please retry.'
+                : 'Media object was deleted or superseded and cannot be attached.',
+              caught.retryable
+            );
+          }
+          if (caught instanceof MediaProviderError && caught.code === 'INVALID_INPUT') {
+            return err(
+              400,
+              'VALIDATION_ERROR',
+              'Could not attach media to the target record because the reference is invalid.',
+              false
+            );
+          }
+          return mapRepositoryError(
+            caught,
+            'Uploaded media was finalized, but attaching it to the target record failed. Please retry.'
+          );
+        }
       }
 
       return {
@@ -713,17 +943,67 @@ export class MediaService {
         data: response,
       };
     } catch (caught) {
+      const failureCode = caught instanceof MediaProviderError ? caught.code : 'PROCESSING_ERROR';
+      // Always schedule durable R2 cleanup when finalizing fails so uploaded/oversized
+      // objects are never orphaned, and NEVER return retryable: true on a terminal
+      // 'failed'/'pending_delete'/'deleted' record whose next /complete call would hit 409.
+      try {
+        await this.failAndScheduleCleanup(record, failureCode);
+      } catch {
+        // Best-effort cleanup; do not mask the structured error response on DB outage
+      }
       if (caught instanceof MediaProviderError) {
-        await this.repo.markFailed(record.id, caught.code);
+        if (caught.code === 'PAYLOAD_TOO_LARGE') {
+          return err(
+            400,
+            'VALIDATION_ERROR',
+            'Unsupported media MIME type or byte size exceeds policy limit.',
+            false
+          );
+        }
+        if (caught.code === 'INVALID_INPUT') {
+          return err(
+            400,
+            'VALIDATION_ERROR',
+            'Uploaded media metadata failed validation. Request a new upload authorization.',
+            false
+          );
+        }
+        if (caught.code === 'CONFLICT') {
+          return err(
+            409,
+            'CONFLICT',
+            'Media upload conflicted with an existing state. Request a new upload authorization.',
+            false
+          );
+        }
+        if (caught.code === 'RATE_LIMITED') {
+          return err(
+            caught.httpStatus && caught.httpStatus >= 400 ? caught.httpStatus : 429,
+            'RATE_LIMITED',
+            'Media storage is temporarily rate limited. Request a new upload authorization shortly.',
+            false
+          );
+        }
+        if (caught.code === 'AUTH_ERROR') {
+          return err(503, 'INTERNAL_ERROR', 'Media storage or database authorization failed.', false);
+        }
+        if (caught.code === 'UNCONFIGURED') {
+          return err(503, 'UNCONFIGURED', 'Media storage service is unavailable.', false);
+        }
         return err(
           caught.httpStatus && caught.httpStatus >= 400 ? caught.httpStatus : 502,
-          caught.code === 'RATE_LIMITED' ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
-          caught.message,
-          caught.retryable
+          'INTERNAL_ERROR',
+          'Could not finalize uploaded media. Request a new upload authorization.',
+          false
         );
       }
-      await this.repo.markFailed(record.id, 'PROCESSING_ERROR');
-      return err(500, 'INTERNAL_ERROR', 'Could not finalize uploaded media.', true);
+      return err(
+        500,
+        'INTERNAL_ERROR',
+        'Could not finalize uploaded media. Request a new upload authorization.',
+        false
+      );
     }
   }
 
@@ -751,7 +1031,12 @@ export class MediaService {
       );
     }
 
-    const record = await this.repo.findById(mediaId);
+    let record: MediaObjectRecord | null;
+    try {
+      record = await this.repo.findById(mediaId);
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not load media asset.');
+    }
     if (!record || record.status !== 'ready' || record.deletionStatus !== 'active') {
       return err(404, 'NOT_FOUND', 'Media asset is unavailable.');
     }
@@ -773,12 +1058,17 @@ export class MediaService {
           'Private media object belongs to a storage provider or bucket not owned by this environment.'
         );
       }
-      const signed = await privateStorage.createPresignedDownload({
-        objectKey: record.objectKey,
-        expiresInSeconds: this.delivery.signedReadTtlSeconds,
-        responseCacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
-        now: this.now(),
-      });
+      let signed: Awaited<ReturnType<MediaStorageProvider['createPresignedDownload']>>;
+      try {
+        signed = await privateStorage.createPresignedDownload({
+          objectKey: record.objectKey,
+          expiresInSeconds: this.delivery.signedReadTtlSeconds,
+          responseCacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          now: this.now(),
+        });
+      } catch (caught) {
+        return mapRepositoryError(caught, 'Could not create signed download URL.');
+      }
       return {
         ok: true,
         httpStatus: 200,
@@ -847,7 +1137,12 @@ export class MediaService {
       return err(400, 'VALIDATION_ERROR', 'Invalid mediaId.');
     }
 
-    const record = await this.repo.findById(mediaId);
+    let record: MediaObjectRecord | null;
+    try {
+      record = await this.repo.findById(mediaId);
+    } catch (caught) {
+      return mapRepositoryError(caught, 'Could not look up media record for deletion.');
+    }
     if (!record) {
       return err(404, 'NOT_FOUND', 'Media record was not found.');
     }
@@ -858,7 +1153,30 @@ export class MediaService {
       return err(403, 'FORBIDDEN', 'You do not own this media object.');
     }
 
+    // Fail closed BEFORE any storage call, state transition, or entity-table cleanup
+    // (including already-deleted replays) if this record belongs to a foreign bucket/provider.
+    let recordStorage: MediaStorageProvider;
+    try {
+      recordStorage = this.resolveStorageRoute(record.provider, record.bucket);
+    } catch {
+      return err(
+        409,
+        'STORAGE_ROUTE_MISMATCH',
+        'Media object belongs to a storage provider or bucket not owned by this environment.'
+      );
+    }
+
     if (record.deletionStatus === 'deleted' || record.status === 'deleted') {
+      // Idempotently ensure linked entity references are cleaned up even if a prior
+      // deletion removed storage and marked media_objects deleted before cleanup completed.
+      try {
+        await this.repo.detachMediaFromEntities(record);
+      } catch (caught) {
+        return mapRepositoryError(
+          caught,
+          'Media object was already deleted from storage, but cleaning up linked entity references failed. Retry deletion to finish cleanup.'
+        );
+      }
       return {
         ok: true,
         httpStatus: 200,
@@ -874,44 +1192,28 @@ export class MediaService {
 
     const reason: MediaDeletionReason = reasonOverride ?? (isOwner ? 'user_delete' : 'mod_delete');
 
-    let recordStorage: MediaStorageProvider;
-    try {
-      recordStorage = this.resolveStorageRoute(record.provider, record.bucket);
-    } catch {
-      // Fail closed: never issue DeleteObject against a fallback bucket or alter foreign-bucket state
-      return err(
-        409,
-        'STORAGE_ROUTE_MISMATCH',
-        'Media object belongs to a storage provider or bucket not owned by this environment.'
-      );
-    }
-    try {
-      const outcome = await recordStorage.deleteObject(record.objectKey);
-      if (outcome.deleted) {
-        await this.repo.markDeleted(record.id, this.now().toISOString());
-        return {
-          ok: true,
-          httpStatus: 200,
-          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
-          data: {
-            mediaId: record.id,
-            deletionStatus: 'deleted',
-            retryable: false,
-            idempotentReplay: outcome.alreadyMissing,
-          },
-        };
+    // If an upload is still 'pending_upload' or actively 'processing', transition it
+    // durably to 'pending_delete' + enqueue outbox cleanup BEFORE any storage deletion.
+    // This prevents a concurrent completeUpload from racing markProcessing -> putObject ->
+    // markReady after deleteObject and leaving an orphaned R2 object.
+    if (record.status === 'pending_upload' || record.status === 'processing') {
+      try {
+        await this.repo.markPendingDeleteAndEnqueue({
+          mediaId: record.id,
+          provider: record.provider,
+          bucket: record.bucket,
+          objectKey: record.objectKey,
+          reason,
+          lastErrorCode:
+            record.status === 'processing' ? 'DELETE_DURING_PROCESSING' : 'DELETE_PENDING_UPLOAD',
+        });
+        await this.repo.detachMediaFromEntities(record);
+      } catch (caught) {
+        return mapRepositoryError(
+          caught,
+          'Could not queue media deletion while upload is pending or finalizing. Please retry.'
+        );
       }
-    } catch (caught) {
-      const errCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
-      await this.repo.markPendingDeleteAndEnqueue({
-        mediaId: record.id,
-        provider: record.provider,
-        bucket: record.bucket,
-        objectKey: record.objectKey,
-        reason,
-        lastErrorCode: errCode,
-      });
-      // Never claim deletion succeeded while the object may remain in storage
       return {
         ok: true,
         httpStatus: 202,
@@ -925,14 +1227,130 @@ export class MediaService {
       };
     }
 
-    await this.repo.markPendingDeleteAndEnqueue({
-      mediaId: record.id,
-      provider: record.provider,
-      bucket: record.bucket,
-      objectKey: record.objectKey,
-      reason,
-      lastErrorCode: 'DELETE_UNCONFIRMED',
-    });
+    // 1. Execute remote object deletion independently from database state & entity cleanup
+    //    so database errors are never misclassified as storage failures.
+    let storageDeleted = false;
+    let alreadyMissing = false;
+    let storageErrorCode: string | null = null;
+    try {
+      const outcome = await recordStorage.deleteObject(record.objectKey);
+      storageDeleted = outcome.deleted;
+      alreadyMissing = outcome.alreadyMissing;
+      if (!storageDeleted) {
+        storageErrorCode = 'DELETE_UNCONFIRMED';
+      }
+    } catch (caught) {
+      storageDeleted = false;
+      storageErrorCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
+    }
+
+    // 2A. Storage delete confirmed: conditionally mark media_objects deleted (guarding against
+    //     overwriting a concurrent pending_upload/processing transition) BEFORE detaching entity
+    //     references so database deletion triggers observe deletion_status = 'deleted'
+    //     and do not enqueue a redundant outbox job.
+    if (storageDeleted) {
+      let marked = false;
+      try {
+        marked = await this.repo.markDeleted(record.id, this.now().toISOString(), [
+          'ready',
+          'failed',
+          'pending_delete',
+          'deleted',
+        ]);
+      } catch (caught) {
+        return mapRepositoryError(
+          caught,
+          'Media object was removed from storage, but finalizing database cleanup failed. Retry deletion to complete cleanup.'
+        );
+      }
+      if (!marked) {
+        // State changed concurrently (e.g. pending_upload/processing); fall back to durable outbox
+        // rather than reporting 200 deleted over an unconfirmed state transition.
+        try {
+          await this.repo.markPendingDeleteAndEnqueue({
+            mediaId: record.id,
+            provider: record.provider,
+            bucket: record.bucket,
+            objectKey: record.objectKey,
+            reason,
+            lastErrorCode: 'MARK_DELETED_STATE_CONFLICT',
+            forceEnqueueIfDeleted: true,
+          });
+          await this.repo.detachMediaFromEntities(record);
+        } catch (caught) {
+          return mapRepositoryError(
+            caught,
+            'Media deletion encountered a concurrent state change and cleanup could not be queued. Please retry.'
+          );
+        }
+        return {
+          ok: true,
+          httpStatus: 202,
+          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          data: {
+            mediaId: record.id,
+            deletionStatus: 'queued',
+            retryable: true,
+            idempotentReplay: false,
+          },
+        };
+      }
+      try {
+        await this.repo.detachMediaFromEntities(record);
+      } catch (caught) {
+        // Enqueue durable best-effort cleanup so outbox-drain removes lingering entity refs even
+        // if the client never retries DELETE. Still NEVER return 200 deleted on detach failure.
+        try {
+          await this.repo.markPendingDeleteAndEnqueue({
+            mediaId: record.id,
+            provider: record.provider,
+            bucket: record.bucket,
+            objectKey: record.objectKey,
+            reason,
+            lastErrorCode: 'ENTITY_DETACH_FAILED',
+            forceEnqueueIfDeleted: true,
+          });
+        } catch {
+          // Caller still receives structured non-2xx error below; never claims deletion succeeded.
+        }
+        return mapRepositoryError(
+          caught,
+          'Media object was removed from storage, but cleaning up linked entity references failed. Retry deletion to complete cleanup.'
+        );
+      }
+      return {
+        ok: true,
+        httpStatus: 200,
+        cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+        data: {
+          mediaId: record.id,
+          deletionStatus: 'deleted',
+          retryable: false,
+          idempotentReplay: alreadyMissing,
+        },
+      };
+    }
+
+    // 2B. Storage delete failed or unconfirmed: persist durable outbox job first, then
+    //     detach entity references so callers never see dangling media links while queued.
+    try {
+      await this.repo.markPendingDeleteAndEnqueue({
+        mediaId: record.id,
+        provider: record.provider,
+        bucket: record.bucket,
+        objectKey: record.objectKey,
+        reason,
+        lastErrorCode: storageErrorCode ?? 'DELETE_UNCONFIRMED',
+      });
+      await this.repo.detachMediaFromEntities(record);
+    } catch (caught) {
+      return mapRepositoryError(
+        caught,
+        'Could not queue media deletion or clean up linked entity references. Please retry.'
+      );
+    }
+
+    // Never claim deletion succeeded while the object may remain in storage
     return {
       ok: true,
       httpStatus: 202,
@@ -956,23 +1374,30 @@ export class MediaService {
    */
   async processDeletionOutboxBatch(
     limit = 25,
-    leaseSeconds = 60
+    leaseSeconds = 60,
+    options?: { deadlineMs?: number; maxDurationMs?: number; claimBatchSize?: number }
   ): Promise<OutboxDrainBatchResult> {
     const scopes = this.getOwnedStorageScopes();
-    const jobs: MediaDeletionOutboxRecord[] = [];
-    let remaining = limit;
+    const deadlineMs =
+      options?.deadlineMs ??
+      (options?.maxDurationMs !== undefined
+        ? this.now().getTime() + Math.max(0, options.maxDurationMs)
+        : undefined);
+    // When a wall-clock execution deadline is enforced, claim in bounded micro-batches
+    // (default 1 job per claim) so a slow R2 timeout can never strand dozens of already-claimed
+    // jobs in 'processing' when the execution budget runs out.
+    const claimChunkSize = Math.max(
+      1,
+      Math.min(options?.claimBatchSize ?? (deadlineMs !== undefined ? 1 : limit), Math.max(1, limit))
+    );
 
-    for (const scope of scopes) {
-      if (remaining <= 0) break;
-      const batch = await this.repo.claimDeletionJobs(remaining, leaseSeconds, scope);
-      jobs.push(...batch);
-      remaining -= batch.length;
-    }
-
+    let claimed = 0;
     let completed = 0;
     let retried = 0;
     let routingRejected = 0;
     let completionErrors = 0;
+    let budgetExhausted = false;
+    let remaining = limit;
 
     const recordCompletion = async (
       jobId: string,
@@ -994,7 +1419,7 @@ export class MediaService {
       }
     };
 
-    for (const job of jobs) {
+    const processSingleJob = async (job: MediaDeletionOutboxRecord): Promise<void> => {
       let jobStorage: MediaStorageProvider;
       try {
         jobStorage = this.resolveStorageRoute(job.provider, job.bucket);
@@ -1004,7 +1429,7 @@ export class MediaService {
         routingRejected += 1;
         const persisted = await recordCompletion(job.id, false, errorCode);
         if (persisted) retried += 1;
-        continue;
+        return;
       }
 
       // 1. Execute remote object deletion independently from DB completion
@@ -1021,22 +1446,76 @@ export class MediaService {
         deleteErrorCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
       }
 
-      // 2. Persist job completion independently; transient single-job DB completion
+      // 2. Always attempt idempotent entity-reference detachment whenever mediaObjectId is
+      //    present—even if remote R2 deletion failed—so deleted/moderated media never remains
+      //    visibly linked during prolonged R2 outages or after dead-lettering.
+      let detachSucceeded = true;
+      let detachErrorCode: string | null = null;
+      if (job.mediaObjectId) {
+        try {
+          const mediaRecord = await this.repo.findById(job.mediaObjectId);
+          if (mediaRecord) {
+            await this.repo.detachMediaFromEntities(mediaRecord);
+          }
+        } catch (caught) {
+          if (
+            caught instanceof MediaProviderError &&
+            (caught.code === 'AUTH_ERROR' || caught.code === 'UNCONFIGURED')
+          ) {
+            throw caught;
+          }
+          detachSucceeded = false;
+          detachErrorCode = 'ENTITY_DETACH_FAILED';
+        }
+      }
+
+      const jobSucceeded = deleteSucceeded && detachSucceeded;
+      const finalErrorCode = deleteSucceeded
+        ? detachErrorCode
+        : (deleteErrorCode ?? detachErrorCode);
+
+      // 3. Persist job completion independently; transient single-job DB completion
       //    errors do not misreport a succeeded deletion as DELETE_FAILED or abort
       //    remaining claimed jobs in the batch.
-      const persisted = await recordCompletion(job.id, deleteSucceeded, deleteErrorCode);
+      const persisted = await recordCompletion(job.id, jobSucceeded, finalErrorCode);
       if (persisted) {
-        if (deleteSucceeded) completed += 1;
+        if (jobSucceeded) completed += 1;
         else retried += 1;
+      }
+    };
+
+    for (const scope of scopes) {
+      while (remaining > 0) {
+        if (deadlineMs !== undefined && this.now().getTime() >= deadlineMs) {
+          budgetExhausted = true;
+          break;
+        }
+        const toClaim = Math.min(remaining, claimChunkSize);
+        const batch = await this.repo.claimDeletionJobs(toClaim, leaseSeconds, scope);
+        if (batch.length === 0) {
+          break;
+        }
+        claimed += batch.length;
+        remaining -= batch.length;
+        for (const job of batch) {
+          await processSingleJob(job);
+        }
+        if (batch.length < toClaim) {
+          break;
+        }
+      }
+      if (budgetExhausted || remaining <= 0) {
+        break;
       }
     }
 
     return {
-      claimed: jobs.length,
+      claimed,
       completed,
       retried,
       ...(routingRejected > 0 ? { routingRejected } : {}),
       ...(completionErrors > 0 ? { completionErrors } : {}),
+      ...(budgetExhausted ? { budgetExhausted: true } : {}),
     };
   }
 
@@ -1092,8 +1571,12 @@ export class MediaService {
     try {
       const outcome = await recordStorage.deleteObject(record.objectKey);
       if (outcome.deleted) {
-        await this.repo.markDeleted(record.id, this.now().toISOString());
-        return;
+        const marked = await this.repo.markDeleted(record.id, this.now().toISOString(), [
+          'failed',
+          'pending_delete',
+          'deleted',
+        ]);
+        if (marked) return;
       }
       await this.repo.markPendingDeleteAndEnqueue({
         mediaId: record.id,

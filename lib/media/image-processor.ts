@@ -133,39 +133,87 @@ export function sniffImageMimeType(bytes: Uint8Array): AllowedMediaImageMime | n
   return null;
 }
 
-function parseExifOrientation(exifSegment: Uint8Array): number {
-  // Expected: "Exif\0\0" followed by TIFF header ("II" or "MM")
+/**
+ * Parses the EXIF Orientation tag (0x0112) from a raw JPEG APP1 payload.
+ * Returns:
+ * - `null` if the APP1 payload is not an EXIF segment (`Exif\0\0`) or has a malformed TIFF/IFD header
+ * - `1..8` if a valid EXIF header is present (defaults to `1` when tag 0x0112 is absent or invalid)
+ */
+export function parseExifOrientation(exifSegment: Uint8Array): number | null {
+  // Expected: "Exif\0\0" followed by 8-byte TIFF header ("II" or "MM", magic 42, IFD0 offset)
   if (exifSegment.length < 14 || asciiAt(exifSegment, 0, 6) !== 'Exif\0\0') {
-    return 1;
+    return null;
   }
   const tiffStart = 6;
   const endian = asciiAt(exifSegment, tiffStart, 2);
   const littleEndian = endian === 'II';
-  if (!littleEndian && endian !== 'MM') return 1;
+  if (!littleEndian && endian !== 'MM') return null;
 
   const read16 = (off: number) =>
     littleEndian ? readUint16LE(exifSegment, off) : readUint16BE(exifSegment, off);
   const read32 = (off: number) =>
     littleEndian ? readUint32LE(exifSegment, off) : readUint32BE(exifSegment, off);
 
-  if (read16(tiffStart + 2) !== 42) return 1;
+  if (read16(tiffStart + 2) !== 42) return null;
   const ifdOffset = read32(tiffStart + 4);
+  if (ifdOffset < 8) return null;
   const ifdPos = tiffStart + ifdOffset;
-  if (ifdPos + 2 > exifSegment.length) return 1;
+  if (ifdPos < tiffStart + 8 || ifdPos + 2 > exifSegment.length) return null;
 
   const entryCount = read16(ifdPos);
-  for (let i = 0; i < entryCount; i += 1) {
+  const maxEntries = Math.floor((exifSegment.length - (ifdPos + 2)) / 12);
+  const countToScan = Math.min(entryCount, maxEntries);
+  for (let i = 0; i < countToScan; i += 1) {
     const entryPos = ifdPos + 2 + i * 12;
-    if (entryPos + 12 > exifSegment.length) break;
     const tag = read16(entryPos);
     if (tag === 0x0112) {
+      const fieldType = read16(entryPos + 2);
+      const valueCount = read32(entryPos + 4);
+      // EXIF 2.32: Orientation tag MUST be SHORT (type 3), count 1, value 1..8
+      if (fieldType !== 3 || valueCount !== 1) return 1;
       const value = read16(entryPos + 8);
-      if (value >= 1 && value <= 8) return value;
+      return value >= 1 && value <= 8 ? value : 1;
     }
   }
   return 1;
 }
 
+/**
+ * Synthesizes a minimal 36-byte JPEG APP1 EXIF segment containing ONLY the
+ * TIFF IFD0 Orientation tag (0x0112) for valid non-default orientations (2..8).
+ * Contains zero GPS, camera, device, timestamp, thumbnail, or other metadata.
+ */
+export function buildMinimalOrientationExifSegment(orientation: number): Uint8Array {
+  if (!Number.isInteger(orientation) || orientation < 2 || orientation > 8) {
+    throw new RangeError(`Orientation must be an integer between 2 and 8; got ${orientation}.`);
+  }
+  return new Uint8Array([
+    0xff, 0xe1, // APP1 marker
+    0x00, 0x22, // Segment length = 34 (2 length bytes + 32 payload bytes)
+    0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // "Exif\0\0"
+    0x4d, 0x4d, // Big-endian TIFF ("MM")
+    0x00, 0x2a, // TIFF magic (42)
+    0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8 bytes from TIFF start
+    0x00, 0x01, // IFD0 entry count = 1
+    0x01, 0x12, // Tag 0x0112 (Orientation)
+    0x00, 0x03, // Type 3 (SHORT)
+    0x00, 0x00, 0x00, 0x01, // Count = 1
+    0x00, orientation, // Orientation value (2..8), left-aligned in BE 4-byte field
+    0x00, 0x00, // Value field padding
+    0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0 (no IFD1/thumbnail)
+  ]);
+}
+
+/**
+ * Full-stream ITU-T T.81 JPEG validator and metadata stripper.
+ *
+ * Deliberate privacy tradeoff: APP2 ICC color profiles are stripped because ICC profile
+ * descriptions/tags can carry arbitrary user/device strings; wide-gamut (e.g. Display P3)
+ * photos therefore render as sRGB (color-profile fidelity is NOT claimed where ICC is stripped).
+ * By contrast, at most one strictly validated 12-byte Adobe APP14 color-transform marker
+ * ("Adobe" + 7 numeric bytes, zero text/PII) is preserved so 4-component CMYK/YCCK and
+ * 3-component Adobe RGB JPEGs retain accurate channel-decoding semantics.
+ */
 function inspectAndStripJpeg(bytes: Uint8Array): {
   ok: true;
   width: number;
@@ -179,44 +227,72 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
   }
 
   const kept: Uint8Array[] = [bytes.subarray(0, 2)];
+  const MAX_JPEG_SEGMENTS = 4096;
+  const MAX_JPEG_SCANS = 64;
+  let segmentCount = 0;
+  let scanCount = 0;
+  let orientationInsertIndex = 1;
+  let seenNonApp0Segment = false;
+  let seenJfifApp0 = false;
+  let seenSof = false;
+  let sofMarker = 0;
+  let sofComponentCount = 0;
+  const sofComponentIds = new Set<number>();
+  let adobeApp14Payload: Uint8Array | null = null;
+  let adobeColorTransform: number | null = null;
   let pos = 2;
   let width = 0;
   let height = 0;
   let orientation = 1;
+  let parsedPrimaryExif = false;
   let metadataRemoved = false;
-  let reachedSos = false;
+  let reachedEoi = false;
 
   while (pos < bytes.length) {
     if (bytes[pos] !== 0xff) {
       return { ok: false, message: 'Invalid JPEG marker boundary.' };
     }
+    const ffRunStart = pos;
     while (pos < bytes.length && bytes[pos] === 0xff) {
       pos += 1;
     }
-    if (pos >= bytes.length) break;
+    if (pos >= bytes.length) {
+      return { ok: false, message: 'Truncated JPEG marker.' };
+    }
+    if (pos - ffRunStart > 1) {
+      // Collapse redundant 0xFF padding bytes cleanly
+      metadataRemoved = true;
+    }
     const marker = bytes[pos];
     pos += 1;
 
-    // EOI
+    segmentCount += 1;
+    if (segmentCount > MAX_JPEG_SEGMENTS) {
+      return { ok: false, message: 'JPEG exceeds maximum segment limit.' };
+    }
+
+    // EOI (End of Image)
     if (marker === 0xd9) {
-      kept.push(new Uint8Array([0xff, 0xd9]));
-      break;
-    }
-
-    // Standalone restart / TEM markers
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      kept.push(new Uint8Array([0xff, marker]));
-      continue;
-    }
-
-    // SOS: remainder of stream is entropy-coded image data through EOI
-    if (marker === 0xda) {
-      if (pos + 2 > bytes.length) {
-        return { ok: false, message: 'Truncated JPEG SOS segment.' };
+      if (!seenSof || scanCount === 0) {
+        return { ok: false, message: 'JPEG EOI appeared before valid frame and scan data.' };
       }
-      reachedSos = true;
-      kept.push(bytes.subarray(pos - 2));
+      kept.push(new Uint8Array([0xff, 0xd9]));
+      reachedEoi = true;
+      if (pos < bytes.length) {
+        // Strip arbitrary post-EOI trailing payloads (Motion Photo, UltraHDR gain map, MPF, polyglots)
+        metadataRemoved = true;
+      }
       break;
+    }
+
+    // Reject standalone/invalid markers outside entropy-coded scans (ITU-T T.81)
+    if (
+      marker === 0x00 ||
+      marker === 0x01 ||
+      marker === 0xd8 ||
+      (marker >= 0xd0 && marker <= 0xd7)
+    ) {
+      return { ok: false, message: 'Invalid or unexpected standalone JPEG marker.' };
     }
 
     if (pos + 2 > bytes.length) {
@@ -230,41 +306,336 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
     const segEnd = pos + segLen;
     const segPayload = bytes.subarray(pos + 2, segEnd);
 
-    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
-    const isSof =
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf);
-    if (isSof) {
-      if (segPayload.length < 5) {
+    // SOS (Start of Scan): validate header, scan entropy-coded data through stuffed 0xFF00 &
+    // RST0..RST7 markers until the next real JPEG marker (supports progressive/multi-scan JPEGs).
+    if (marker === 0xda) {
+      if (!seenSof) {
+        return { ok: false, message: 'JPEG SOS appeared before SOF frame header.' };
+      }
+      scanCount += 1;
+      if (scanCount > MAX_JPEG_SCANS) {
+        return { ok: false, message: 'JPEG exceeds maximum scan limit.' };
+      }
+      if (segPayload.length < 6) {
+        return { ok: false, message: 'Truncated JPEG SOS header.' };
+      }
+      const scanComponents = segPayload[0];
+      if (
+        scanComponents < 1 ||
+        scanComponents > 4 ||
+        scanComponents > sofComponentCount ||
+        segPayload.length !== 4 + scanComponents * 2
+      ) {
+        return { ok: false, message: 'Malformed JPEG SOS header length.' };
+      }
+      const seenScanComponents = new Set<number>();
+      for (let j = 0; j < scanComponents; j += 1) {
+        const compBase = 1 + j * 2;
+        const cs = segPayload[compBase];
+        const td = segPayload[compBase + 1] >> 4;
+        const ta = segPayload[compBase + 1] & 0x0f;
+        if (!sofComponentIds.has(cs) || seenScanComponents.has(cs) || td > 3 || ta > 3) {
+          return { ok: false, message: 'Malformed JPEG SOS component specification.' };
+        }
+        seenScanComponents.add(cs);
+      }
+      const spectralBase = 1 + scanComponents * 2;
+      const ss = segPayload[spectralBase];
+      const se = segPayload[spectralBase + 1];
+      const ah = segPayload[spectralBase + 2] >> 4;
+      const al = segPayload[spectralBase + 2] & 0x0f;
+      if (ss > se || se > 63 || ah > 13 || al > 13) {
+        return { ok: false, message: 'Malformed JPEG SOS spectral or approximation bounds.' };
+      }
+      if (
+        (sofMarker === 0xc0 || sofMarker === 0xc1) &&
+        (ss !== 0 || se !== 63 || ah !== 0 || al !== 0)
+      ) {
+        return { ok: false, message: 'Invalid JPEG SOS spectral parameters for sequential frame.' };
+      }
+
+      let scanPos = segEnd;
+      let nextMarkerPos = -1;
+      while (scanPos < bytes.length) {
+        if (bytes[scanPos] !== 0xff) {
+          scanPos += 1;
+          continue;
+        }
+        const candidateStart = scanPos;
+        if (scanPos + 1 >= bytes.length) {
+          return { ok: false, message: 'Truncated JPEG scan data before EOI.' };
+        }
+        // Single 0xFF 0x00 is a byte-stuffed literal 0xFF inside entropy-coded scan data
+        if (bytes[scanPos + 1] === 0x00) {
+          scanPos += 2;
+          continue;
+        }
+        let mPos = scanPos + 1;
+        while (mPos < bytes.length && bytes[mPos] === 0xff) {
+          mPos += 1;
+        }
+        if (mPos >= bytes.length) {
+          return { ok: false, message: 'Truncated JPEG scan data before EOI.' };
+        }
+        const scanMarker = bytes[mPos];
+        if (scanMarker === 0x00) {
+          return { ok: false, message: 'Malformed byte-stuffing sequence in JPEG scan data.' };
+        }
+        // RST0..RST7 restart markers are valid inside entropy-coded scan data
+        if (scanMarker >= 0xd0 && scanMarker <= 0xd7) {
+          scanPos = mPos + 1;
+          continue;
+        }
+        nextMarkerPos = candidateStart;
+        break;
+      }
+
+      if (nextMarkerPos < 0) {
+        return { ok: false, message: 'Truncated JPEG missing EOI marker.' };
+      }
+
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, nextMarkerPos));
+      pos = nextMarkerPos;
+      continue;
+    }
+
+    // Supported coding processes: Baseline DCT (SOF0), Extended Sequential DCT (SOF1), Progressive DCT (SOF2).
+    // Unsupported exotic variants (lossless SOF3, arithmetic/differential/hierarchical SOF5..SOF15) fail closed.
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (seenSof) {
+        return { ok: false, message: 'Multiple JPEG SOF frames are not supported.' };
+      }
+      if (scanCount > 0) {
+        return { ok: false, message: 'Unexpected JPEG SOF frame after scan data.' };
+      }
+      if (segPayload.length < 9) {
         return { ok: false, message: 'Truncated JPEG SOF frame.' };
+      }
+      const precision = segPayload[0];
+      if (precision !== 8) {
+        return { ok: false, message: 'Unsupported JPEG sample precision (only 8-bit is supported).' };
+      }
+      const componentCount = segPayload[5];
+      if (
+        componentCount < 1 ||
+        componentCount > 4 ||
+        segPayload.length !== 6 + componentCount * 3
+      ) {
+        return { ok: false, message: 'Malformed JPEG SOF frame length.' };
+      }
+      for (let i = 0; i < componentCount; i += 1) {
+        const compBase = 6 + i * 3;
+        const ci = segPayload[compBase];
+        const hi = segPayload[compBase + 1] >> 4;
+        const vi = segPayload[compBase + 1] & 0x0f;
+        const tqi = segPayload[compBase + 2];
+        if (sofComponentIds.has(ci) || hi < 1 || hi > 4 || vi < 1 || vi > 4 || tqi > 3) {
+          return { ok: false, message: 'Malformed JPEG SOF component specification.' };
+        }
+        sofComponentIds.add(ci);
       }
       height = readUint16BE(segPayload, 1);
       width = readUint16BE(segPayload, 3);
+      if (width <= 0 || height <= 0) {
+        return { ok: false, message: 'JPEG image missing valid frame dimensions.' };
+      }
+      sofMarker = marker;
+      sofComponentCount = componentCount;
+      seenSof = true;
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
     }
 
-    // Strip EXIF/XMP (APP1), IPTC (APP13), Comments (COM), and non-JFIF APPn metadata (APP2..APP15)
-    const isMetadataMarker =
-      marker === 0xe1 ||
-      marker === 0xfe ||
-      (marker >= 0xe2 && marker <= 0xef);
+    // Required structural coding tables (valid both before and between progressive scans):
+    // DQT (0xDB), DHT (0xC4), DRI (0xDD), validated strictly per ITU-T T.81 §B.2.4.
+    if (marker === 0xdb) {
+      if (segPayload.length === 0) {
+        return { ok: false, message: 'Empty JPEG DQT segment.' };
+      }
+      let off = 0;
+      while (off < segPayload.length) {
+        const pq = segPayload[off] >> 4;
+        const tq = segPayload[off] & 0x0f;
+        if (pq > 1 || tq > 3) {
+          return { ok: false, message: 'Malformed JPEG DQT precision or table identifier.' };
+        }
+        const tableLen = 1 + 64 * (pq + 1);
+        if (off + tableLen > segPayload.length) {
+          return { ok: false, message: 'Truncated or malformed JPEG DQT table payload.' };
+        }
+        off += tableLen;
+      }
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
+    }
 
-    if (isMetadataMarker) {
-      if (marker === 0xe1) {
+    if (marker === 0xc4) {
+      if (segPayload.length === 0) {
+        return { ok: false, message: 'Empty JPEG DHT segment.' };
+      }
+      let off = 0;
+      while (off < segPayload.length) {
+        if (off + 17 > segPayload.length) {
+          return { ok: false, message: 'Truncated JPEG DHT table header.' };
+        }
+        const tc = segPayload[off] >> 4;
+        const th = segPayload[off] & 0x0f;
+        if (tc > 1 || th > 3) {
+          return { ok: false, message: 'Malformed JPEG DHT class or table identifier.' };
+        }
+        let symbolCount = 0;
+        for (let i = 1; i <= 16; i += 1) {
+          symbolCount += segPayload[off + i];
+        }
+        if (symbolCount > 256 || off + 17 + symbolCount > segPayload.length) {
+          return { ok: false, message: 'Truncated or oversized JPEG DHT symbol table.' };
+        }
+        off += 17 + symbolCount;
+      }
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
+    }
+
+    if (marker === 0xdd) {
+      if (segPayload.length !== 2) {
+        return { ok: false, message: 'Malformed JPEG DRI segment length.' };
+      }
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
+    }
+
+    // APP0 (0xE0): retain at most one leading thumbnail-free JFIF\0 header; strip JFIF RGB
+    // thumbnails, JFXX\0 extension thumbnails, duplicate APP0s, and non-JFIF APP0 payloads.
+    if (marker === 0xe0) {
+      if (
+        !seenJfifApp0 &&
+        !seenNonApp0Segment &&
+        segPayload.length >= 14 &&
+        asciiAt(segPayload, 0, 5) === 'JFIF\0'
+      ) {
+        seenJfifApp0 = true;
+        const xThumb = segPayload[12];
+        const yThumb = segPayload[13];
+        if (xThumb === 0 && yThumb === 0 && segPayload.length === 14) {
+          kept.push(bytes.subarray(segStart, segEnd));
+        } else {
+          // Rewrite as clean 18-byte raw (length=16) thumbnail-free JFIF APP0 preserving version/units/density
+          const cleanJfif = new Uint8Array(18);
+          cleanJfif[0] = 0xff;
+          cleanJfif[1] = 0xe0;
+          cleanJfif[2] = 0x00;
+          cleanJfif[3] = 0x10; // segment length = 16 (2 length bytes + 14 JFIF payload bytes)
+          cleanJfif.set(segPayload.subarray(0, 12), 4);
+          cleanJfif[16] = 0x00; // Xthumbnail = 0
+          cleanJfif[17] = 0x00; // Ythumbnail = 0
+          kept.push(cleanJfif);
+          metadataRemoved = true;
+        }
+        orientationInsertIndex = kept.length;
+      } else {
+        metadataRemoved = true;
+      }
+      pos = segEnd;
+      continue;
+    }
+
+    // APP14 (0xEE): preserve at most one strictly validated 12-byte Adobe color-transform marker
+    // ("Adobe" + version + flags0 + flags1 + transform in {0,1,2}) so CMYK/YCCK and Adobe RGB
+    // JPEGs decode accurately. Reject malformed/inter-scan/conflicting Adobe APP14 markers;
+    // strip non-Adobe APP14 payloads as untrusted metadata.
+    if (marker === 0xee) {
+      const isAdobePrefix = segPayload.length >= 5 && asciiAt(segPayload, 0, 5) === 'Adobe';
+      if (isAdobePrefix) {
+        if (scanCount > 0) {
+          return { ok: false, message: 'Unexpected Adobe APP14 marker after scan data.' };
+        }
+        if (segPayload.length !== 12) {
+          return { ok: false, message: 'Malformed Adobe APP14 marker length.' };
+        }
+        const transform = segPayload[11];
+        if (transform > 2) {
+          return { ok: false, message: 'Unsupported Adobe APP14 color transform value.' };
+        }
+        if (adobeApp14Payload) {
+          let identical = adobeApp14Payload.length === segPayload.length;
+          for (let i = 0; identical && i < segPayload.length; i += 1) {
+            if (adobeApp14Payload[i] !== segPayload[i]) identical = false;
+          }
+          if (!identical) {
+            return { ok: false, message: 'Conflicting Adobe APP14 color-transform markers.' };
+          }
+          // Duplicate identical Adobe APP14: drop redundant copy
+          metadataRemoved = true;
+        } else {
+          adobeApp14Payload = segPayload;
+          adobeColorTransform = transform;
+          seenNonApp0Segment = true;
+          kept.push(bytes.subarray(segStart, segEnd));
+        }
+      } else {
+        metadataRemoved = true;
+      }
+      pos = segEnd;
+      continue;
+    }
+
+    // Strip EXIF/XMP (APP1), ICC profiles (APP2), IPTC (APP13), Comments (COM), and remaining
+    // non-essential APPn metadata (APP2..APP15 except validated Adobe APP14 above) across both
+    // pre-scan and inter-scan segments.
+    if (marker === 0xe1 || marker === 0xfe || (marker >= 0xe2 && marker <= 0xef)) {
+      if (marker === 0xe1 && !parsedPrimaryExif && scanCount === 0) {
         const parsedOrientation = parseExifOrientation(segPayload);
-        if (parsedOrientation !== 1) orientation = parsedOrientation;
+        if (parsedOrientation !== null) {
+          orientation = parsedOrientation;
+          parsedPrimaryExif = true;
+        }
       }
       metadataRemoved = true;
-    } else {
-      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
     }
 
-    pos = segEnd;
+    // Any other marker (unsupported SOF variants, DAC, DNL, DHP, EXP, reserved JPGn/0x02..0xBF/0xF0..0xFD)
+    // fails closed rather than smuggling unknown segments through.
+    return {
+      ok: false,
+      message: `Unsupported or malformed JPEG marker (0x${marker.toString(16).padStart(2, '0')}).`,
+    };
   }
 
-  if (!reachedSos || width <= 0 || height <= 0) {
-    return { ok: false, message: 'JPEG image missing valid frame dimensions or scan data.' };
+  if (!seenSof || scanCount === 0 || !reachedEoi || width <= 0 || height <= 0) {
+    return { ok: false, message: 'JPEG image missing valid frame dimensions, scan data, or EOI marker.' };
+  }
+
+  // Validate Adobe APP14 color transform compatibility against SOF component count:
+  // transform 0 = Grayscale (1), RGB (3), or CMYK (4); transform 1 = YCbCr (3); transform 2 = YCCK (4).
+  if (adobeColorTransform !== null) {
+    const validForComponents =
+      (adobeColorTransform === 0 &&
+        (sofComponentCount === 1 || sofComponentCount === 3 || sofComponentCount === 4)) ||
+      (adobeColorTransform === 1 && sofComponentCount === 3) ||
+      (adobeColorTransform === 2 && sofComponentCount === 4);
+    if (!validForComponents) {
+      return {
+        ok: false,
+        message: 'Adobe APP14 color transform conflicts with JPEG component count.',
+      };
+    }
+  }
+
+  // Re-emit a minimal Orientation-only EXIF APP1 segment for orientations 2..8 so
+  // portrait/mirrored photos render upright after stripping all identifying metadata.
+  if (orientation >= 2 && orientation <= 8) {
+    kept.splice(orientationInsertIndex, 0, buildMinimalOrientationExifSegment(orientation));
   }
 
   // Normalize reported display dimensions for rotated orientations (5..8 swap width & height)
@@ -550,6 +921,14 @@ export class LocalSafeImageProcessor implements MediaImageProcessor {
       }
       width = parsed.width;
       height = parsed.height;
+    }
+
+    if (sanitizedBytes.byteLength > input.maxBytes) {
+      return {
+        ok: false,
+        code: 'OVERSIZED',
+        message: `Sanitized image payload exceeds maximum allowed size (${input.maxBytes} bytes).`,
+      };
     }
 
     if (width > MEDIA_MAX_IMAGE_DIMENSION || height > MEDIA_MAX_IMAGE_DIMENSION) {

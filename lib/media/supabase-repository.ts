@@ -176,6 +176,46 @@ export async function resolveMediaApiActor(request: Request): Promise<AuthGuardP
   return profile ?? null;
 }
 
+function toRepositoryError(
+  context: string,
+  error: { code?: string | null; message?: string | null }
+): MediaProviderError {
+  const detail = error.message?.trim() || 'unknown database error';
+  if (error.code === '42501') {
+    return new MediaProviderError('AUTH_ERROR', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 403,
+    });
+  }
+  if (error.code === '42P01' || error.code === 'PGRST205') {
+    return new MediaProviderError('UNCONFIGURED', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 503,
+    });
+  }
+  if (error.code === '23505') {
+    return new MediaProviderError('CONFLICT', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 409,
+    });
+  }
+  if (
+    error.code === '23503' ||
+    error.code === '23514' ||
+    error.code === '22P02' ||
+    error.code === 'P0001'
+  ) {
+    return new MediaProviderError('INVALID_INPUT', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 400,
+    });
+  }
+  return new MediaProviderError('PROVIDER_ERROR', `${context}: ${detail}`, {
+    retryable: true,
+    httpStatus: 503,
+  });
+}
+
 export class SupabaseMediaRepository implements MediaRepository {
   constructor(private readonly admin: SupabaseClient) {}
 
@@ -185,7 +225,10 @@ export class SupabaseMediaRepository implements MediaRepository {
       .select('*')
       .eq('id', mediaId)
       .maybeSingle<MediaObjectRow>();
-    if (error || !data) return null;
+    if (error) {
+      throw toRepositoryError('Failed to look up media object', error);
+    }
+    if (!data) return null;
     return mapMediaRow(data);
   }
 
@@ -199,13 +242,19 @@ export class SupabaseMediaRepository implements MediaRepository {
       .eq('owner_id', ownerId)
       .eq('client_request_id', clientRequestId)
       .maybeSingle<MediaObjectRow>();
-    if (error || !data) return null;
+    if (error) {
+      throw toRepositoryError('Failed to look up media authorization by clientRequestId', error);
+    }
+    if (!data) return null;
     return mapMediaRow(data);
   }
 
   async getUserQuotaUsage(ownerId: string, windowSeconds: number): Promise<MediaUsageQuotaSnapshot> {
     const cutoff = new Date(Date.now() - windowSeconds * 1000).toISOString();
-    const [{ data: activeRows }, { count: recentCount }] = await Promise.all([
+    const [
+      { data: activeRows, error: activeError },
+      { count: recentCount, error: recentError },
+    ] = await Promise.all([
       this.admin
         .from('media_objects')
         .select('byte_size, expected_byte_size')
@@ -217,6 +266,13 @@ export class SupabaseMediaRepository implements MediaRepository {
         .eq('owner_id', ownerId)
         .gte('created_at', cutoff),
     ]);
+
+    if (activeError) {
+      throw toRepositoryError('Failed to query active media quota usage', activeError);
+    }
+    if (recentError) {
+      throw toRepositoryError('Failed to query recent media upload authorizations', recentError);
+    }
 
     let activeTotalBytes = 0;
     const rows = (activeRows ?? []) as Array<{ byte_size: number | null; expected_byte_size: number }>;
@@ -269,7 +325,10 @@ export class SupabaseMediaRepository implements MediaRepository {
       .single<MediaObjectRow>();
 
     if (error || !data) {
-      throw new Error(`Failed to create pending media object: ${error?.message ?? 'unknown'}`);
+      throw toRepositoryError(
+        'Failed to create pending media object',
+        error ?? { message: 'missing returned row' }
+      );
     }
     return mapMediaRow(data);
   }
@@ -281,7 +340,10 @@ export class SupabaseMediaRepository implements MediaRepository {
       .eq('id', mediaId)
       .eq('status', 'pending_upload')
       .select('id');
-    return !error && Array.isArray(data) && data.length === 1;
+    if (error) {
+      throw toRepositoryError('Failed to mark media object processing', error);
+    }
+    return Array.isArray(data) && data.length === 1;
   }
 
   async markReady(input: {
@@ -294,7 +356,7 @@ export class SupabaseMediaRepository implements MediaRepository {
     exifStripped: boolean;
     variants: MediaVariantMap;
     finalizedAt: string;
-  }): Promise<MediaObjectRecord> {
+  }): Promise<MediaObjectRecord | null> {
     const { data, error } = await this.admin
       .from('media_objects')
       .update({
@@ -311,32 +373,98 @@ export class SupabaseMediaRepository implements MediaRepository {
         failure_code: null,
       })
       .eq('id', input.mediaId)
+      .eq('status', 'processing')
+      .eq('deletion_status', 'active')
       .select('*')
-      .single<MediaObjectRow>();
+      .maybeSingle<MediaObjectRow>();
 
-    if (error || !data) {
-      throw new Error(`Failed to mark media ready: ${error?.message ?? 'unknown'}`);
+    if (error) {
+      throw toRepositoryError('Failed to mark media ready', error);
     }
-    return mapMediaRow(data);
+    return data ? mapMediaRow(data) : null;
   }
 
   async markFailed(mediaId: string, failureCode: string): Promise<void> {
     const { error } = await this.admin
       .from('media_objects')
       .update({ status: 'failed', failure_code: failureCode.slice(0, 64) })
-      .eq('id', mediaId);
+      .eq('id', mediaId)
+      .eq('status', 'processing');
     if (error) {
-      throw new Error(`Failed to mark media failed: ${error.message}`);
+      throw toRepositoryError('Failed to mark media failed', error);
     }
   }
 
-  async markDeleted(mediaId: string, deletedAt: string): Promise<void> {
-    const { error } = await this.admin
+  async markDeleted(
+    mediaId: string,
+    deletedAt: string,
+    allowedCurrentStatuses?: readonly MediaObjectRecord['status'][]
+  ): Promise<boolean> {
+    let query = this.admin
       .from('media_objects')
       .update({ status: 'deleted', deletion_status: 'deleted', deleted_at: deletedAt })
-      .eq('id', mediaId);
+      .eq('id', mediaId)
+      .neq('status', 'deleted');
+    if (allowedCurrentStatuses && allowedCurrentStatuses.length > 0) {
+      query = query.in('status', [...allowedCurrentStatuses]);
+    }
+    const { data, error } = await query.select('id');
     if (error) {
-      throw new Error(`Failed to mark media deleted: ${error.message}`);
+      throw toRepositoryError('Failed to mark media deleted', error);
+    }
+    if (Array.isArray(data) && data.length > 0) {
+      return true;
+    }
+    // Preserve existing deleted_at on concurrent replay instead of overwriting it.
+    if (!allowedCurrentStatuses || allowedCurrentStatuses.includes('deleted')) {
+      const existing = await this.findById(mediaId);
+      if (existing && existing.status === 'deleted') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async detachMediaFromEntities(record: MediaObjectRecord): Promise<void> {
+    switch (record.purpose) {
+      case 'avatar': {
+        const { error } = await this.admin
+          .from('profiles')
+          .update({ avatar_media_id: null, avatar_url: null })
+          .eq('avatar_media_id', record.id);
+        if (error) {
+          throw toRepositoryError('Failed to clear profile avatar media reference', error);
+        }
+        return;
+      }
+      case 'venue_photo': {
+        const { error } = await this.admin
+          .from('venue_photos')
+          .delete()
+          .eq('media_id', record.id);
+        if (error) {
+          throw toRepositoryError('Failed to delete venue photo media reference', error);
+        }
+        return;
+      }
+      case 'report_media': {
+        const { error } = await this.admin
+          .from('problem_reports')
+          .update({ media_id: null, media_url: null, media_type: null })
+          .eq('media_id', record.id);
+        if (error) {
+          throw toRepositoryError('Failed to clear problem report media reference', error);
+        }
+        return;
+      }
+      default: {
+        const exhaustive: never = record.purpose;
+        throw new MediaProviderError(
+          'PROVIDER_ERROR',
+          `Unsupported media purpose for entity cleanup: ${String(exhaustive)}`,
+          { retryable: false, httpStatus: 500 }
+        );
+      }
     }
   }
 
@@ -347,28 +475,100 @@ export class SupabaseMediaRepository implements MediaRepository {
     objectKey: string;
     reason: MediaDeletionReason;
     lastErrorCode?: string | null;
+    forceEnqueueIfDeleted?: boolean;
   }): Promise<void> {
-    const { error: updateError } = await this.admin
+    const { data: updatedRows, error: updateError } = await this.admin
       .from('media_objects')
       .update({ status: 'pending_delete', deletion_status: 'queued' })
       .eq('id', input.mediaId)
-      .neq('deletion_status', 'deleted');
+      .neq('deletion_status', 'deleted')
+      .select('id');
     if (updateError) {
-      throw new Error(`Failed to queue media for deletion: ${updateError.message}`);
+      throw toRepositoryError('Failed to queue media for deletion', updateError);
     }
 
-    const { error: insertError } = await this.admin.from('media_deletion_outbox').insert({
+    if (!input.forceEnqueueIfDeleted && (!Array.isArray(updatedRows) || updatedRows.length === 0)) {
+      // Record is already deleted (e.g. concurrent outbox completion); avoid redundant outbox row.
+      return;
+    }
+
+    const outboxPayload = {
       media_object_id: input.mediaId,
       provider: input.provider,
       bucket: input.bucket,
       object_key: input.objectKey,
       reason: input.reason,
-      status: 'pending',
+      status: 'pending' as const,
       last_error_code: input.lastErrorCode?.slice(0, 64) ?? null,
-    });
-    if (insertError && insertError.code !== '23505') {
-      throw new Error(`Failed to enqueue media deletion outbox job: ${insertError.message}`);
+    };
+
+    const { error: insertError } = await this.admin
+      .from('media_deletion_outbox')
+      .insert(outboxPayload);
+    if (!insertError) {
+      return;
     }
+    if (insertError.code !== '23505') {
+      throw toRepositoryError('Failed to enqueue media deletion outbox job', insertError);
+    }
+
+    // SQLSTATE 23505 against idx_media_deletion_outbox_active_object (WHERE status IN ('pending', 'processing')):
+    // - If the conflicting job is 'pending', a future run is already guaranteed (idempotent no-op).
+    // - If the conflicting job is 'processing', it may have ALREADY finished deleteObject / detach
+    //   before our new write or race occurred; silently returning success would drop required cleanup.
+    //   Surface a retryable 503 so the caller retries after the in-flight job completes.
+    // - If no active row exists (the conflicting job finished between insert and lookup), retry insert once.
+    const lookupActive = async () =>
+      this.admin
+        .from('media_deletion_outbox')
+        .select('id, status')
+        .eq('provider', input.provider)
+        .eq('bucket', input.bucket)
+        .eq('object_key', input.objectKey)
+        .in('status', ['pending', 'processing'])
+        .limit(1)
+        .maybeSingle<{ id: string; status: string }>();
+
+    const { data: activeRow, error: lookupError } = await lookupActive();
+    if (lookupError) {
+      throw toRepositoryError('Failed to inspect conflicting media deletion outbox job', lookupError);
+    }
+    if (activeRow?.status === 'pending') {
+      return;
+    }
+    if (activeRow?.status === 'processing') {
+      throw new MediaProviderError(
+        'PROVIDER_ERROR',
+        'A media deletion job for this object is currently processing; retry to confirm cleanup.',
+        { retryable: true, httpStatus: 503 }
+      );
+    }
+
+    // Conflicting row completed/transitioned to terminal state between insert and lookup: retry once.
+    const { error: retryInsertError } = await this.admin
+      .from('media_deletion_outbox')
+      .insert(outboxPayload);
+    if (!retryInsertError) {
+      return;
+    }
+    if (retryInsertError.code !== '23505') {
+      throw toRepositoryError('Failed to enqueue media deletion outbox job on retry', retryInsertError);
+    }
+    const { data: retryActiveRow, error: retryLookupError } = await lookupActive();
+    if (retryLookupError) {
+      throw toRepositoryError(
+        'Failed to inspect conflicting media deletion outbox job on retry',
+        retryLookupError
+      );
+    }
+    if (retryActiveRow?.status === 'pending') {
+      return;
+    }
+    throw new MediaProviderError(
+      'PROVIDER_ERROR',
+      'A media deletion job for this object is currently processing; retry to confirm cleanup.',
+      { retryable: true, httpStatus: 503 }
+    );
   }
 
   async claimDeletionJobs(
@@ -397,7 +597,12 @@ export class SupabaseMediaRepository implements MediaRepository {
     if (error) {
       // Fail closed if shared DB has not yet applied 202612040002 bucket-scoping RPC signature.
       // Never silently fall back to unscoped claiming across shared staging/production buckets.
-      if (error.code === 'PGRST202' || error.code === '42883') {
+      if (
+        error.code === 'PGRST202' ||
+        error.code === '42883' ||
+        error.code === '42P01' ||
+        error.code === 'PGRST205'
+      ) {
         throw new MediaProviderError(
           'UNCONFIGURED',
           'OUTBOX_BUCKET_SCOPING_MIGRATION_REQUIRED: Apply migration 202612040002_gate_e2_3_outbox_bucket_scoping.sql before running scoped outbox-drain.',
@@ -446,7 +651,12 @@ export class SupabaseMediaRepository implements MediaRepository {
       p_error_code: errorCode ?? null,
     });
     if (error) {
-      if (error.code === 'PGRST202' || error.code === '42883') {
+      if (
+        error.code === 'PGRST202' ||
+        error.code === '42883' ||
+        error.code === '42P01' ||
+        error.code === 'PGRST205'
+      ) {
         throw new MediaProviderError(
           'UNCONFIGURED',
           `Outbox completion RPC missing or incompatible: ${error.message}`,
@@ -531,6 +741,35 @@ export class SupabaseMediaRepository implements MediaRepository {
     return (data as MediaObjectRow[]).map(mapMediaRow);
   }
 
+  private async compensateDeletedAttachment(record: MediaObjectRecord): Promise<never> {
+    try {
+      await this.detachMediaFromEntities(record);
+    } catch (detachError) {
+      // Best-effort durable outbox fallback so outbox-drain detaches any lingering reference
+      // even if this compensating detach failed transiently.
+      try {
+        await this.markPendingDeleteAndEnqueue({
+          mediaId: record.id,
+          provider: record.provider,
+          bucket: record.bucket,
+          objectKey: record.objectKey,
+          reason: 'entity_delete',
+          lastErrorCode: 'ATTACH_RACE_DETACH_FAILED',
+          forceEnqueueIfDeleted: true,
+        });
+      } catch {
+        // Neither compensating detach nor durable enqueue succeeded — surface transient failure.
+        throw detachError;
+      }
+      throw detachError;
+    }
+    throw new MediaProviderError(
+      'CONFLICT',
+      'Media object was deleted during attachment and compensating cleanup removed the reference.',
+      { retryable: false, httpStatus: 409 }
+    );
+  }
+
   async attachMediaToEntity(input: {
     record: MediaObjectRecord;
     actorId: string;
@@ -539,19 +778,164 @@ export class SupabaseMediaRepository implements MediaRepository {
     photoType?: 'cabinet' | 'atmosphere' | 'entrance' | 'other';
     cabinetId?: string | null;
   }): Promise<void> {
+    // Re-verify the media record is still ready & active immediately before attaching.
+    // Note: without a DB-level RPC/trigger migration, this pre-check + post-write compensating
+    // detach narrows and cleans up concurrent delete races but is NOT atomic DB enforcement.
+    const latestMedia = await this.findById(input.record.id);
+    if (!latestMedia || latestMedia.status !== 'ready' || latestMedia.deletionStatus !== 'active') {
+      throw new MediaProviderError(
+        'CONFLICT',
+        'Media object is no longer active and cannot be attached.',
+        { retryable: false, httpStatus: 409 }
+      );
+    }
+
     if (input.record.purpose === 'avatar') {
+      const { data: profile, error: profileError } = await this.admin
+        .from('profiles')
+        .select('avatar_media_id')
+        .eq('id', input.actorId)
+        .maybeSingle<{ avatar_media_id: string | null }>();
+      if (profileError) {
+        throw toRepositoryError('Failed to inspect current profile avatar', profileError);
+      }
+      if (!profile) {
+        throw new MediaProviderError('NOT_FOUND', 'Profile not found for avatar attachment.', {
+          retryable: false,
+          httpStatus: 404,
+        });
+      }
+
+      const currentAvatarId = profile.avatar_media_id;
+      if (currentAvatarId === input.record.id) {
+        // Already attached — re-verify media stayed active before returning idempotent success.
+        const postCheck = await this.findById(input.record.id);
+        if (!postCheck || postCheck.status !== 'ready' || postCheck.deletionStatus !== 'active') {
+          await this.compensateDeletedAttachment(input.record);
+        }
+        return;
+      }
+
+      // Guard against stale retries overwriting a newer active avatar OR resurrecting an old
+      // avatar after a newer avatar was uploaded/replaced/deleted (leaving avatar_media_id null).
+      // Uses DB-assigned media_objects.created_at (single Postgres clock, immune to cross-instance
+      // serverless JS clock skew). Without a DB avatar_version column / atomic RPC (separate
+      // migration), ambiguous/equal timestamps fail closed with 409 CONFLICT.
+      const candidateCreatedMs = Date.parse(latestMedia.createdAt);
+      if (!Number.isFinite(candidateCreatedMs)) {
+        throw new MediaProviderError(
+          'CONFLICT',
+          'Cannot safely verify avatar ordering; aborting attachment to prevent stale overwrite.',
+          { retryable: false, httpStatus: 409 }
+        );
+      }
+
+      const { data: newerOrTiedAvatars, error: newerError } = await this.admin
+        .from('media_objects')
+        .select('id, created_at, status, deletion_status')
+        .eq('owner_id', input.actorId)
+        .eq('purpose', 'avatar')
+        .neq('id', input.record.id)
+        .in('status', ['ready', 'pending_delete', 'deleted'])
+        .not('finalized_at', 'is', null)
+        .gte('created_at', latestMedia.createdAt)
+        .limit(1);
+      if (newerError) {
+        throw toRepositoryError('Failed to verify avatar ordering against newer media', newerError);
+      }
+      if (Array.isArray(newerOrTiedAvatars) && newerOrTiedAvatars.length > 0) {
+        throw new MediaProviderError(
+          'CONFLICT',
+          'A newer or concurrent avatar already superseded this upload.',
+          { retryable: false, httpStatus: 409 }
+        );
+      }
+
+      if (currentAvatarId) {
+        const currentAvatar = await this.findById(currentAvatarId);
+        if (
+          currentAvatar &&
+          currentAvatar.status === 'ready' &&
+          currentAvatar.deletionStatus === 'active'
+        ) {
+          const currentCreatedMs = Date.parse(currentAvatar.createdAt);
+          if (!Number.isFinite(currentCreatedMs) || currentCreatedMs >= candidateCreatedMs) {
+            throw new MediaProviderError(
+              'CONFLICT',
+              'Cannot overwrite an active avatar whose ordering is newer or ambiguous.',
+              { retryable: false, httpStatus: 409 }
+            );
+          }
+        }
+      }
+
       const displayUrl = input.record.variants.thumb ?? input.canonicalUrl;
-      const { error } = await this.admin
+      const updateQuery = this.admin
         .from('profiles')
         .update({
           avatar_media_id: input.record.id,
           avatar_url: displayUrl,
         })
         .eq('id', input.actorId);
+      const { data: updatedRows, error } = currentAvatarId
+        ? await updateQuery.eq('avatar_media_id', currentAvatarId).select('id')
+        : await updateQuery.is('avatar_media_id', null).select('id');
       if (error) {
-        throw new Error(`Failed to attach avatar media to profile: ${error.message}`);
+        throw toRepositoryError('Failed to attach avatar media to profile', error);
+      }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        throw new MediaProviderError(
+          'CONFLICT',
+          'Profile avatar changed concurrently during attachment. Please retry.',
+          { retryable: true, httpStatus: 409 }
+        );
+      }
+
+      // Compensating post-write check: if media was deleted concurrently during attachment,
+      // remove the just-written reference by exact avatar_media_id predicate and fail with 409.
+      const postWriteMedia = await this.findById(input.record.id);
+      if (
+        !postWriteMedia ||
+        postWriteMedia.status !== 'ready' ||
+        postWriteMedia.deletionStatus !== 'active'
+      ) {
+        await this.compensateDeletedAttachment(input.record);
       }
     } else if (input.record.purpose === 'venue_photo' && input.record.entityId && input.photoType) {
+      const { data: existingPhoto, error: lookupError } = await this.admin
+        .from('venue_photos')
+        .select('id, media_id, venue_id, uploaded_by')
+        .eq('media_id', input.record.id)
+        .limit(1)
+        .maybeSingle<{
+          id: string;
+          media_id: string | null;
+          venue_id: string;
+          uploaded_by: string | null;
+        }>();
+      if (lookupError) {
+        throw toRepositoryError('Failed to check existing venue photo attachment', lookupError);
+      }
+      if (existingPhoto) {
+        if (
+          existingPhoto.venue_id !== input.record.entityId ||
+          existingPhoto.uploaded_by !== input.actorId
+        ) {
+          throw new MediaProviderError(
+            'CONFLICT',
+            'Existing venue photo attachment belongs to a different venue or uploader.',
+            { retryable: false, httpStatus: 409 }
+          );
+        }
+        const postCheck = await this.findById(input.record.id);
+        if (!postCheck || postCheck.status !== 'ready' || postCheck.deletionStatus !== 'active') {
+          await this.compensateDeletedAttachment(input.record);
+        }
+        return;
+      }
+
+      // Include client_request_id to satisfy existing unique index
+      // idx_venue_photos_idempotency (uploaded_by, client_request_id) WHERE NOT NULL.
       const { error } = await this.admin.from('venue_photos').insert({
         venue_id: input.record.entityId,
         cabinet_id: input.cabinetId ?? null,
@@ -561,9 +945,63 @@ export class SupabaseMediaRepository implements MediaRepository {
         caption: input.caption ?? null,
         photo_type: input.photoType,
         is_cover: false,
+        client_request_id: input.record.clientRequestId ?? null,
       });
       if (error) {
-        throw new Error(`Failed to attach venue photo media: ${error.message}`);
+        if (error.code === '23505') {
+          // Treat unique violation as idempotent success ONLY if the existing row belongs
+          // to this exact media_id, venue_id, and uploaded_by.
+          let conflictQuery = this.admin
+            .from('venue_photos')
+            .select('id, media_id, venue_id, uploaded_by')
+            .eq('uploaded_by', input.actorId);
+          conflictQuery = input.record.clientRequestId
+            ? conflictQuery.eq('client_request_id', input.record.clientRequestId)
+            : conflictQuery.eq('media_id', input.record.id);
+          const { data: conflictRow, error: conflictLookupError } = await conflictQuery
+            .limit(1)
+            .maybeSingle<{
+              id: string;
+              media_id: string | null;
+              venue_id: string;
+              uploaded_by: string | null;
+            }>();
+          if (conflictLookupError) {
+            throw toRepositoryError(
+              'Failed to verify conflicting venue photo attachment',
+              conflictLookupError
+            );
+          }
+          if (
+            conflictRow &&
+            conflictRow.media_id === input.record.id &&
+            conflictRow.venue_id === input.record.entityId &&
+            conflictRow.uploaded_by === input.actorId
+          ) {
+            const postCheck = await this.findById(input.record.id);
+            if (!postCheck || postCheck.status !== 'ready' || postCheck.deletionStatus !== 'active') {
+              await this.compensateDeletedAttachment(input.record);
+            }
+            return;
+          }
+          throw new MediaProviderError(
+            'CONFLICT',
+            'Venue photo attachment conflicted with a different existing record.',
+            { retryable: false, httpStatus: 409 }
+          );
+        }
+        throw toRepositoryError('Failed to attach venue photo media', error);
+      }
+
+      // Compensating post-write check: if media was deleted concurrently during attachment,
+      // delete the just-inserted venue_photos row by exact media_id predicate and fail with 409.
+      const postWriteMedia = await this.findById(input.record.id);
+      if (
+        !postWriteMedia ||
+        postWriteMedia.status !== 'ready' ||
+        postWriteMedia.deletionStatus !== 'active'
+      ) {
+        await this.compensateDeletedAttachment(input.record);
       }
     }
   }

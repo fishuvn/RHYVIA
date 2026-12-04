@@ -378,7 +378,7 @@ describe('Gate E2.1 Shield — Outbox worker authentication, HMAC replay & bound
     expect(opts).toEqual({
       sweepLimit: 100,
       drainLimit: 50,
-      leaseSeconds: 15,
+      leaseSeconds: 30,
       maxDurationMs: 25_000,
     });
   });
@@ -448,27 +448,48 @@ describe('Gate E2.1 Shield — Cache-Control (F-C05), Rate Limiting & OAuth Call
         }),
         deleteObject: vi.fn().mockResolvedValue({ deleted: true, alreadyMissing: false }),
       };
+      let currentRec: {
+        status: 'pending_upload' | 'processing' | 'ready' | 'failed' | 'pending_delete' | 'deleted';
+        byteSize: number | null;
+        width: number | null;
+        height: number | null;
+        orientation: number | null;
+        sha256Checksum: string | null;
+        exifStripped: boolean;
+        variants: Record<string, string>;
+        finalizedAt: string | null;
+      } & Omit<typeof rec, 'status'> = { ...rec };
       const repo = {
-        findById: vi.fn().mockResolvedValue(rec),
+        findById: vi.fn().mockImplementation(async () => currentRec),
         findByOwnerAndClientRequestId: vi.fn().mockResolvedValue(null),
         getUserQuotaUsage: vi.fn().mockResolvedValue({
-          activeObjects: 0,
-          activeBytes: 0,
+          activeObjectCount: 0,
+          activeTotalBytes: 0,
           recentAuthorizations: 0,
         }),
         createPendingMedia: vi.fn().mockResolvedValue(rec),
-        markProcessing: vi.fn().mockResolvedValue(true),
-        markReady: vi.fn().mockImplementation(async (args) => ({
-          ...rec,
-          status: 'ready' as const,
-          byteSize: args.byteSize,
-          width: args.width,
-          height: args.height,
-          exifStripped: true,
-          variants: args.variants,
-        })),
+        markProcessing: vi.fn().mockImplementation(async () => {
+          currentRec = { ...currentRec, status: 'processing' as const };
+          return true;
+        }),
+        markReady: vi.fn().mockImplementation(async (args) => {
+          currentRec = {
+            ...currentRec,
+            status: 'ready' as const,
+            byteSize: args.byteSize,
+            width: args.width,
+            height: args.height,
+            orientation: args.orientation,
+            sha256Checksum: args.sha256Checksum,
+            exifStripped: true,
+            variants: args.variants,
+            finalizedAt: args.finalizedAt,
+          };
+          return currentRec;
+        }),
         markFailed: vi.fn().mockResolvedValue(undefined),
-        markDeleted: vi.fn().mockResolvedValue(undefined),
+        markDeleted: vi.fn().mockResolvedValue(true),
+        detachMediaFromEntities: vi.fn().mockResolvedValue(undefined),
         markPendingDeleteAndEnqueue: vi.fn().mockResolvedValue(undefined),
         claimDeletionJobs: vi.fn().mockResolvedValue([]),
         completeDeletionJob: vi.fn().mockResolvedValue(undefined),

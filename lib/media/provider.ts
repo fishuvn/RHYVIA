@@ -9,6 +9,8 @@ export type MediaProviderErrorCode =
   | 'RATE_LIMITED'
   | 'AUTH_ERROR'
   | 'NOT_FOUND'
+  | 'CONFLICT'
+  | 'INVALID_INPUT'
   | 'PAYLOAD_TOO_LARGE'
   | 'PROVIDER_ERROR';
 

@@ -109,6 +109,7 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   ignoreSweepScope = false;
   markProcessingCalls: string[] = [];
   enqueueCalls: string[] = [];
+  detachCalls: string[] = [];
 
   async findById(mediaId: string): Promise<MediaObjectRecord | null> {
     return this.records.get(mediaId) ?? null;
@@ -137,23 +138,43 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     rec.status = 'processing';
     return true;
   }
-  async markReady(): Promise<MediaObjectRecord> {
+  async markReady(): Promise<MediaObjectRecord | null> {
     throw new Error('not used');
   }
   async markFailed(mediaId: string, failureCode: string): Promise<void> {
     const rec = this.records.get(mediaId);
-    if (rec) {
+    if (rec && rec.status === 'processing') {
       rec.status = 'failed';
       rec.failureCode = failureCode;
     }
   }
-  async markDeleted(mediaId: string, deletedAt: string): Promise<void> {
+  nowIso = '2026-12-03T12:00:00.000Z';
+  retryBackoffMs = 0;
+
+  async markDeleted(
+    mediaId: string,
+    deletedAt: string,
+    allowedCurrentStatuses?: readonly MediaObjectRecord['status'][]
+  ): Promise<boolean> {
     const rec = this.records.get(mediaId);
-    if (rec) {
-      rec.status = 'deleted';
-      rec.deletionStatus = 'deleted';
-      rec.deletedAt = deletedAt;
+    if (!rec) return false;
+    if (
+      allowedCurrentStatuses &&
+      allowedCurrentStatuses.length > 0 &&
+      !allowedCurrentStatuses.includes(rec.status)
+    ) {
+      return false;
     }
+    if (rec.status === 'deleted') {
+      return true;
+    }
+    rec.status = 'deleted';
+    rec.deletionStatus = 'deleted';
+    rec.deletedAt = deletedAt;
+    return true;
+  }
+  async detachMediaFromEntities(record: MediaObjectRecord): Promise<void> {
+    this.detachCalls.push(record.id);
   }
   async markPendingDeleteAndEnqueue(input: {
     mediaId: string;
@@ -162,12 +183,38 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     objectKey: string;
     reason: MediaDeletionOutboxRecord['reason'];
     lastErrorCode?: string | null;
+    forceEnqueueIfDeleted?: boolean;
   }): Promise<void> {
     this.enqueueCalls.push(input.mediaId);
     const rec = this.records.get(input.mediaId);
+    if (!rec && !input.forceEnqueueIfDeleted) {
+      return;
+    }
     if (rec) {
-      rec.status = 'pending_delete';
-      rec.deletionStatus = 'queued';
+      if (rec.deletionStatus === 'deleted' && !input.forceEnqueueIfDeleted) {
+        return;
+      }
+      if (rec.deletionStatus !== 'deleted') {
+        rec.status = 'pending_delete';
+        rec.deletionStatus = 'queued';
+      }
+    }
+    for (const existing of this.outbox.values()) {
+      if (
+        existing.provider === input.provider &&
+        existing.bucket === input.bucket &&
+        existing.objectKey === input.objectKey &&
+        (existing.status === 'pending' || existing.status === 'processing')
+      ) {
+        if (existing.status === 'processing') {
+          throw new MediaProviderError(
+            'PROVIDER_ERROR',
+            'A media deletion job for this object is currently processing; retry to confirm cleanup.',
+            { retryable: true, httpStatus: 503 }
+          );
+        }
+        return;
+      }
     }
     const id = `job-${this.outbox.size + 1}`;
     this.outbox.set(id, {
@@ -187,19 +234,35 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   }
   async claimDeletionJobs(
     limit: number,
-    _leaseSeconds: number,
+    leaseSeconds: number,
     scope: MediaStorageScope
   ): Promise<MediaDeletionOutboxRecord[]> {
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!this.ignoreClaimScope && (!cleanProvider || cleanBuckets.length === 0)) {
+      throw new MediaProviderError('UNKNOWN_BUCKET', 'OUTBOX_SCOPE_REQUIRED', {
+        retryable: false,
+        httpStatus: 400,
+      });
+    }
+    const nowMs = Date.parse(this.nowIso);
+    const leaseUntil = new Date(nowMs + leaseSeconds * 1000).toISOString();
     const claimed: MediaDeletionOutboxRecord[] = [];
     for (const job of this.outbox.values()) {
-      if (job.status !== 'pending' || claimed.length >= limit) continue;
+      const duePending = job.status === 'pending' && Date.parse(job.nextAttemptAt) <= nowMs;
+      const expiredLease =
+        job.status === 'processing' &&
+        job.leaseExpiresAt !== null &&
+        Date.parse(job.leaseExpiresAt) <= nowMs;
+      if ((!duePending && !expiredLease) || claimed.length >= limit) continue;
       if (!this.ignoreClaimScope) {
-        if (job.provider !== scope.provider || !scope.buckets.includes(job.bucket)) {
+        if (job.provider !== cleanProvider || !cleanBuckets.includes(job.bucket)) {
           continue;
         }
       }
       job.status = 'processing';
       job.attempts += 1;
+      job.leaseExpiresAt = leaseUntil;
       claimed.push(job);
     }
     return claimed;
@@ -210,19 +273,28 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     errorCode?: string | null
   ): Promise<void> {
     const job = this.outbox.get(jobId);
-    if (!job) return;
+    if (!job) {
+      throw new MediaProviderError('NOT_FOUND', 'Outbox job was not found during completion', {
+        retryable: false,
+        httpStatus: 404,
+      });
+    }
+    if (job.status === 'completed') {
+      return;
+    }
+    job.leaseExpiresAt = null;
     if (succeeded) {
       job.status = 'completed';
       job.lastErrorCode = null;
       if (job.mediaObjectId) {
-        await this.markDeleted(job.mediaObjectId, '2026-12-03T12:00:00.000Z');
+        await this.markDeleted(job.mediaObjectId, this.nowIso);
       }
     } else if (job.attempts >= job.maxAttempts) {
       job.status = 'dead_letter';
       job.lastErrorCode = errorCode ?? 'DELETE_FAILED';
       if (job.mediaObjectId) {
         const rec = this.records.get(job.mediaObjectId);
-        if (rec) {
+        if (rec && rec.deletionStatus !== 'deleted') {
           rec.deletionStatus = 'failed';
           rec.failureCode = job.lastErrorCode;
         }
@@ -230,6 +302,9 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     } else {
       job.status = 'pending';
       job.lastErrorCode = errorCode ?? 'DELETE_FAILED';
+      job.nextAttemptAt = new Date(
+        Date.parse(this.nowIso) + this.retryBackoffMs * job.attempts
+      ).toISOString();
     }
   }
   async listExpiredPendingUploads(
@@ -237,9 +312,10 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     limit: number,
     scope: MediaStorageScope
   ): Promise<MediaObjectRecord[]> {
+    const nowMs = Date.parse(nowIso);
     return [...this.records.values()]
       .filter((r) => {
-        if (r.status !== 'pending_upload' || r.uploadExpiresAt > nowIso) return false;
+        if (r.status !== 'pending_upload' || Date.parse(r.uploadExpiresAt) > nowMs) return false;
         if (!this.ignoreSweepScope) {
           return r.provider === scope.provider && scope.buckets.includes(r.bucket);
         }
@@ -325,7 +401,26 @@ describe('Gate E2.3 — R-01 Deterministic Media Storage Routing & Outbox Isolat
     }
     expect(stagingPublic.deletedKeys).toHaveLength(0);
     expect(stagingPrivate.deletedKeys).toHaveLength(0);
+    expect(repo.detachCalls).toHaveLength(0);
     expect(repo.records.get(prodRecord.id)?.deletionStatus).toBe('active');
+
+    // 1b. Even an already-deleted foreign-bucket production record must fail closed with
+    //     409 STORAGE_ROUTE_MISMATCH before touching shared entity tables via detachMediaFromEntities
+    const prodDeletedRecord = makeMediaRecord({
+      id: '33333333-3333-4333-8333-333333333399',
+      bucket: 'rhyvia',
+      objectKey: 'm/vp/2026/12/33333333-3333-4333-8333-333333333399/src.webp',
+      status: 'deleted',
+      deletionStatus: 'deleted',
+    });
+    repo.records.set(prodDeletedRecord.id, prodDeletedRecord);
+    const replayForeignRes = await stagingService.deleteMedia(USER_A, prodDeletedRecord.id);
+    expect(replayForeignRes.ok).toBe(false);
+    if (!replayForeignRes.ok) {
+      expect(replayForeignRes.httpStatus).toBe(409);
+      expect(replayForeignRes.error.code).toBe('STORAGE_ROUTE_MISMATCH');
+    }
+    expect(repo.detachCalls).toHaveLength(0);
 
     // 2. Outbox job for production bucket 'rhyvia' forced into staging worker -> fails closed (UNKNOWN_BUCKET)
     repo.outbox.set('job-prod', {
