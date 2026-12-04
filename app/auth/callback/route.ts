@@ -1,9 +1,14 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { resolveRequestOrigin } from '@/lib/auth/origin';
 import { sanitizeNextPath } from '@/lib/auth/safe-next';
+import { PRIVATE_NO_STORE_CACHE_CONTROL } from '@/lib/security/cache';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  const { searchParams, origin } = request.nextUrl;
+  const { searchParams } = request.nextUrl;
+  const origin = await resolveRequestOrigin();
   const code = searchParams.get('code');
   const nextPath = sanitizeNextPath(searchParams.get('next'), '/map');
 
@@ -12,12 +17,18 @@ export async function GET(request: NextRequest) {
     if (supabase) {
       const { error } = await supabase.auth.exchangeCodeForSession(code);
       if (!error) {
-        return NextResponse.redirect(new URL(nextPath, origin));
+        const res = NextResponse.redirect(new URL(nextPath, origin));
+        res.headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+        res.headers.set('Vary', 'Cookie');
+        return res;
       }
     }
   }
 
-  return NextResponse.redirect(
+  const res = NextResponse.redirect(
     new URL(`/auth/login?error=oauth_callback_failed&next=${encodeURIComponent(nextPath)}`, origin)
   );
+  res.headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+  res.headers.set('Vary', 'Cookie');
+  return res;
 }

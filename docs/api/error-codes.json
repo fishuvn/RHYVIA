@@ -58,6 +58,14 @@
       "clientAction": "Preserve draft input and display cooldown guidance."
     },
     {
+      "code": "UPLOAD_EXPIRED",
+      "httpStatuses": [410],
+      "postgresCodes": [],
+      "messagePatterns": ["UPLOAD_EXPIRED"],
+      "retryable": true,
+      "clientAction": "Request a fresh upload authorization and re-upload the prepared media."
+    },
+    {
       "code": "PARTIAL_STORAGE_CLEANUP",
       "httpStatuses": [502],
       "postgresCodes": [],

@@ -2,6 +2,34 @@ import { createServerClient, type CookieOptions } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
 import { getPublicEnv } from '@/lib/env';
 import { evaluateRouteAccess, type UserRole } from '@/lib/auth/route-policy';
+import {
+  hasSupabaseAuthCookie,
+  isPrivateOrAccountPath,
+  mergeVaryHeader,
+  PRIVATE_NO_STORE_CACHE_CONTROL,
+} from '@/lib/security/cache';
+
+function finalizeResponseCacheHeaders(
+  response: NextResponse,
+  request: NextRequest,
+  authenticated: boolean
+): NextResponse {
+  const pathname = request.nextUrl.pathname;
+  const cookieNames = request.cookies.getAll().map((c) => c.name);
+  const responseSetsCookies = response.cookies.getAll().length > 0;
+  const shouldPreventSharedCache =
+    authenticated ||
+    responseSetsCookies ||
+    isPrivateOrAccountPath(pathname) ||
+    hasSupabaseAuthCookie(cookieNames);
+
+  if (shouldPreventSharedCache) {
+    response.headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+    response.headers.set('Vary', mergeVaryHeader(response.headers.get('Vary'), ['Cookie']));
+  }
+
+  return response;
+}
 
 export async function updateSessionAndGuard(request: NextRequest): Promise<NextResponse> {
   let response = NextResponse.next({ request });
@@ -14,9 +42,13 @@ export async function updateSessionAndGuard(request: NextRequest): Promise<NextR
       request.nextUrl.search
     );
     if (!decision.allow) {
-      return NextResponse.redirect(new URL(decision.redirectTo, request.url));
+      return finalizeResponseCacheHeaders(
+        NextResponse.redirect(new URL(decision.redirectTo, request.url)),
+        request,
+        false
+      );
     }
-    return response;
+    return finalizeResponseCacheHeaders(response, request, false);
   }
 
   const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
@@ -64,8 +96,8 @@ export async function updateSessionAndGuard(request: NextRequest): Promise<NextR
     response.cookies.getAll().forEach((cookie) => {
       redirectResponse.cookies.set(cookie);
     });
-    return redirectResponse;
+    return finalizeResponseCacheHeaders(redirectResponse, request, Boolean(user));
   }
 
-  return response;
+  return finalizeResponseCacheHeaders(response, request, Boolean(user));
 }

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { Button } from '@/components/ui/Button';
 import { FieldLabel, Input } from '@/components/ui/Input';
 import { DiscordLogo, GoogleLogo } from '@/components/ui/ProviderLogos';
+import { TurnstileWidget } from '@/components/security/TurnstileWidget';
 import {
   signInWithEmailAction,
   signUpWithEmailAction,
@@ -105,6 +106,7 @@ export function LoginForm({ nextPath, initialError }: { nextPath?: string; initi
             minLength={8}
           />
         </div>
+        <TurnstileWidget action="login" resetNonce={state && !state.ok ? 1 : 0} />
         <Button type="submit" disabled={isPending} className="w-full" size="lg">
           {isPending ? 'Signing in...' : 'Sign In'}
         </Button>
@@ -190,6 +192,7 @@ export function RegisterForm({ nextPath }: { nextPath?: string }) {
             placeholder="At least 8 characters"
           />
         </div>
+        <TurnstileWidget action="register" resetNonce={state ? 1 : 0} />
         <Button type="submit" disabled={isPending} className="w-full" size="lg">
           {isPending ? 'Creating account...' : 'Create Account'}
         </Button>

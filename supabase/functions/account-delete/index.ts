@@ -4,7 +4,12 @@
 // deletes push tokens, and deletes auth.users via server-side service_role.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
-import { executeAccountDeletion } from '../../../lib/mobile/account-lifecycle.ts';
+import {
+  enqueueMediaDeletionsIdempotently,
+  evaluateAccountLifecycleOriginGuard,
+  executeAccountDeletion,
+  type OwnedMediaRowForDeletion,
+} from '../_shared/account-lifecycle.ts';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -42,7 +47,10 @@ async function listAllUserFiles(
         offset,
       });
 
-      if (error || !data || data.length === 0) break;
+      if (error) {
+        throw new Error(`STORAGE_LIST_FAILED:${bucket}`);
+      }
+      if (!data || data.length === 0) break;
 
       for (const entry of data) {
         const fullPath = `${prefix}/${entry.name}`;
@@ -98,6 +106,20 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonResponse({ error: 'UNAUTHENTICATED', message: 'Invalid or expired session.' }, 401);
   }
 
+  const originGuard = evaluateAccountLifecycleOriginGuard({
+    origin: req.headers.get('Origin'),
+    referer: req.headers.get('Referer'),
+    userId: user.id,
+    blockedOriginsRaw: Deno.env.get('RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS'),
+    allowedTestUserIdsRaw: Deno.env.get('RHYVIA_STAGING_TEST_USER_IDS'),
+  });
+  if (!originGuard.allowed) {
+    return jsonResponse(
+      { error: originGuard.code, message: originGuard.message, retryable: false },
+      403
+    );
+  }
+
   let parsedBody: { confirmation?: unknown } = {};
   try {
     parsedBody = (await req.json()) as { confirmation?: unknown };
@@ -109,67 +131,137 @@ Deno.serve(async (req: Request): Promise<Response> => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  const outcome = await executeAccountDeletion(
-    {
-      getProfileRole: async (userId) => {
-        const { data } = await adminClient
-          .from('profiles')
-          .select('role, is_banned')
-          .eq('id', userId)
-          .maybeSingle<{ role: 'user' | 'moderator' | 'admin'; is_banned: boolean }>();
-        return data ?? null;
-      },
-      countOtherActiveAdmins: async (excludeUserId) => {
-        const { count } = await adminClient
-          .from('profiles')
-          .select('id', { count: 'exact', head: true })
-          .eq('role', 'admin')
-          .eq('is_banned', false)
-          .neq('id', excludeUserId);
-        return count ?? 0;
-      },
-      listUserStoragePaths: (bucket, userId) => listAllUserFiles(adminClient, bucket, userId),
-      removeStoragePaths: async (bucket, paths) => {
-        const failedPaths: string[] = [];
-        const chunkSize = 100;
-        for (let i = 0; i < paths.length; i += chunkSize) {
-          const chunk = paths.slice(i, i + chunkSize);
-          const { error } = await adminClient.storage.from(bucket).remove(chunk);
-          if (error) {
-            failedPaths.push(...chunk);
+  try {
+    const outcome = await executeAccountDeletion(
+      {
+        getProfileRole: async (userId) => {
+          const { data, error } = await adminClient
+            .from('profiles')
+            .select('role, is_banned')
+            .eq('id', userId)
+            .maybeSingle<{ role: 'user' | 'moderator' | 'admin'; is_banned: boolean }>();
+          if (error) throw error;
+          return data ?? null;
+        },
+        countOtherActiveAdmins: async (excludeUserId) => {
+          const { count, error } = await adminClient
+            .from('profiles')
+            .select('id', { count: 'exact', head: true })
+            .eq('role', 'admin')
+            .eq('is_banned', false)
+            .neq('id', excludeUserId);
+          if (error) throw error;
+          return count ?? 0;
+        },
+        listUserStoragePaths: (bucket, userId) => listAllUserFiles(adminClient, bucket, userId),
+        removeStoragePaths: async (bucket, paths) => {
+          const failedPaths: string[] = [];
+          const chunkSize = 100;
+          for (let i = 0; i < paths.length; i += chunkSize) {
+            const chunk = paths.slice(i, i + chunkSize);
+            const { error } = await adminClient.storage.from(bucket).remove(chunk);
+            if (error) {
+              failedPaths.push(...chunk);
+            }
           }
-        }
-        return { failedPaths };
-      },
-      deleteUserPushTokens: async (userId) => {
-        await adminClient.from('device_push_tokens').delete().eq('user_id', userId);
-      },
-      deleteAuthUser: async (userId) => {
-        const { error } = await adminClient.auth.admin.deleteUser(userId);
-        if (error) {
-          if (error.status === 404 || error.message.toLowerCase().includes('not found')) {
-            return { deleted: true, alreadyGone: true };
+          return { failedPaths };
+        },
+        enqueueOwnedMediaDeletions: async (userId) => {
+          const { data: ownedMedia, error: listErr } = await adminClient
+            .from('media_objects')
+            .select('id, provider, bucket, object_key')
+            .eq('owner_id', userId)
+            .neq('deletion_status', 'deleted');
+          // Gracefully skip if M8 migration 202612020003 has not been applied yet
+          if (listErr) {
+            if (listErr.code === '42P01' || listErr.code === 'PGRST205') return { queuedCount: 0 };
+            throw listErr;
           }
-          throw error;
-        }
-        return { deleted: true, alreadyGone: false };
-      },
-    },
-    { id: user.id, email: user.email ?? null },
-    parsedBody
-  );
+          const rows = (ownedMedia ?? []) as OwnedMediaRowForDeletion[];
+          if (rows.length === 0) return { queuedCount: 0 };
 
-  if (!outcome.ok) {
+          const result = await enqueueMediaDeletionsIdempotently(rows, {
+            markMediaPendingDelete: async (ids) => {
+              const { data: markedRows, error: markErr } = await adminClient
+                .from('media_objects')
+                .update({ status: 'pending_delete', deletion_status: 'queued' })
+                .in('id', [...ids])
+                .neq('deletion_status', 'deleted')
+                .select('id');
+              if (markErr) throw markErr;
+              return ((markedRows ?? []) as Array<{ id: string }>).map((row) => row.id);
+            },
+            insertOutboxRow: async (row) => {
+              const { error } = await adminClient.from('media_deletion_outbox').insert(row);
+              return { error };
+            },
+          });
+          return { queuedCount: result.queuedCount + result.alreadyQueuedCount };
+        },
+        clearDanglingMediaReferences: async (userId) => {
+          const { error: photoErr } = await adminClient
+            .from('venue_photos')
+            .delete()
+            .eq('uploaded_by', userId);
+          if (photoErr) throw photoErr;
+
+          const { error: reportErr } = await adminClient
+            .from('problem_reports')
+            .update({ media_url: null, media_type: null, media_id: null })
+            .eq('reporter_id', userId);
+          if (reportErr) {
+            // Backward compatibility if M8 migration adding problem_reports.media_id is absent
+            if (reportErr.code === '42703' || reportErr.code === 'PGRST204') {
+              const { error: fallbackErr } = await adminClient
+                .from('problem_reports')
+                .update({ media_url: null, media_type: null })
+                .eq('reporter_id', userId);
+              if (fallbackErr) throw fallbackErr;
+            } else {
+              throw reportErr;
+            }
+          }
+        },
+        deleteUserPushTokens: async (userId) => {
+          const { error } = await adminClient.from('device_push_tokens').delete().eq('user_id', userId);
+          if (error) throw error;
+        },
+        deleteAuthUser: async (userId) => {
+          const { error } = await adminClient.auth.admin.deleteUser(userId);
+          if (error) {
+            if (error.status === 404 || error.message.toLowerCase().includes('not found')) {
+              return { deleted: true, alreadyGone: true };
+            }
+            throw error;
+          }
+          return { deleted: true, alreadyGone: false };
+        },
+      },
+      { id: user.id, email: user.email ?? null },
+      parsedBody
+    );
+
+    if (!outcome.ok) {
+      return jsonResponse(
+        {
+          error: outcome.code,
+          message: outcome.message,
+          retryable: outcome.retryable,
+          ...(outcome.failedStoragePaths ? { failedStoragePaths: outcome.failedStoragePaths } : {}),
+        },
+        outcome.status
+      );
+    }
+
+    return jsonResponse(outcome.body, 200);
+  } catch {
     return jsonResponse(
       {
-        error: outcome.code,
-        message: outcome.message,
-        retryable: outcome.retryable,
-        ...(outcome.failedStoragePaths ? { failedStoragePaths: outcome.failedStoragePaths } : {}),
+        error: 'INTERNAL_ERROR',
+        message: 'Account deletion could not be completed. Please retry.',
+        retryable: true,
       },
-      outcome.status
+      500
     );
   }
-
-  return jsonResponse(outcome.body, 200);
 });

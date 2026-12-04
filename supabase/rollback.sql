@@ -25,8 +25,17 @@ BEGIN;
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 
 -- -----------------------------------------------------------------------------
--- 2. Drop all application RPCs (core + M0 mobile readiness + notifications)
+-- 2. Drop all application RPCs (core + M0 mobile readiness + notifications + M8 media + Gate E2.1 Shield)
 -- -----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.cabinet_has_open_high_report(uuid);
+DROP FUNCTION IF EXISTS public.venue_open_report_count(uuid);
+DROP FUNCTION IF EXISTS public.get_public_venue_revisions(uuid, integer);
+DROP FUNCTION IF EXISTS public.get_recent_public_problem_reports(integer);
+DROP FUNCTION IF EXISTS public.get_public_venue_problem_reports(uuid, integer);
+DROP FUNCTION IF EXISTS public.get_public_profiles(uuid[]);
+DROP FUNCTION IF EXISTS public.complete_media_deletion_job(uuid, boolean, text);
+DROP FUNCTION IF EXISTS public.claim_media_deletion_jobs(integer, integer, text, text[]);
+DROP FUNCTION IF EXISTS public.claim_media_deletion_jobs(integer, integer);
 DROP FUNCTION IF EXISTS public.complete_notification_delivery(uuid, text, text, timestamptz, boolean);
 DROP FUNCTION IF EXISTS public.claim_notification_deliveries(integer, integer);
 DROP FUNCTION IF EXISTS public.enqueue_notification(uuid, uuid, text, text, text, text, text, uuid, text);
@@ -53,13 +62,29 @@ DROP FUNCTION IF EXISTS public.search_nearby_venues(double precision, double pre
 -- -----------------------------------------------------------------------------
 -- 3. Drop RLS helper functions (after policies are removed with tables or explicitly)
 -- -----------------------------------------------------------------------------
--- Break circular FK before dropping tables
+-- Break circular & cross-module FKs (drop triggers referencing media columns first)
+DROP TRIGGER IF EXISTS trg_profiles_guard_avatar_media ON public.profiles;
+DROP TRIGGER IF EXISTS trg_venue_photos_guard_media_attach ON public.venue_photos;
+DROP TRIGGER IF EXISTS trg_problem_reports_guard_media_attach ON public.problem_reports;
+DROP TRIGGER IF EXISTS trg_profiles_enqueue_avatar_replace ON public.profiles;
+DROP TRIGGER IF EXISTS trg_venue_photos_enqueue_media_delete ON public.venue_photos;
+DROP TRIGGER IF EXISTS trg_problem_reports_enqueue_media_delete ON public.problem_reports;
 ALTER TABLE IF EXISTS public.venue_change_requests
   DROP CONSTRAINT IF EXISTS fk_venue_change_requests_base_revision;
+ALTER TABLE IF EXISTS public.profiles
+  DROP COLUMN IF EXISTS avatar_media_id;
+ALTER TABLE IF EXISTS public.venue_photos
+  DROP COLUMN IF EXISTS media_id;
+ALTER TABLE IF EXISTS public.problem_reports
+  DROP COLUMN IF EXISTS media_id;
 
 -- -----------------------------------------------------------------------------
 -- 4. Drop tables in strict reverse dependency order
 -- -----------------------------------------------------------------------------
+-- Media infrastructure (M8)
+DROP TABLE IF EXISTS public.media_deletion_outbox;
+DROP TABLE IF EXISTS public.media_objects;
+
 -- Notifications, rate limiting & mobile app_config (M0)
 DROP TABLE IF EXISTS public.notification_deliveries;
 DROP TABLE IF EXISTS public.device_push_tokens;
@@ -95,13 +120,21 @@ DROP TABLE IF EXISTS public.games;
 DROP TABLE IF EXISTS public.profiles;
 
 -- -----------------------------------------------------------------------------
--- 5. Drop RLS helpers & trigger functions
+-- 5. Drop storage.objects policies, RLS helpers & trigger functions
 -- -----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "rhyvia_media_public_read" ON storage.objects;
+DROP POLICY IF EXISTS "rhyvia_media_auth_upload_own_folder" ON storage.objects;
+DROP POLICY IF EXISTS "rhyvia_media_delete_own_or_mod" ON storage.objects;
+DROP POLICY IF EXISTS "rhyvia_report_media_authorized_read" ON storage.objects;
+
+DROP FUNCTION IF EXISTS public.is_flaggable_problem_report(uuid);
 DROP FUNCTION IF EXISTS public.is_admin();
 DROP FUNCTION IF EXISTS public.is_mod_or_admin();
 DROP FUNCTION IF EXISTS public.is_not_banned();
 DROP FUNCTION IF EXISTS public.current_user_role();
 
+DROP FUNCTION IF EXISTS public.enqueue_media_deletion_on_entity_delete();
+DROP FUNCTION IF EXISTS public.guard_entity_media_attach();
 DROP FUNCTION IF EXISTS public.notify_on_profile_security_change();
 DROP FUNCTION IF EXISTS public.notify_on_problem_report_update();
 DROP FUNCTION IF EXISTS public.notify_on_venue_change_decision();

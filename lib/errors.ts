@@ -107,6 +107,12 @@ export function mapSupabaseActionError(
   if (msg.includes('REVIEW_NOTE_REQUIRED')) {
     return fail('VALIDATION_ERROR', 'Provide a review note of at least 3 characters.');
   }
+  if (msg.includes('MEDIA_NOT_ACTIVE')) {
+    return fail('CONFLICT', 'This media asset is no longer active and cannot be attached.');
+  }
+  if (msg.includes('INVALID_MEDIA_PURPOSE') || msg.includes('INVALID_MEDIA_ENTITY_BINDING')) {
+    return fail('VALIDATION_ERROR', 'This media asset cannot be attached to the requested item.');
+  }
   if (msg.includes('FORBIDDEN') || code === '42501') {
     return fail('FORBIDDEN', 'You do not have permission to perform this action.');
   }

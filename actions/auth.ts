@@ -1,16 +1,31 @@
 'use server';
 
+import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { resolveRequestOrigin } from '@/lib/auth/origin';
 import { sanitizeNextPath } from '@/lib/auth/safe-next';
 import { fail, ok, type ActionResult } from '@/lib/errors';
+import { extractTrustedClientIp, verifyTurnstileToken } from '@/lib/security/turnstile';
+
+async function resolveActionClientIp(): Promise<string | undefined> {
+  try {
+    const hdrs = await headers();
+    return extractTrustedClientIp(hdrs);
+  } catch {
+    return undefined;
+  }
+}
 
 const emailAuthSchema = z.object({
   email: z.string().trim().email('Enter a valid email address.'),
   password: z.string().min(8, 'Password must be at least 8 characters.').max(128),
   next: z.string().optional(),
+});
+
+const resetRequestSchema = z.object({
+  email: z.string().trim().email('Enter a valid email address.'),
 });
 
 const registerSchema = emailAuthSchema.extend({
@@ -38,6 +53,16 @@ export async function signInWithEmailAction(
       'Check your email and password.',
       parsed.error.flatten().fieldErrors
     );
+  }
+
+  const turnstileToken = formData.get('cf-turnstile-response');
+  const turnstileCheck = await verifyTurnstileToken({
+    token: typeof turnstileToken === 'string' ? turnstileToken : null,
+    expectedAction: 'login',
+    clientIp: await resolveActionClientIp(),
+  });
+  if (!turnstileCheck.ok) {
+    return fail('FORBIDDEN', turnstileCheck.message);
   }
 
   const supabase = await createServerSupabaseClient();
@@ -77,6 +102,16 @@ export async function signUpWithEmailAction(
     );
   }
 
+  const turnstileToken = formData.get('cf-turnstile-response');
+  const turnstileCheck = await verifyTurnstileToken({
+    token: typeof turnstileToken === 'string' ? turnstileToken : null,
+    expectedAction: 'register',
+    clientIp: await resolveActionClientIp(),
+  });
+  if (!turnstileCheck.ok) {
+    return fail('FORBIDDEN', turnstileCheck.message);
+  }
+
   const supabase = await createServerSupabaseClient();
   if (!supabase) {
     return fail('UNCONFIGURED', 'Supabase authentication is not configured in this environment.');
@@ -111,6 +146,52 @@ export async function signUpWithEmailAction(
 
   return ok({
     message: 'Account created. Check your email inbox to confirm your address before signing in.',
+  });
+}
+
+export async function requestPasswordResetAction(
+  _prev: ActionResult<{ message: string }> | null,
+  formData: FormData
+): Promise<ActionResult<{ message: string }>> {
+  const parsed = resetRequestSchema.safeParse({
+    email: formData.get('email'),
+  });
+
+  if (!parsed.success) {
+    return fail(
+      'VALIDATION_ERROR',
+      'Enter a valid email address.',
+      parsed.error.flatten().fieldErrors
+    );
+  }
+
+  const turnstileToken = formData.get('cf-turnstile-response');
+  const turnstileCheck = await verifyTurnstileToken({
+    token: typeof turnstileToken === 'string' ? turnstileToken : null,
+    expectedAction: 'reset_password',
+    clientIp: await resolveActionClientIp(),
+  });
+  if (!turnstileCheck.ok) {
+    return fail('FORBIDDEN', turnstileCheck.message);
+  }
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return fail('UNCONFIGURED', 'Supabase authentication is not configured in this environment.');
+  }
+
+  const origin = await resolveRequestOrigin();
+  const { error } = await supabase.auth.resetPasswordForEmail(parsed.data.email, {
+    redirectTo: `${origin}/auth/reset-password`,
+  });
+
+  if (error) {
+    console.error('[requestPasswordResetAction] reset error:', error.message);
+  }
+
+  // Always return a generic message to prevent account email enumeration
+  return ok({
+    message: 'If an account exists for that email, a password reset link has been sent.',
   });
 }
 

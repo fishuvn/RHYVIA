@@ -8,7 +8,7 @@ import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select, Textarea } from '@/components/ui/Input';
 import { PinPicker } from '@/components/map/PinPicker';
 import { submitNewVenueRequestAction } from '@/actions/venue-changes';
-import { uploadVenuePhotoFile } from '@/lib/media/upload';
+import { uploadMediaWithM8Lifecycle } from '@/lib/media/client';
 import type { PaymentType, VenuePhotoType } from '@/lib/types/database';
 
 interface GameOption {
@@ -94,11 +94,14 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
     try {
       const added: NewVenuePhotoRow[] = [];
       for (const file of selected.slice(0, remaining)) {
-        const res = await uploadVenuePhotoFile(file);
-        if (res.ok) {
-          added.push({ mediaUrl: res.url, photoType: 'cabinet', caption: '' });
+        const res = await uploadMediaWithM8Lifecycle({
+          file,
+          purpose: 'venue_photo',
+        });
+        if (res.ok && res.media.canonicalUrl) {
+          added.push({ mediaUrl: res.media.canonicalUrl, photoType: 'cabinet', caption: '' });
         } else {
-          setErrorMessage(res.message);
+          setErrorMessage(res.ok ? 'Uploaded media did not return a public URL.' : res.message);
           break;
         }
       }

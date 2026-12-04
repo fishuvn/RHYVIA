@@ -1,0 +1,1264 @@
+#!/usr/bin/env node
+/**
+ * Real PostgreSQL Privilege & Authorization Integration Test Suite
+ *
+ * Boots an ephemeral PostGIS container simulating Supabase's exact role model
+ * AND default function privileges (`ALTER DEFAULT PRIVILEGES FOR ROLE postgres
+ * IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO anon, authenticated, service_role`),
+ * applies ALL migrations + seed.sql, then verifies:
+ *   1. Exact pg_proc ACLs and has_function_privilege() for all 32 SECURITY DEFINER
+ *      functions and 3 public SECURITY INVOKER RPCs.
+ *   2. Negative tests: anon & authenticated rejected at the PostgreSQL ACL layer
+ *      (SQLSTATE 42501) for service-only RPCs, and anon rejected for auth/mod RPCs.
+ *   3. Defense-in-depth negative tests: even if EXECUTE is temporarily re-granted
+ *      to anon/authenticated in a rolled-back transaction, all 4 service-only RPCs
+ *      still reject unauthorized callers with SQLSTATE 42501 ('FORBIDDEN').
+ *   4. Positive tests:
+ *      - anon public reads & M3 discovery RPCs succeed with RLS active
+ *      - authenticated writes fire enforce_write_rate_limit -> consume_rate_limit
+ *        and notify_on_forum_post -> enqueue_notification triggers cleanly
+ *      - authenticated toggle_forum_vote & mod_upsert_song / mod_upsert_game succeed
+ *        through consume_rate_limit PG_CONTEXT allowlist
+ *      - service_role enqueue_notification, claim_notification_deliveries,
+ *        complete_notification_delivery, and consume_rate_limit succeed
+ */
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const IMAGE = process.env.PG_TEST_IMAGE || 'postgis/postgis:16-3.4-alpine';
+const CONTAINER = `rhyvia-pg-sec-test-${Date.now()}`;
+
+function docker(args, input) {
+  const res = spawnSync('docker', args, {
+    input,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    const err = new Error(`docker ${args.join(' ')} exited with ${res.status}`);
+    err.stdout = res.stdout;
+    err.stderr = res.stderr;
+    throw err;
+  }
+  return res.stdout;
+}
+
+function psql(sql, { expectFail = false, db = 'postgres' } = {}) {
+  try {
+    const out = docker(
+      [
+        'exec',
+        '-i',
+        CONTAINER,
+        'psql',
+        '-q',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-U',
+        'postgres',
+        '-d',
+        db,
+        '-t',
+        '-A',
+      ],
+      `SET client_min_messages = warning;\n${sql}`
+    );
+    if (expectFail) {
+      throw new Error(`Expected SQL to fail but it succeeded. Output: ${out}`);
+    }
+    return out.trim();
+  } catch (err) {
+    const details = [err.stderr, err.stdout, err.message].filter(Boolean).join('\n');
+    if (expectFail) {
+      return details;
+    }
+    throw new Error(`psql failed:\n${details}`);
+  }
+}
+
+async function waitForPostgres() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      const logs = docker(['logs', CONTAINER]);
+      if (logs.includes('PostgreSQL init process complete')) {
+        docker(['exec', CONTAINER, 'psql', '-U', 'postgres', '-d', 'postgres', '-c', 'SELECT 1;']);
+        return;
+      }
+    } catch {
+      // still initializing
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error('Postgres container did not become ready in time');
+}
+
+const SUPABASE_SHIM_SQL = `
+-- Simulate Supabase roles, schemas, and default privileges
+CREATE ROLE anon NOLOGIN NOINHERIT;
+CREATE ROLE authenticated NOLOGIN NOINHERIT;
+CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS;
+CREATE ROLE authenticator LOGIN NOINHERIT PASSWORD 'authpass';
+GRANT anon TO authenticator;
+GRANT authenticated TO authenticator;
+GRANT service_role TO authenticator;
+
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE SCHEMA IF NOT EXISTS auth;
+CREATE SCHEMA IF NOT EXISTS storage;
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA extensions TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+
+-- Hosted Supabase default privileges (the exact cause of the M0 grant leak!)
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT EXECUTE ON FUNCTIONS TO postgres, anon, authenticated, service_role;
+
+-- Minimal Supabase auth schema shim
+CREATE TABLE auth.users (
+  id uuid PRIMARY KEY,
+  email text,
+  raw_user_meta_data jsonb DEFAULT '{}'::jsonb,
+  created_at timestamptz DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION auth.uid()
+RETURNS uuid
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+$$;
+
+CREATE OR REPLACE FUNCTION auth.role()
+RETURNS text
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT NULLIF(current_setting('request.jwt.claim.role', true), '');
+$$;
+
+GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role;
+
+-- Minimal Supabase storage schema shim
+CREATE TABLE storage.buckets (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  public boolean DEFAULT false,
+  file_size_limit bigint,
+  allowed_mime_types text[]
+);
+
+CREATE TABLE storage.objects (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bucket_id text REFERENCES storage.buckets(id),
+  name text NOT NULL,
+  owner uuid
+);
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+
+CREATE OR REPLACE FUNCTION storage.foldername(name text)
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT string_to_array(name, '/');
+$$;
+GRANT EXECUTE ON FUNCTION storage.foldername(text) TO anon, authenticated, service_role;
+`;
+
+try {
+  console.log(`[pg-security] Starting ephemeral Postgres container (${IMAGE})...`);
+  docker([
+    'run',
+    '-d',
+    '--rm',
+    '--name',
+    CONTAINER,
+    '-e',
+    'POSTGRES_PASSWORD=postgres',
+    IMAGE,
+  ]);
+  await waitForPostgres();
+
+  console.log('[pg-security] Installing Supabase role/default-privilege shim...');
+  psql(SUPABASE_SHIM_SQL);
+
+  // Apply all migrations in sorted order + seed.sql
+  const migDir = path.join(ROOT, 'supabase/migrations');
+  const migFiles = fs.readdirSync(migDir).sort();
+  for (const file of migFiles) {
+    console.log(`[pg-security] Applying migration ${file}...`);
+    psql(fs.readFileSync(path.join(migDir, file), 'utf8'));
+  }
+  console.log('[pg-security] Applying seed.sql...');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/seed.sql'), 'utf8'));
+
+  // -------------------------------------------------------------------------
+  // 1. Verify exact pg_proc privileges for ALL RHYVIA SECURITY DEFINER fns
+  //    (dynamically validated against explicit classification sets — no obsolete hardcoded count)
+  // -------------------------------------------------------------------------
+  const serviceOnly = new Set([
+    'claim_media_deletion_jobs',
+    'claim_notification_deliveries',
+    'complete_media_deletion_job',
+    'complete_notification_delivery',
+    'enqueue_media_deletion_on_entity_delete',
+    'enqueue_notification',
+    'consume_rate_limit',
+    'enforce_write_rate_limit',
+    'guard_entity_media_attach',
+    'guard_problem_report_media_update',
+    'handle_new_user',
+    'notify_on_forum_post',
+    'notify_on_problem_report_update',
+    'notify_on_profile_security_change',
+    'notify_on_venue_change_decision',
+    'sync_approved_venue_photos',
+    'sync_thread_reply_stats',
+    'validate_venue_photo_cabinet',
+  ]);
+  const authOrModOnly = new Set([
+    'confirm_cabinet_working',
+    'toggle_forum_vote',
+    'register_push_token',
+    'mark_all_notifications_read',
+    'current_user_role',
+    'is_not_banned',
+    'is_admin',
+    'approve_venue_change_request',
+    'reject_venue_change_request',
+    'mod_update_venue',
+    'set_venue_verified',
+    'revert_venue_revision',
+    'mod_update_problem_report',
+    'mod_resolve_content_flag',
+    'mod_upsert_song',
+    'set_user_ban',
+    'mod_upsert_game',
+    'is_flaggable_problem_report',
+  ]);
+  const publicDefiner = new Set([
+    'is_mod_or_admin',
+    'get_public_profiles',
+    'get_public_venue_problem_reports',
+    'get_recent_public_problem_reports',
+    'get_public_venue_revisions',
+    'venue_open_report_count',
+    'cabinet_has_open_high_report',
+  ]);
+
+  const expectedClassified = new Set([...serviceOnly, ...authOrModOnly, ...publicDefiner]);
+
+  const rawRows = psql(`
+    SELECT json_agg(json_build_object(
+      'name', p.proname,
+      'secdef', p.prosecdef,
+      'config', p.proconfig,
+      'pub', has_function_privilege('public', p.oid, 'EXECUTE'),
+      'anon', has_function_privilege('anon', p.oid, 'EXECUTE'),
+      'auth', has_function_privilege('authenticated', p.oid, 'EXECUTE'),
+      'svc', has_function_privilege('service_role', p.oid, 'EXECUTE')
+    ) ORDER BY p.proname)
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.prosecdef = true;
+  `);
+  const definers = JSON.parse(rawRows);
+  const discoveredNames = new Set(definers.map((fn) => fn.name));
+  const missingFromDb = [...expectedClassified].filter((name) => !discoveredNames.has(name));
+  const unclassifiedInDb = [...discoveredNames].filter((name) => !expectedClassified.has(name));
+  assert.deepEqual(missingFromDb, [], `Expected SECURITY DEFINER functions missing from DB: ${missingFromDb.join(', ')}`);
+  assert.deepEqual(unclassifiedInDb, [], `Unclassified SECURITY DEFINER functions found in DB: ${unclassifiedInDb.join(', ')}`);
+
+  for (const fn of definers) {
+    assert.ok(
+      Array.isArray(fn.config) && fn.config.includes('search_path=public, extensions, pg_temp'),
+      `${fn.name} missing exact pinned search_path=public, extensions, pg_temp (got ${JSON.stringify(fn.config)})`
+    );
+    assert.equal(fn.pub, false, `${fn.name} must NOT grant EXECUTE to PUBLIC`);
+    assert.equal(fn.svc, true, `${fn.name} must grant EXECUTE to service_role`);
+
+    if (serviceOnly.has(fn.name)) {
+      assert.equal(fn.anon, false, `Service-only ${fn.name} must NOT grant EXECUTE to anon`);
+      assert.equal(fn.auth, false, `Service-only ${fn.name} must NOT grant EXECUTE to authenticated`);
+    } else if (authOrModOnly.has(fn.name)) {
+      assert.equal(fn.anon, false, `Auth/Mod ${fn.name} must NOT grant EXECUTE to anon`);
+      assert.equal(fn.auth, true, `Auth/Mod ${fn.name} must grant EXECUTE to authenticated`);
+    } else if (publicDefiner.has(fn.name)) {
+      assert.equal(fn.anon, true, `Public helper ${fn.name} must grant EXECUTE to anon`);
+      assert.equal(fn.auth, true, `Public helper ${fn.name} must grant EXECUTE to authenticated`);
+    } else {
+      throw new Error(`Unclassified SECURITY DEFINER function: ${fn.name}`);
+    }
+  }
+  console.log(`[pg-security] PASS: All ${definers.length} SECURITY DEFINER ACLs & search_path verified.`);
+
+  // Seed test users (normal user, moderator, admin) + 1 venue + 1 cabinet
+  const USER_A = '11111111-1111-4111-8111-111111111111';
+  const USER_B = '22222222-2222-4222-8222-222222222222';
+  const MOD_U = '33333333-3333-4333-8333-333333333333';
+  const ADMIN_U = '44444444-4444-4444-8444-444444444444';
+
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+      ('${USER_A}', 'a@test.local', '{"display_name":"Player A"}'),
+      ('${USER_B}', 'b@test.local', '{"display_name":"Player B"}'),
+      ('${MOD_U}', 'mod@test.local', '{"display_name":"Mod"}'),
+      ('${ADMIN_U}', 'admin@test.local', '{"display_name":"Admin"}');
+    UPDATE public.profiles SET role = 'moderator' WHERE id = '${MOD_U}';
+    UPDATE public.profiles SET role = 'admin' WHERE id = '${ADMIN_U}';
+    INSERT INTO public.venues (slug, name, address, city, country_code, lat, lng, status, created_by)
+    VALUES ('test-arcade', 'Test Arcade', '1 Rhythm St', 'Tokyo', 'JP', 35.69, 139.70, 'active', '${ADMIN_U}');
+    INSERT INTO public.venue_cabinets (venue_id, game_id, label, condition)
+    SELECT v.id, g.id, 'Cab #1', 'working'
+    FROM public.venues v, public.games g
+    WHERE v.slug = 'test-arcade' AND g.slug = 'maimai-dx';
+  `);
+
+  // -------------------------------------------------------------------------
+  // 2. Negative ACL tests: anon & authenticated blocked from service-only RPCs
+  // -------------------------------------------------------------------------
+  const serviceCalls = [
+    "SELECT * FROM public.claim_notification_deliveries(10, 60);",
+    `SELECT public.complete_notification_delivery('${USER_A}'::uuid, 'sent', NULL, NULL, false);`,
+    `SELECT public.enqueue_notification('${USER_A}'::uuid, '${USER_B}'::uuid, 'forum_reply', 'Hi', 'Body', '/forum', NULL, NULL, 'k1');`,
+    `SELECT public.consume_rate_limit('${USER_A}'::uuid, 'create_reply', 60, 10);`,
+    "SELECT * FROM public.claim_media_deletion_jobs(10, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']);",
+    `SELECT * FROM public.complete_media_deletion_job('${USER_A}'::uuid, true, NULL);`,
+  ];
+
+  for (const role of ['anon', 'authenticated']) {
+    for (const stmt of serviceCalls) {
+      const err = psql(
+        `BEGIN; SET LOCAL ROLE ${role}; SET LOCAL request.jwt.claim.sub = '${USER_A}'; ${stmt} ROLLBACK;`,
+        { expectFail: true }
+      );
+      assert.match(err, /permission denied for function/i, `${role} should be denied by ACL for: ${stmt}`);
+    }
+  }
+
+  // anon blocked from auth-only & mod-only RPCs
+  for (const stmt of [
+    "SELECT public.confirm_cabinet_working((SELECT id FROM public.venue_cabinets LIMIT 1));",
+    `SELECT * FROM public.toggle_forum_vote('thread', '${USER_A}'::uuid);`,
+    "SELECT public.register_push_token('android', 'fcm', 'production', 'tok_1234567890123456', 'devhash12345678', '1.0.0');",
+    "SELECT public.mark_all_notifications_read();",
+    "SELECT public.current_user_role();",
+    "SELECT public.is_not_banned();",
+    "SELECT public.is_admin();",
+    `SELECT public.set_user_ban('${USER_A}'::uuid, true, false);`,
+    "SELECT public.mod_upsert_game('test-g', 'Test', 'TG', 'Pub', '#ffffff', true, 99);",
+  ]) {
+    const err = psql(`BEGIN; SET LOCAL ROLE anon; ${stmt} ROLLBACK;`, { expectFail: true });
+    assert.match(err, /permission denied for function/i, `anon should be denied by ACL for: ${stmt}`);
+  }
+  console.log('[pg-security] PASS: Negative ACL enforcement verified for anon & authenticated.');
+
+  // -------------------------------------------------------------------------
+  // 3. Defense-in-depth negative tests (internal guards even if ACL re-granted!)
+  // -------------------------------------------------------------------------
+  for (const role of ['anon', 'authenticated']) {
+    for (const stmt of serviceCalls) {
+      const err = psql(
+        `
+        BEGIN;
+        GRANT EXECUTE ON FUNCTION public.claim_notification_deliveries(integer, integer) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.complete_notification_delivery(uuid, text, text, timestamptz, boolean) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.enqueue_notification(uuid, uuid, text, text, text, text, text, uuid, text) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.consume_rate_limit(uuid, text, integer, integer) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.claim_media_deletion_jobs(integer, integer, text, text[]) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.complete_media_deletion_job(uuid, boolean, text) TO anon, authenticated;
+        SET LOCAL ROLE ${role};
+        SET LOCAL request.jwt.claim.sub = '${USER_A}';
+        ${stmt}
+        ROLLBACK;
+        `,
+        { expectFail: true }
+      );
+      assert.match(err, /FORBIDDEN/i, `Internal guard must reject ${role} with FORBIDDEN for: ${stmt}`);
+    }
+  }
+  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 6 service-only RPCs.');
+
+  // -------------------------------------------------------------------------
+  // 4. Positive tests: anon reads, authenticated triggers/RPCs, mod/admin, service_role
+  // -------------------------------------------------------------------------
+  const anonReadCount = psql(`
+    BEGIN;
+    SET LOCAL ROLE anon;
+    SELECT (
+      (SELECT count(*) FROM public.venues) +
+      (SELECT count(*) FROM public.games) +
+      (SELECT count(*) FROM public.forum_threads) +
+      (SELECT count(*) FROM public.forum_posts) +
+      (SELECT count(*) FROM public.get_recent_public_problem_reports(10)) +
+      (SELECT count(*) FROM public.songs) +
+      (SELECT count(*) FROM public.song_charts) +
+      (SELECT count(*) FROM public.get_venues_in_bounds(35.0, 139.0, 36.0, 140.0)) +
+      (SELECT count(*) FROM public.search_nearby_venues(35.69, 139.70, 25))
+    );
+    COMMIT;
+  `);
+  assert.ok(Number(anonReadCount) >= 17, `Expected anon reads + M3 RPCs to return >=17, got ${anonReadCount}`);
+
+  // Authenticated user A creates thread; user B replies (triggers rate limit + enqueue_notification!)
+  // User B toggles vote (calls consume_rate_limit via PG_CONTEXT allowlist!)
+  // User A registers push token & marks notifications read
+  const threadId = psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_A}';
+    INSERT INTO public.forum_threads (category_id, author_id, title, body)
+    VALUES ((SELECT id FROM public.forum_categories LIMIT 1), '${USER_A}', 'Hello World', 'First post body')
+    RETURNING id;
+    COMMIT;
+  `);
+  assert.match(threadId, /^[0-9a-f-]{36}$/i, 'Authenticated thread insert failed');
+
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_A}';
+    SELECT public.register_push_token('android', 'fcm', 'production', 'fcm_token_for_user_a_0123456789abcdef0123456789', 'devicehash_a_12345', '1.0.0');
+    COMMIT;
+  `);
+
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_B}';
+    INSERT INTO public.forum_posts (thread_id, author_id, body)
+    VALUES ('${threadId}', '${USER_B}', 'Nice thread!');
+    SELECT * FROM public.toggle_forum_vote('thread', '${threadId}');
+    COMMIT;
+  `);
+
+  // Verify trigger enqueued notification + delivery for user A, AND service_role can claim & complete it!
+  const claimedJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_notification_deliveries(10, 60) t;
+    COMMIT;
+  `);
+  const claimed = JSON.parse(claimedJson);
+  assert.equal(claimed.length, 1, 'Expected 1 claimed delivery for service_role');
+  assert.equal(claimed[0].device_token, 'fcm_token_for_user_a_0123456789abcdef0123456789');
+
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT public.complete_notification_delivery('${claimed[0].delivery_id}'::uuid, 'sent', NULL, NULL, false);
+    SELECT public.consume_rate_limit('${USER_A}'::uuid, 'create_reply', 60, 5);
+    SELECT public.enqueue_notification('${USER_A}'::uuid, NULL, 'account_security', 'Security Notice', 'Test notice', '/profile', NULL, NULL, 'svc_test_1');
+    COMMIT;
+  `);
+
+  const markedRead = psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_A}';
+    SELECT public.mark_all_notifications_read();
+    COMMIT;
+  `);
+  assert.equal(Number(markedRead), 2, `Expected 2 notifications marked read, got ${markedRead}`);
+
+  // Normal authenticated user rejected by internal role checks on mod/admin RPCs
+  for (const modStmt of [
+    "SELECT public.mod_upsert_game('unauth-g', 'Unauth', 'UG', 'Pub', '#ffffff', true, 99);",
+    `SELECT public.set_user_ban('${USER_B}'::uuid, true, false);`,
+  ]) {
+    const err = psql(
+      `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_A}'; ${modStmt} ROLLBACK;`,
+      { expectFail: true }
+    );
+    assert.match(err, /FORBIDDEN/i, `Non-admin authenticated user must receive FORBIDDEN for: ${modStmt}`);
+  }
+
+  // Moderator & Admin RPCs (which also invoke consume_rate_limit via PG_CONTEXT allowlist!)
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${MOD_U}';
+    SELECT public.mod_upsert_song(
+      jsonb_build_object(
+        'game_id', (SELECT id FROM public.games WHERE slug = 'maimai-dx'),
+        'title', 'Freedom Dive',
+        'artist', 'xi',
+        'genre', 'Original'
+      ),
+      '[{"difficulty":"master","level_numeric":14.5,"level_display":"14+"}]'::jsonb
+    );
+    COMMIT;
+  `);
+  psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${ADMIN_U}';
+    SELECT public.mod_upsert_game('rhyvia-test', 'RHYVIA Test', 'RT', 'RHYVIA', '#2563EB', true, 99);
+    COMMIT;
+  `);
+
+  // -------------------------------------------------------------------------
+  // 5. Gate E1 Security Hardening: M8 RPC ACLs, F-B09 account-delete guard,
+  //    F-B11 private report-media bucket, and F-DB03 full rollback + restore
+  // -------------------------------------------------------------------------
+  for (const m8Stmt of [
+    "SELECT * FROM public.claim_media_deletion_jobs(5, 60, 'cloudflare_r2', ARRAY['rhyvia']);",
+    "SELECT public.complete_media_deletion_job('00000000-0000-4000-8000-000000000001'::uuid, true, NULL);",
+  ]) {
+    for (const role of ['anon', 'authenticated']) {
+      const err = psql(
+        `BEGIN; SET LOCAL ROLE ${role}; ${role === 'authenticated' ? `SET LOCAL request.jwt.claim.sub = '${USER_A}';` : ''} ${m8Stmt} ROLLBACK;`,
+        { expectFail: true }
+      );
+      assert.match(err, /permission denied|FORBIDDEN/i, `Role ${role} must be blocked from M8 RPC: ${m8Stmt}`);
+    }
+  }
+
+  // Verify F-B11: report-media bucket is private (public = false)
+  const reportBucketPublic = psql(`SELECT public FROM storage.buckets WHERE id = 'report-media';`);
+  assert.equal(reportBucketPublic, 'f', 'report-media bucket must be private (public = false)');
+
+  // Verify F-B09: authenticated non-mod cannot mutate problem_reports.media_url,
+  // while service_role CAN clear media_url/media_type during account-delete cleanup
+  psql(`
+    INSERT INTO public.problem_reports (venue_id, reporter_id, category, severity, title, description, media_url, media_type)
+    SELECT id, '${USER_A}', 'hardware_issue', 'medium', 'Sticky button', 'P1 button 3 sticks on play.', 'https://cdn.rhyvia.app/m/rm/test.jpg', 'image'
+    FROM public.venues WHERE slug = 'test-arcade';
+  `);
+
+  const authMutErr = psql(
+    `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_A}';
+     UPDATE public.problem_reports SET media_url = NULL, media_type = NULL WHERE reporter_id = '${USER_A}';
+     ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(authMutErr, /IMMUTABLE_REPORT_FIELDS/i, 'Non-mod authenticated user must be blocked from clearing problem_reports.media_url');
+
+  const clearedCount = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    UPDATE public.problem_reports SET media_url = NULL, media_type = NULL WHERE reporter_id = '${USER_A}';
+    SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}' AND media_url IS NULL AND media_type IS NULL;
+    COMMIT;
+  `);
+  assert.equal(Number(clearedCount), 1, 'service_role must be able to clear problem_reports.media_url during account deletion');
+
+  // Verify Gate E2.1 Shield Direct PostgREST Privacy RLS across all roles:
+  // anon, ordinary authenticated (User B vs User A), banned user, banned mod, mod, admin
+  console.log('[pg-security] Testing Gate E2.1 Shield role-based privacy RLS & bounded public RPCs...');
+  const BANNED_USER = '11111111-1111-4111-8111-111111111105';
+  const BANNED_MOD = '11111111-1111-4111-8111-111111111106';
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+      ('${BANNED_USER}', 'banned@example.com', '{"preferred_username":"banneduser"}'),
+      ('${BANNED_MOD}', 'bannedmod@example.com', '{"preferred_username":"bannedmod"}');
+    UPDATE public.profiles SET is_banned = true WHERE id = '${BANNED_USER}';
+    UPDATE public.profiles SET role = 'moderator', is_banned = true WHERE id = '${BANNED_MOD}';
+  `);
+
+  // 1) anon: 0 rows on profiles; permission denied on problem_reports & venue_revisions
+  const anonProfiles = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(anonProfiles), 0, 'anon must see 0 rows in public.profiles');
+  const anonReportsErr = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.problem_reports; ROLLBACK;`, { expectFail: true });
+  assert.match(anonReportsErr, /permission denied/i, 'anon must be denied direct SELECT on public.problem_reports');
+  const anonRevsErr = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.venue_revisions; ROLLBACK;`, { expectFail: true });
+  assert.match(anonRevsErr, /permission denied/i, 'anon must be denied direct SELECT on public.venue_revisions');
+
+  // 2) ordinary authenticated User B: ONLY own profile, 0 rows of User A's problem_reports
+  const userBProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(userBProfiles), 1, 'Ordinary authenticated user must see ONLY their own row in public.profiles');
+  const userBSeesUserAReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(userBSeesUserAReports), 0, 'Ordinary authenticated user must see 0 rows of another user problem_reports');
+  const userASeesOwnReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_A}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(userASeesOwnReports), 1, 'Authenticated reporter must still see their own problem_reports');
+
+  // 3) banned user & banned moderator: ONLY own profile, 0 rows of User A's reports
+  const bannedModProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${BANNED_MOD}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(bannedModProfiles), 1, 'Banned moderator must see ONLY their own row in public.profiles');
+  const bannedModReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${BANNED_MOD}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(bannedModReports), 0, 'Banned moderator must NOT see other users problem_reports');
+
+  // 4) non-banned moderator & admin: authorized full access
+  const modProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${MOD_U}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.ok(Number(modProfiles) >= 6, `Non-banned moderator should read all profiles, got ${modProfiles}`);
+  const modReports = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${MOD_U}'; SELECT count(*) FROM public.problem_reports WHERE reporter_id = '${USER_A}'; ROLLBACK;`);
+  assert.equal(Number(modReports), 1, 'Non-banned moderator must see open problem_reports');
+  const adminProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${ADMIN_U}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.ok(Number(adminProfiles) >= 6, `Non-banned admin should read all profiles, got ${adminProfiles}`);
+
+  // 5) Bounded public-read RPCs omit sensitive columns (role, is_banned, reporter_id, media_id, resolved_by)
+  const pubProfileJson = psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_profiles(ARRAY['${USER_A}'::uuid, '${MOD_U}'::uuid]) t; ROLLBACK;`);
+  const pubProfiles = JSON.parse(pubProfileJson);
+  assert.equal(pubProfiles.length, 2, 'get_public_profiles must return requested public profiles');
+  for (const row of pubProfiles) {
+    assert.equal('role' in row, false, 'get_public_profiles must NOT expose role');
+    assert.equal('is_banned' in row, false, 'get_public_profiles must NOT expose is_banned');
+  }
+  const pubReportJson = psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_venue_problem_reports((SELECT id FROM public.venues WHERE slug = 'test-arcade'), 40) t; ROLLBACK;`);
+  const pubReports = JSON.parse(pubReportJson);
+  assert.equal(pubReports.length, 1, 'get_public_venue_problem_reports must return non-dismissed operational report');
+  for (const row of pubReports) {
+    assert.equal('reporter_id' in row, false, 'get_public_venue_problem_reports must NOT expose reporter_id');
+    assert.equal('media_id' in row, false, 'get_public_venue_problem_reports must NOT expose media_id');
+    assert.equal('media_url' in row, false, 'get_public_venue_problem_reports must NOT expose media_url');
+    assert.equal('resolved_by' in row, false, 'get_public_venue_problem_reports must NOT expose resolved_by');
+  }
+
+  // 6) Paired Gate E2.1 down-migration + forward re-apply test
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_shield_privacy_rls_down.sql'), 'utf8'));
+  const anonAfterDown = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.ok(Number(anonAfterDown) >= 6, 'Paired down-migration must cleanly revert profiles policy');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612040001_gate_e2_shield_privacy_rls.sql'), 'utf8'));
+  const anonAfterReapply = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
+  assert.equal(Number(anonAfterReapply), 0, 'Forward re-apply of 202612040001 must restore anon=0 on profiles');
+  console.log('[pg-security] PASS: Gate E2.1 Shield role-based privacy RLS, public RPCs, and paired down/re-apply verified.');
+
+  // -------------------------------------------------------------------------
+  // 4d. Gate E2.3 / E2.3.1: Fail-closed bucket-scoped outbox claiming & rollback
+  // -------------------------------------------------------------------------
+  console.log('[pg-security] Testing Gate E2.3.1 fail-closed bucket-scoped outbox claiming (R-01)...');
+  psql(`
+    INSERT INTO public.media_deletion_outbox (provider, bucket, object_key, reason, status)
+    VALUES
+      ('cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/11111111-1111-4111-8111-111111111101/src.png', 'user_delete', 'pending'),
+      ('cloudflare_r2', 'rhyvia', 'm/vp/2026/12/11111111-1111-4111-8111-111111111102/src.png', 'user_delete', 'pending'),
+      ('supabase_storage', 'report-media', 'legacy/u1/report.jpg', 'account_delete', 'pending');
+  `);
+
+  // Every unscoped / NULL / empty / invalid / unauthorized / mixed-environment claim MUST FAIL even as service_role!
+  const seventeenBuckets = Array.from({ length: 17 }, (_, i) => `'rhyvia-b-${i + 1}'`).join(', ');
+  const invalidServiceClaims = [
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60);", /does not exist/i, '2-arg unscoped call must not exist'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, NULL, ARRAY['rhyvia']);", /OUTBOX_PROVIDER_REQUIRED/i, 'NULL provider must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, '   ', ARRAY['rhyvia']);", /OUTBOX_PROVIDER_REQUIRED/i, 'Blank provider must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'aws_s3', ARRAY['rhyvia']);", /INVALID_OUTBOX_PROVIDER/i, 'Invalid provider must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', NULL);", /OUTBOX_BUCKETS_REQUIRED/i, 'NULL bucket allowlist must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[]::text[]);", /OUTBOX_BUCKETS_REQUIRED/i, 'Empty bucket allowlist must fail'],
+    [`SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[${seventeenBuckets}]);`, /INVALID_OUTBOX_BUCKET/i, 'Allowlist >16 buckets must fail (L-1)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[['rhyvia'], ['rhyvia-media-private']]);", /INVALID_OUTBOX_BUCKET/i, '2D bucket array must fail (L-1)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[' rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Whitespace-padded bucket must fail (L-1)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['*']);", /INVALID_OUTBOX_BUCKET/i, 'Wildcard bucket must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY[NULL::text]);", /INVALID_OUTBOX_BUCKET/i, 'NULL bucket element must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['../rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Path traversal bucket must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'supabase_storage', ARRAY['rhyvia']);", /INVALID_OUTBOX_BUCKET/i, 'Unauthorized bucket for supabase_storage must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed staging + production buckets must fail'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-public-staging', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed custom staging-suffixed + production buckets must fail (L-2)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging', 'rhyvia-media-prod']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed staging + unknown production bucket must fail closed (NEW-M2)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-stg', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed stg + production bucket must fail (NEW-M2)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-sandbox', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed sandbox + production bucket must fail (NEW-M2)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-local', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed local + production bucket must fail (NEW-M2)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-qa', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed qa + production bucket must fail (NEW-M2)'],
+    ["SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-uat', 'rhyvia']);", /MIXED_ENVIRONMENT_BUCKETS/i, 'Mixed uat + production bucket must fail (NEW-M2)'],
+  ];
+  for (const [sqlStmt, pattern, label] of invalidServiceClaims) {
+    const err = psql(`BEGIN; SET LOCAL ROLE service_role; ${sqlStmt} ROLLBACK;`, { expectFail: true });
+    assert.match(err, pattern, `${label} — got: ${err}`);
+  }
+
+  // Confirm 0 rows were claimed or had attempts incremented across all rejected calls
+  const allStillPending = psql(`SELECT count(*) FROM public.media_deletion_outbox WHERE status = 'pending' AND attempts = 0;`);
+  assert.equal(Number(allStillPending), 3, 'All 3 outbox rows must remain pending with attempts=0 after rejected calls');
+
+  // Staging worker claims ONLY staging bucket; production & legacy rows remain untouched (attempts=0, status=pending)
+  const stagingClaimJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging', 'rhyvia-media-private-staging']) t;
+    COMMIT;
+  `);
+  const stagingClaimed = JSON.parse(stagingClaimJson);
+  assert.equal(stagingClaimed.length, 1, 'Staging worker must claim exactly 1 staging outbox job');
+  assert.equal(stagingClaimed[0].bucket, 'rhyvia-media-staging');
+
+  const untouchedProdAndLegacy = psql(`
+    SELECT count(*) FROM public.media_deletion_outbox
+     WHERE bucket IN ('rhyvia', 'report-media') AND status = 'pending' AND attempts = 0;
+  `);
+  assert.equal(Number(untouchedProdAndLegacy), 2, 'Production and legacy outbox jobs must remain untouched with attempts=0');
+
+  // Production worker claims ONLY production bucket; legacy supabase_storage row remains untouched
+  const prodClaimJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia', 'rhyvia-media-private']) t;
+    COMMIT;
+  `);
+  const prodClaimed = JSON.parse(prodClaimJson);
+  assert.equal(prodClaimed.length, 1, 'Production worker must claim exactly 1 production outbox job');
+  assert.equal(prodClaimed[0].bucket, 'rhyvia');
+
+  const untouchedLegacy = psql(`
+    SELECT count(*) FROM public.media_deletion_outbox
+     WHERE provider = 'supabase_storage' AND bucket = 'report-media' AND status = 'pending' AND attempts = 0;
+  `);
+  assert.equal(Number(untouchedLegacy), 1, 'Legacy supabase_storage outbox row must never be claimed by R2 workers');
+
+  // Explicit scoped supabase_storage claim works for authorized legacy bucket 'report-media'
+  const legacyClaimJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'supabase_storage', ARRAY['report-media']) t;
+    COMMIT;
+  `);
+  const legacyClaimed = JSON.parse(legacyClaimJson);
+  assert.equal(legacyClaimed.length, 1, 'Scoped supabase_storage claim must return legacy report-media job');
+  assert.equal(legacyClaimed[0].provider, 'supabase_storage');
+  assert.equal(legacyClaimed[0].bucket, 'report-media');
+
+  // Gate E2.3.3 H-1: Live complete_media_deletion_job() execution against real M8 schema & constraints!
+  // 1) Successful completion MUST transition outbox -> 'completed' (NOT invalid 'succeeded' / missing completed_at)
+  //    and transition linked media_objects -> status='deleted', deletion_status='deleted'
+  const MEDIA_OK = '66666666-6666-4666-8666-666666666601';
+  const MEDIA_DLQ = '66666666-6666-4666-8666-666666666602';
+  psql(`
+    INSERT INTO public.media_objects (id, owner_id, provider, bucket, object_key, purpose, visibility, mime_type, expected_byte_size, status, deletion_status, upload_expires_at)
+    VALUES
+      ('${MEDIA_OK}', '${USER_A}', 'cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/${MEDIA_OK}/src.png', 'venue_photo', 'public', 'image/png', 1024, 'pending_delete', 'queued', now() + interval '5 minutes'),
+      ('${MEDIA_DLQ}', '${USER_A}', 'cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/${MEDIA_DLQ}/src.png', 'venue_photo', 'public', 'image/png', 1024, 'pending_delete', 'queued', now() + interval '5 minutes');
+    UPDATE public.media_deletion_outbox SET media_object_id = '${MEDIA_OK}' WHERE id = '${stagingClaimed[0].id}';
+    INSERT INTO public.media_deletion_outbox (media_object_id, provider, bucket, object_key, reason, status, attempts, max_attempts)
+    VALUES ('${MEDIA_DLQ}', 'cloudflare_r2', 'rhyvia-media-staging', 'm/vp/2026/12/${MEDIA_DLQ}/src.png', 'user_delete', 'pending', 0, 2);
+  `);
+
+  const completedOkJson = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT row_to_json(t) FROM public.complete_media_deletion_job('${stagingClaimed[0].id}'::uuid, true, NULL) t;
+    COMMIT;
+  `);
+  const completedOk = JSON.parse(completedOkJson);
+  assert.equal(completedOk.status, 'completed', 'complete_media_deletion_job(true) must set status=completed (H-1)');
+  assert.equal(completedOk.lease_expires_at, null, 'complete_media_deletion_job(true) must clear lease_expires_at');
+  assert.equal(completedOk.last_error_code, null, 'complete_media_deletion_job(true) must clear last_error_code');
+  const mediaOkState = psql(`SELECT status || ':' || deletion_status FROM public.media_objects WHERE id = '${MEDIA_OK}';`);
+  assert.equal(mediaOkState, 'deleted:deleted', 'Linked media_object must transition to deleted:deleted on completion');
+
+  // Gate E2.3.5 NEW-L1: reject NULL p_succeeded and never regress terminal 'completed' rows on duplicate failure callbacks
+  const nullSuccErr = psql(
+    `BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.complete_media_deletion_job('${stagingClaimed[0].id}'::uuid, NULL, NULL); ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(nullSuccErr, /OUTBOX_SUCCEEDED_REQUIRED/i, 'NULL p_succeeded must fail with 22023 OUTBOX_SUCCEEDED_REQUIRED (NEW-L1)');
+  const dupFailOnCompleted = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.complete_media_deletion_job('${stagingClaimed[0].id}'::uuid, false, 'LATE_DUPLICATE') t;
+      COMMIT;
+    `)
+  );
+  assert.equal(dupFailOnCompleted.status, 'completed', 'Duplicate failure callback must NOT regress terminal completed job (NEW-L1)');
+
+  // 2) Failed completions -> attempt 1 retries (pending + backoff), attempt 2 reaches max_attempts=2 -> dead_letter + media_objects.deletion_status='failed'
+  const dlqClaim1 = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']) t;
+      COMMIT;
+    `)
+  );
+  assert.equal(dlqClaim1.length, 1, 'Expected to claim retry/dead-letter test job');
+  const retryRes = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.complete_media_deletion_job('${dlqClaim1[0].id}'::uuid, false, 'TIMEOUT') t;
+      COMMIT;
+    `)
+  );
+  assert.equal(retryRes.status, 'pending', 'Attempt 1 < max_attempts=2 must transition back to pending');
+  assert.equal(retryRes.last_error_code, 'TIMEOUT');
+
+  // Re-claim immediately by resetting next_attempt_at and fail attempt 2 -> dead_letter
+  psql(`UPDATE public.media_deletion_outbox SET next_attempt_at = now() - interval '1 second' WHERE id = '${dlqClaim1[0].id}';`);
+  const dlqClaim2 = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT json_agg(t) FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']) t;
+      COMMIT;
+    `)
+  );
+  assert.equal(dlqClaim2.length, 1);
+  const dlqRes = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.complete_media_deletion_job('${dlqClaim2[0].id}'::uuid, false, 'TIMEOUT') t;
+      COMMIT;
+    `)
+  );
+  assert.equal(dlqRes.status, 'dead_letter', 'Attempt 2 == max_attempts=2 must transition to dead_letter');
+  const mediaDlqState = psql(`SELECT deletion_status || ':' || failure_code FROM public.media_objects WHERE id = '${MEDIA_DLQ}';`);
+  assert.equal(mediaDlqState, 'failed:TIMEOUT', 'Linked media_object must record failed:TIMEOUT on dead_letter');
+
+  // Paired Gate E2.3 down-migration: non-destructive, fails closed on unscoped 2-arg calls,
+  // AND preserves repaired complete_media_deletion_job()!
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql'), 'utf8'));
+  const rowsPreservedAfterDown = psql(`SELECT count(*) FROM public.media_deletion_outbox;`);
+  assert.equal(Number(rowsPreservedAfterDown), 4, 'Paired down-migration must preserve all outbox rows');
+  const downUnscopedErr = psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.claim_media_deletion_jobs(25, 60); ROLLBACK;`, { expectFail: true });
+  assert.match(downUnscopedErr, /OUTBOX_UNSCOPED_CLAIM_DISABLED/i, 'Paired down-migration must refuse unscoped 2-arg claims fail-closed');
+  const downScopedErr = psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.claim_media_deletion_jobs(25, 60, 'cloudflare_r2', ARRAY['rhyvia']); ROLLBACK;`, { expectFail: true });
+  assert.match(downScopedErr, /does not exist/i, '4-arg signature must be dropped during rollback');
+  const downCompleteOk = JSON.parse(
+    psql(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.complete_media_deletion_job('${prodClaimed[0].id}'::uuid, true, NULL) t;
+      COMMIT;
+    `)
+  );
+  assert.equal(downCompleteOk.status, 'completed', 'Paired down-migration must keep repaired complete_media_deletion_job intact');
+
+  // Forward re-apply restores fail-closed 4-arg scoped claiming cleanly
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql'), 'utf8'));
+  const upSigExists = psql(`
+    SELECT count(*) FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'claim_media_deletion_jobs' AND p.pronargs = 4;
+  `);
+  assert.equal(Number(upSigExists), 1, 'Forward re-apply of 202612040002 must restore 4-arg claim_media_deletion_jobs');
+  console.log('[pg-security] PASS: Gate E2.3.1 / E2.3.5 fail-closed outbox claiming, completion guards, invalid-scope rejections & paused rollback verified.');
+
+  // -------------------------------------------------------------------------
+  // 4e. Gate E2.3.5 NEW-H2 + Gate E2.4.2 M0-DR-B1 & M0-SEC-L1:
+  //     Disposable Supabase-compatible pg_dump -> pg_restore onto target WITH
+  //     pre-existing ALTER DEFAULT PRIVILEGES + simulated platform public.rls_auto_enable()
+  //     + post_restore_reapply_acls.sql
+  // -------------------------------------------------------------------------
+  console.log('[pg-security] Testing Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 backup/restore ACL preservation on Supabase-default-privileges target...');
+  psql(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_admin') THEN CREATE ROLE supabase_admin NOLOGIN; END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_auth_admin') THEN CREATE ROLE supabase_auth_admin NOLOGIN; END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_storage_admin') THEN CREATE ROLE supabase_storage_admin NOLOGIN; END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dashboard_user') THEN CREATE ROLE dashboard_user NOLOGIN; END IF;
+    END $$;
+  `);
+  const sbSchemaShim = `
+    CREATE SCHEMA IF NOT EXISTS extensions;
+    CREATE SCHEMA IF NOT EXISTS auth;
+    CREATE SCHEMA IF NOT EXISTS storage;
+    CREATE EXTENSION IF NOT EXISTS postgis SCHEMA extensions;
+    CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA extensions;
+    CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions;
+    GRANT USAGE ON SCHEMA public, extensions, auth, storage TO anon, authenticated, service_role;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+      GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+      GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+      GRANT EXECUTE ON FUNCTIONS TO postgres, anon, authenticated, service_role;
+    -- Exact Supabase PG17 platform-managed event-trigger function observed on dfngybicrsbgbdwcefin (M0-DR-B1)
+    CREATE FUNCTION public.rls_auto_enable()
+    RETURNS event_trigger
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+    BEGIN
+      -- Platform no-op stub for disposable restore verification
+      RETURN;
+    END;
+    $$;
+    CREATE TABLE auth.users (
+      id uuid PRIMARY KEY,
+      email text,
+      raw_user_meta_data jsonb DEFAULT '{}'::jsonb,
+      created_at timestamptz DEFAULT now()
+    );
+    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+    $$;
+    CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.role', true), '');
+    $$;
+    GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
+    GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role;
+    CREATE TABLE storage.buckets (
+      id text PRIMARY KEY,
+      name text NOT NULL,
+      public boolean DEFAULT false,
+      file_size_limit bigint,
+      allowed_mime_types text[]
+    );
+    CREATE TABLE storage.objects (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      bucket_id text REFERENCES storage.buckets(id),
+      name text NOT NULL,
+      owner uuid
+    );
+    ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+    CREATE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
+      SELECT string_to_array(name, '/');
+    $$;
+    GRANT EXECUTE ON FUNCTION storage.foldername(text) TO anon, authenticated, service_role;
+  `;
+  psql('CREATE DATABASE source_sb;');
+  psql(sbSchemaShim, { db: 'source_sb' });
+  for (const file of migFiles) {
+    psql(fs.readFileSync(path.join(migDir, file), 'utf8'), { db: 'source_sb' });
+  }
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/seed.sql'), 'utf8'), { db: 'source_sb' });
+
+  // Pre-restore sanity on source_sb: verify intended live security posture before dump
+  const preRestoreTablePrivs = JSON.parse(
+    psql(
+      `
+      SELECT json_build_object(
+        'anon_pr_sel', has_table_privilege('anon', 'public.problem_reports', 'SELECT'),
+        'anon_vr_sel', has_table_privilege('anon', 'public.venue_revisions', 'SELECT'),
+        'anon_vr_ins', has_table_privilege('anon', 'public.venue_revisions', 'INSERT'),
+        'anon_vr_upd', has_table_privilege('anon', 'public.venue_revisions', 'UPDATE'),
+        'anon_vr_del', has_table_privilege('anon', 'public.venue_revisions', 'DELETE'),
+        'auth_vr_sel', has_table_privilege('authenticated', 'public.venue_revisions', 'SELECT'),
+        'auth_vr_ins', has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT'),
+        'auth_vr_upd', has_table_privilege('authenticated', 'public.venue_revisions', 'UPDATE'),
+        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE'),
+        'anon_ob_sel', has_table_privilege('anon', 'public.media_deletion_outbox', 'SELECT'),
+        'anon_ob_ins', has_table_privilege('anon', 'public.media_deletion_outbox', 'INSERT'),
+        'anon_ob_upd', has_table_privilege('anon', 'public.media_deletion_outbox', 'UPDATE'),
+        'anon_ob_del', has_table_privilege('anon', 'public.media_deletion_outbox', 'DELETE'),
+        'anon_ob_trn', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'anon_ob_ref', has_table_privilege('anon', 'public.media_deletion_outbox', 'REFERENCES'),
+        'anon_ob_trg', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRIGGER'),
+        'auth_ob_sel', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'SELECT'),
+        'auth_ob_ins', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'INSERT'),
+        'auth_ob_upd', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'UPDATE'),
+        'auth_ob_del', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'DELETE'),
+        'auth_ob_trn', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'auth_ob_ref', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'REFERENCES'),
+        'auth_ob_trg', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRIGGER'),
+        'anon_mo_sel', has_table_privilege('anon', 'public.media_objects', 'SELECT'),
+        'anon_mo_ins', has_table_privilege('anon', 'public.media_objects', 'INSERT'),
+        'anon_mo_upd', has_table_privilege('anon', 'public.media_objects', 'UPDATE'),
+        'anon_mo_del', has_table_privilege('anon', 'public.media_objects', 'DELETE'),
+        'anon_mo_trn', has_table_privilege('anon', 'public.media_objects', 'TRUNCATE'),
+        'anon_mo_ref', has_table_privilege('anon', 'public.media_objects', 'REFERENCES'),
+        'anon_mo_trg', has_table_privilege('anon', 'public.media_objects', 'TRIGGER'),
+        'auth_mo_sel', has_table_privilege('authenticated', 'public.media_objects', 'SELECT'),
+        'auth_mo_ins', has_table_privilege('authenticated', 'public.media_objects', 'INSERT'),
+        'auth_mo_upd', has_table_privilege('authenticated', 'public.media_objects', 'UPDATE'),
+        'auth_mo_del', has_table_privilege('authenticated', 'public.media_objects', 'DELETE'),
+        'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
+        'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
+        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER')
+      );
+      `,
+      { db: 'source_sb' }
+    )
+  );
+  assert.deepEqual(
+    preRestoreTablePrivs,
+    {
+      anon_pr_sel: false,
+      anon_vr_sel: false,
+      anon_vr_ins: false,
+      anon_vr_upd: false,
+      anon_vr_del: false,
+      auth_vr_sel: true,
+      auth_vr_ins: false,
+      auth_vr_upd: false,
+      auth_vr_del: false,
+      anon_ob_sel: false,
+      anon_ob_ins: false,
+      anon_ob_upd: false,
+      anon_ob_del: false,
+      anon_ob_trn: false,
+      anon_ob_ref: false,
+      anon_ob_trg: false,
+      auth_ob_sel: false,
+      auth_ob_ins: false,
+      auth_ob_upd: false,
+      auth_ob_del: false,
+      auth_ob_trn: false,
+      auth_ob_ref: false,
+      auth_ob_trg: false,
+      anon_mo_sel: true,
+      anon_mo_ins: false,
+      anon_mo_upd: false,
+      anon_mo_del: false,
+      anon_mo_trn: false,
+      anon_mo_ref: false,
+      anon_mo_trg: false,
+      auth_mo_sel: true,
+      auth_mo_ins: false,
+      auth_mo_upd: false,
+      auth_mo_del: false,
+      auth_mo_trn: false,
+      auth_mo_ref: false,
+      auth_mo_trg: false,
+    },
+    'M0-SEC-L1 pre-restore sanity: source_sb table privileges must match live posture'
+  );
+
+  docker([
+    'exec',
+    CONTAINER,
+    'pg_dump',
+    '--format=custom',
+    '--compress=6',
+    '--no-owner',
+    '--schema=public',
+    '--schema=auth',
+    '--schema=storage',
+    '--file=/tmp/rhyvia_e235_verify.dump',
+    '-U',
+    'postgres',
+    'source_sb',
+  ]);
+
+  // Target DB has pre-existing public schema + Supabase ALTER DEFAULT PRIVILEGES + extensions
+  psql('CREATE DATABASE restore_verify;');
+  psql(
+    `
+    CREATE SCHEMA IF NOT EXISTS extensions;
+    CREATE EXTENSION IF NOT EXISTS postgis SCHEMA extensions;
+    CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA extensions;
+    CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA extensions;
+    GRANT USAGE ON SCHEMA public, extensions TO anon, authenticated, service_role;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+      GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+      GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+      GRANT EXECUTE ON FUNCTIONS TO postgres, anon, authenticated, service_role;
+    `,
+    { db: 'restore_verify' }
+  );
+
+  // Filter out `SCHEMA - public` from TOC list so pre-existing `public` + its ALTER DEFAULT PRIVILEGES
+  // remain intact while `pg_restore --no-owner --exit-on-error` succeeds with exit code 0!
+  docker([
+    'exec',
+    CONTAINER,
+    'sh',
+    '-c',
+    "pg_restore -l /tmp/rhyvia_e235_verify.dump | grep -vE '^[0-9]+; [0-9]+ [0-9]+ SCHEMA - public ' > /tmp/rhyvia_restore.list && pg_restore --no-owner --exit-on-error -L /tmp/rhyvia_restore.list --dbname=restore_verify -U postgres /tmp/rhyvia_e235_verify.dump",
+  ]);
+
+  // Prove the real Supabase ALTER DEFAULT PRIVILEGES hazard occurred BEFORE post-restore re-hardening
+  const preHardeningAnonReports = psql(
+    `SELECT has_table_privilege('anon', 'public.problem_reports', 'SELECT');`,
+    { db: 'restore_verify' }
+  );
+  const preHardeningAuthVrIns = psql(
+    `SELECT has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT');`,
+    { db: 'restore_verify' }
+  );
+  assert.equal(
+    preHardeningAnonReports,
+    't',
+    'NEW-H2 sanity: target ALTER DEFAULT PRIVILEGES must have been active during pg_restore'
+  );
+  assert.equal(
+    preHardeningAuthVrIns,
+    't',
+    'M0-SEC-L1 sanity: pg_restore onto Supabase ALTER DEFAULT PRIVILEGES must have re-granted venue_revisions INSERT'
+  );
+
+  const postRestoreSql = fs.readFileSync(path.join(ROOT, 'supabase/ops/post_restore_reapply_acls.sql'), 'utf8');
+
+  // M0-DR-B1 negative test 1: unexpected event_trigger SECURITY DEFINER must NOT be broadly excluded
+  // and must roll back atomically (zero partial ACL repair).
+  psql(
+    `
+    CREATE FUNCTION public.rogue_event_trigger()
+    RETURNS event_trigger
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$ BEGIN RETURN; END; $$;
+    `,
+    { db: 'restore_verify' }
+  );
+  const rogueEventErr = psql(postRestoreSql, { db: 'restore_verify', expectFail: true });
+  assert.match(
+    rogueEventErr,
+    /UNCLASSIFIED_SECURITY_DEFINER/,
+    'M0-DR-B1: unexpected event_trigger SECURITY DEFINER must fail closed'
+  );
+  assert.equal(
+    psql(`SELECT has_table_privilege('anon', 'public.problem_reports', 'SELECT');`, { db: 'restore_verify' }),
+    't',
+    'M0-DR-B1 atomicity: failed run must roll back without partially mutating table ACLs'
+  );
+  psql(`DROP FUNCTION public.rogue_event_trigger();`, { db: 'restore_verify' });
+
+  // M0-DR-B1 negative test 2: spoofed rls_auto_enable overload with args / non-event_trigger return type fails closed
+  psql(
+    `
+    CREATE FUNCTION public.rls_auto_enable(p_arg text)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$ BEGIN RETURN; END; $$;
+    `,
+    { db: 'restore_verify' }
+  );
+  const spoofedErr = psql(postRestoreSql, { db: 'restore_verify', expectFail: true });
+  assert.match(
+    spoofedErr,
+    /UNCLASSIFIED_SECURITY_DEFINER/,
+    'M0-DR-B1: spoofed rls_auto_enable overload must fail closed'
+  );
+  psql(`DROP FUNCTION public.rls_auto_enable(text);`, { db: 'restore_verify' });
+
+  // M0-SEC-L1 repair test: temporarily strip search_path on a RHYVIA definer and confirm script re-pins pg_temp last
+  psql(`ALTER FUNCTION public.get_public_profiles(uuid[]) RESET search_path;`, { db: 'restore_verify' });
+
+  // Apply mandatory post-restore ACL re-hardening script WITH live public.rls_auto_enable() present!
+  psql(postRestoreSql, { db: 'restore_verify' });
+
+  const postRestoreTablePrivs = JSON.parse(
+    psql(
+      `
+      SELECT json_build_object(
+        'anon_pr_sel', has_table_privilege('anon', 'public.problem_reports', 'SELECT'),
+        'anon_vr_sel', has_table_privilege('anon', 'public.venue_revisions', 'SELECT'),
+        'anon_vr_ins', has_table_privilege('anon', 'public.venue_revisions', 'INSERT'),
+        'anon_vr_upd', has_table_privilege('anon', 'public.venue_revisions', 'UPDATE'),
+        'anon_vr_del', has_table_privilege('anon', 'public.venue_revisions', 'DELETE'),
+        'auth_vr_sel', has_table_privilege('authenticated', 'public.venue_revisions', 'SELECT'),
+        'auth_vr_ins', has_table_privilege('authenticated', 'public.venue_revisions', 'INSERT'),
+        'auth_vr_upd', has_table_privilege('authenticated', 'public.venue_revisions', 'UPDATE'),
+        'auth_vr_del', has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE'),
+        'anon_ob_sel', has_table_privilege('anon', 'public.media_deletion_outbox', 'SELECT'),
+        'anon_ob_ins', has_table_privilege('anon', 'public.media_deletion_outbox', 'INSERT'),
+        'anon_ob_upd', has_table_privilege('anon', 'public.media_deletion_outbox', 'UPDATE'),
+        'anon_ob_del', has_table_privilege('anon', 'public.media_deletion_outbox', 'DELETE'),
+        'anon_ob_trn', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'anon_ob_ref', has_table_privilege('anon', 'public.media_deletion_outbox', 'REFERENCES'),
+        'anon_ob_trg', has_table_privilege('anon', 'public.media_deletion_outbox', 'TRIGGER'),
+        'auth_ob_sel', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'SELECT'),
+        'auth_ob_ins', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'INSERT'),
+        'auth_ob_upd', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'UPDATE'),
+        'auth_ob_del', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'DELETE'),
+        'auth_ob_trn', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRUNCATE'),
+        'auth_ob_ref', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'REFERENCES'),
+        'auth_ob_trg', has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRIGGER'),
+        'anon_mo_sel', has_table_privilege('anon', 'public.media_objects', 'SELECT'),
+        'anon_mo_ins', has_table_privilege('anon', 'public.media_objects', 'INSERT'),
+        'anon_mo_upd', has_table_privilege('anon', 'public.media_objects', 'UPDATE'),
+        'anon_mo_del', has_table_privilege('anon', 'public.media_objects', 'DELETE'),
+        'anon_mo_trn', has_table_privilege('anon', 'public.media_objects', 'TRUNCATE'),
+        'anon_mo_ref', has_table_privilege('anon', 'public.media_objects', 'REFERENCES'),
+        'anon_mo_trg', has_table_privilege('anon', 'public.media_objects', 'TRIGGER'),
+        'auth_mo_sel', has_table_privilege('authenticated', 'public.media_objects', 'SELECT'),
+        'auth_mo_ins', has_table_privilege('authenticated', 'public.media_objects', 'INSERT'),
+        'auth_mo_upd', has_table_privilege('authenticated', 'public.media_objects', 'UPDATE'),
+        'auth_mo_del', has_table_privilege('authenticated', 'public.media_objects', 'DELETE'),
+        'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
+        'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
+        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER')
+      );
+      `,
+      { db: 'restore_verify' }
+    )
+  );
+  assert.deepEqual(
+    postRestoreTablePrivs,
+    preRestoreTablePrivs,
+    'M0-SEC-L1: restored table privileges must match pre-restore live security posture (zero anon/auth writes on venue_revisions)'
+  );
+
+  const restoredDefiners = JSON.parse(
+    psql(
+      `
+      SELECT json_agg(json_build_object(
+        'name', p.proname,
+        'rettype', pg_catalog.format_type(p.prorettype, NULL),
+        'config', p.proconfig,
+        'pub', has_function_privilege('public', p.oid, 'EXECUTE'),
+        'anon', has_function_privilege('anon', p.oid, 'EXECUTE'),
+        'auth', has_function_privilege('authenticated', p.oid, 'EXECUTE'),
+        'svc', has_function_privilege('service_role', p.oid, 'EXECUTE')
+      ) ORDER BY p.proname)
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public' AND p.prosecdef = true;
+      `,
+      { db: 'restore_verify' }
+    )
+  );
+  const restoredPlatformAuto = restoredDefiners.find((fn) => fn.name === 'rls_auto_enable');
+  assert.ok(restoredPlatformAuto, 'M0-DR-B1: platform public.rls_auto_enable() must remain present after restore');
+  assert.equal(restoredPlatformAuto.rettype, 'event_trigger', 'M0-DR-B1: rls_auto_enable() return type preserved');
+  assert.equal(restoredPlatformAuto.pub, true, 'M0-DR-B1: platform rls_auto_enable() privileges must NOT be revoked');
+  assert.ok(
+    Array.isArray(restoredPlatformAuto.config) && restoredPlatformAuto.config.includes('search_path=pg_catalog'),
+    'M0-DR-B1: platform rls_auto_enable() search_path=pg_catalog must remain untouched'
+  );
+
+  const restoredRhyviaDefiners = restoredDefiners.filter((fn) => fn.name !== 'rls_auto_enable');
+  assert.equal(
+    restoredRhyviaDefiners.length,
+    expectedClassified.size,
+    `NEW-H2: expected ${expectedClassified.size} restored RHYVIA SECURITY DEFINER RPCs`
+  );
+  for (const fn of restoredRhyviaDefiners) {
+    assert.equal(fn.pub, false, `NEW-H2: restored ${fn.name} leaked PUBLIC EXECUTE`);
+    assert.equal(fn.svc, true, `NEW-H2: restored ${fn.name} missing service_role EXECUTE`);
+    assert.ok(
+      Array.isArray(fn.config) && fn.config.includes('search_path=public, extensions, pg_temp'),
+      `M0-SEC-L1: restored ${fn.name} must pin search_path=public, extensions, pg_temp (got ${JSON.stringify(fn.config)})`
+    );
+    if (serviceOnly.has(fn.name)) {
+      assert.equal(fn.anon, false, `NEW-H2: restored service-only ${fn.name} leaked anon EXECUTE`);
+      assert.equal(fn.auth, false, `NEW-H2: restored service-only ${fn.name} leaked authenticated EXECUTE`);
+    } else if (authOrModOnly.has(fn.name)) {
+      assert.equal(fn.anon, false, `NEW-H2: restored auth/mod ${fn.name} leaked anon EXECUTE`);
+      assert.equal(fn.auth, true, `NEW-H2: restored auth/mod ${fn.name} missing authenticated EXECUTE`);
+    } else if (publicDefiner.has(fn.name)) {
+      assert.equal(fn.anon, true, `NEW-H2: restored public helper ${fn.name} missing anon EXECUTE`);
+      assert.equal(fn.auth, true, `NEW-H2: restored public helper ${fn.name} missing authenticated EXECUTE`);
+    }
+  }
+  const restoredRlsOffAfterDump = psql(
+    `SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('spatial_ref_sys') AND rowsecurity = false;`,
+    { db: 'restore_verify' }
+  );
+  assert.equal(Number(restoredRlsOffAfterDump), 0, 'NEW-H2: all 24 restored tables must retain RLS enabled');
+  psql('DROP DATABASE restore_verify; DROP DATABASE source_sb;');
+  console.log(`[pg-security] PASS: Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 disposable Supabase-default-privileges pg_dump/pg_restore + post_restore_reapply_acls.sql verified (${expectedClassified.size}/${expectedClassified.size} RHYVIA definers + untouched rls_auto_enable + table write revocations + 24/24 RLS).`);
+
+  // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
+  // and re-applying all migrations + seed restores full schema & RLS cleanly.
+  console.log('[pg-security] Testing full supabase/rollback.sql + forward restore...');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollback.sql'), 'utf8'));
+  const remainingTables = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('spatial_ref_sys');`);
+  assert.equal(Number(remainingTables), 0, `Expected 0 RHYVIA public tables after rollback.sql, got ${remainingTables}`);
+
+  for (const file of migFiles) {
+    psql(fs.readFileSync(path.join(migDir, file), 'utf8'));
+  }
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/seed.sql'), 'utf8'));
+  const restoredRlsOff = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('spatial_ref_sys') AND rowsecurity = false;`);
+  assert.equal(Number(restoredRlsOff), 0, 'Every restored RHYVIA public table must have RLS enabled');
+
+  console.log('[pg-security] PASS: Gate E1 security hardening, account-delete guard, and full rollback/restore verified.');
+  console.log('[pg-security] PASS: Positive workflows verified (anon, authenticated, triggers, mod, admin, service_role).');
+  console.log('[pg-security] ALL POSTGRESQL PRIVILEGE & AUTHORIZATION TESTS PASSED!');
+} finally {
+  try {
+    docker(['rm', '-f', CONTAINER]);
+  } catch {
+    // already stopped
+  }
+}

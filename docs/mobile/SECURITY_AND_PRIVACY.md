@@ -38,3 +38,11 @@
 4. **Telemetry & Diagnostics Privacy (Brief §15):**
    - Structured logs strip emails, JWTs, passwords, precise `(lat, lng)` coordinates, and private account metadata.
    - Crash/error reporting (if enabled via privacy-conscious provider such as self-hosted/EU Sentry or native Play Vitals + Xcode Organizer) collects strictly stack traces, OS/device/ABI version, and app version — zero PII, zero ad identifiers (`IDFA`/`AAID`).
+
+---
+
+## 3. Moderation Audit Trail Limitation & Initial-Release Policy (M7.5 / Gate C — Option A)
+
+- **Covered Server-Maintained Audit Sources:** `venue_revisions` (immutable revision log), `venue_change_requests` (`reviewed_by`, `reviewed_at`, `review_note`), `problem_reports` (`resolved_by`, `resolved_at`, `resolution_note`), and `content_flags` (`resolved_by`, `resolved_at`).
+- **Documented Initial-Release Limitation:** Standalone `forum_threads` (`is_pinned`, `is_locked`, `is_hidden`) and `forum_posts` (`is_hidden`) moderation updates are server-authorized (`trg_forum_threads_guard_update`, `trg_forum_posts_guard_update`, and `is_mod_or_admin()`), but do **not** currently write to a dedicated immutable `moderation_logs` table (no actor ID or before/after boolean diff is persisted).
+- **Mandatory Operational Control (Option A):** Restrict initial moderation privileges strictly to trusted **administrators**. Do **not** delegate forum pin/lock/hide privileges to community moderators until Option B — a server-controlled, trigger-written, immutable `public.moderation_logs` migration with zero client write grants — is approved under Gate C and deployed.

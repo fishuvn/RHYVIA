@@ -11,12 +11,15 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
 import {
   dispatchClaimedBatch,
+  parseAllowedPushEnvironments,
+  resolveCanonicalOrigin,
+  resolvePushDryRunMode,
   verifyWebhookSecret,
   type ClaimedDelivery,
   type PrivacySafePushPayload,
   type ProviderSendResult,
   type PushEnvironment,
-} from '../../../lib/mobile/push-dispatch.ts';
+} from '../_shared/push-dispatch.ts';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -134,8 +137,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonResponse({ error: 'UNCONFIGURED' }, 500);
   }
 
-  const canonicalOrigin = Deno.env.get('RHYVIA_CANONICAL_ORIGIN') ?? 'https://rhyvia.app';
-  const dryRun = Deno.env.get('PUSH_DRY_RUN') === 'true';
+  const canonicalOrigin = resolveCanonicalOrigin(Deno.env.get('RHYVIA_CANONICAL_ORIGIN'));
+  const dryRun = resolvePushDryRunMode(Deno.env.get('PUSH_DRY_RUN'));
+  const allowedEnvironments = parseAllowedPushEnvironments(
+    Deno.env.get('RHYVIA_PUSH_ALLOWED_ENVIRONMENTS')
+  );
   const fcmSaJson = Deno.env.get('FCM_SERVICE_ACCOUNT_JSON') ?? '';
   const apnsKeyId = Deno.env.get('APNS_KEY_ID') ?? '';
   const apnsTeamId = Deno.env.get('APNS_TEAM_ID') ?? '';
@@ -240,30 +246,35 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
   };
 
-  const summary = await dispatchClaimedBatch(
-    {
-      claimBatch: async (limit, leaseSeconds) => {
-        const { data, error } = await adminClient.rpc('claim_notification_deliveries', {
-          p_limit: limit,
-          p_lease_seconds: leaseSeconds,
-        });
-        if (error) throw error;
-        return (data as ClaimedDelivery[] | null) ?? [];
+  try {
+    const summary = await dispatchClaimedBatch(
+      {
+        claimBatch: async (limit, leaseSeconds) => {
+          const { data, error } = await adminClient.rpc('claim_notification_deliveries', {
+            p_limit: limit,
+            p_lease_seconds: leaseSeconds,
+          });
+          if (error) throw error;
+          return (data as ClaimedDelivery[] | null) ?? [];
+        },
+        sendFcm,
+        sendApns,
+        completeDelivery: async (deliveryId, status, errorCode, nextRetryAt, invalidateToken) => {
+          const { error } = await adminClient.rpc('complete_notification_delivery', {
+            p_delivery_id: deliveryId,
+            p_status: status,
+            p_error_code: errorCode,
+            p_next_retry_at: nextRetryAt,
+            p_invalidate_token: invalidateToken,
+          });
+          if (error) throw error;
+        },
       },
-      sendFcm,
-      sendApns,
-      completeDelivery: async (deliveryId, status, errorCode, nextRetryAt, invalidateToken) => {
-        await adminClient.rpc('complete_notification_delivery', {
-          p_delivery_id: deliveryId,
-          p_status: status,
-          p_error_code: errorCode,
-          p_next_retry_at: nextRetryAt,
-          p_invalidate_token: invalidateToken,
-        });
-      },
-    },
-    { limit: 50, leaseSeconds: 120, dryRun, canonicalOrigin }
-  );
+      { limit: 50, leaseSeconds: 120, dryRun, canonicalOrigin, allowedEnvironments }
+    );
 
-  return jsonResponse({ ok: true, summary }, 200);
+    return jsonResponse({ ok: true, summary }, 200);
+  } catch {
+    return jsonResponse({ error: 'DISPATCH_ERROR', message: 'Push dispatch failed.' }, 500);
+  }
 });

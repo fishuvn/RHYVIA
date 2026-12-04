@@ -81,6 +81,40 @@ describe('Account deletion & data export lifecycle (CAP-1)', () => {
     expect(deps.deleteAuthUser).not.toHaveBeenCalled();
   });
 
+  it('stops BEFORE deleting auth.users when listing Storage fails so orphaned blobs cannot occur', async () => {
+    const deps = makeDeleteDeps({
+      listUserStoragePaths: vi.fn().mockRejectedValue(new Error('STORAGE_LIST_FAILED:venue-media')),
+    });
+
+    const outcome = await executeAccountDeletion(deps, caller, { confirmation: 'DELETE' });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.status).toBe(502);
+      expect(outcome.code).toBe('PARTIAL_STORAGE_CLEANUP');
+      expect(outcome.retryable).toBe(true);
+      expect(outcome.failedStoragePaths).toEqual([
+        `venue-media/${caller.id}/*`,
+        `report-media/${caller.id}/*`,
+      ]);
+    }
+    expect(deps.deleteUserPushTokens).not.toHaveBeenCalled();
+    expect(deps.deleteAuthUser).not.toHaveBeenCalled();
+  });
+
+  it('keeps Edge Function imports self-contained inside supabase/functions and pins verify_jwt in config.toml', () => {
+    const functionsRoot = path.resolve(__dirname, '../../supabase/functions');
+    for (const fnName of ['account-delete', 'account-export', 'dispatch-push']) {
+      const source = fs.readFileSync(path.join(functionsRoot, fnName, 'index.ts'), 'utf8');
+      expect(source).not.toContain('../../../lib/');
+      expect(source).toContain('../_shared/');
+    }
+
+    const configToml = fs.readFileSync(path.resolve(__dirname, '../../supabase/config.toml'), 'utf8');
+    expect(configToml).toMatch(/\[functions\.account-delete\]\s+verify_jwt\s*=\s*true/);
+    expect(configToml).toMatch(/\[functions\.account-export\]\s+verify_jwt\s*=\s*true/);
+    expect(configToml).toMatch(/\[functions\.dispatch-push\]\s+verify_jwt\s*=\s*false/);
+  });
+
   it('filters out any non-owned or traversal Storage paths before removing media', async () => {
     const removeSpy = vi.fn().mockResolvedValue({ failedPaths: [] });
     const deps = makeDeleteDeps({

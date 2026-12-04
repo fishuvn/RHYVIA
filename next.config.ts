@@ -1,4 +1,5 @@
 import type { NextConfig } from 'next';
+import { buildSecurityHeaders } from './lib/security/headers';
 
 const nextConfig: NextConfig = {
   images: {
@@ -11,6 +12,10 @@ const nextConfig: NextConfig = {
   },
   async headers() {
     return [
+      {
+        source: '/(.*)',
+        headers: buildSecurityHeaders(),
+      },
       {
         source: '/.well-known/apple-app-site-association',
         headers: [

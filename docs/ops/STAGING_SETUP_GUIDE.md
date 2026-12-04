@@ -176,3 +176,12 @@ Always run through the staging target guard (`scripts/staging-migrate.mjs`) firs
 - [ ] Unauthenticated `POST /functions/v1/account-delete`, `GET /functions/v1/account-export`, and `POST /functions/v1/dispatch-push` return `401`.
 - [ ] Authorized `dispatch-push` with `PUSH_DRY_RUN=true` returns `200 { ok: true, summary: { dryRun: true, ... } }`.
 - [ ] PKCE OAuth round-trip succeeds with disposable test account on Web (`https://staging.rhyvia.app/auth/callback`), Android (`rhyvia-staging://auth/callback`), and Apple (`rhyvia-staging://auth/callback`).
+
+---
+
+## 11. Vercel Preview Branch Workflow (`staging`)
+
+- Pushes to the `staging` branch are isolated from `main` (Production).
+- **Self-hosted typography:** `app/layout.tsx` loads Bricolage Grotesque, Public Sans, and JetBrains Mono from local variable `.woff2` assets in `app/fonts/` via `next/font/local` (zero build-time `next/font/google` network calls or Turbopack import-map flakes).
+- **Vercel first-deployment constraint:** On a brand-new Vercel project with zero successful Production deployments, Vercel classifies the first deployment as `production` even for non-production branches. To guarantee zero Production impact before launch, either use an isolated staging-only Vercel project (e.g. `rhyvia-staging`) or explicitly gate auto-deployments via `vercel.json` (`git.deploymentEnabled.staging = false`) until deployment approval is granted.
+- `main` remains the Production branch and is never deployed by staging Preview runs.
