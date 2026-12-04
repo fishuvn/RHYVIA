@@ -217,60 +217,67 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
   }
 
   const kept: Uint8Array[] = [bytes.subarray(0, 2)];
-  const MAX_PRE_SOS_SEGMENTS = 4096;
+  const MAX_JPEG_SEGMENTS = 4096;
+  const MAX_JPEG_SCANS = 64;
   let segmentCount = 0;
+  let scanCount = 0;
   let orientationInsertIndex = 1;
   let seenNonApp0Segment = false;
+  let seenJfifApp0 = false;
+  let seenSof = false;
   let pos = 2;
   let width = 0;
   let height = 0;
   let orientation = 1;
   let parsedPrimaryExif = false;
   let metadataRemoved = false;
-  let reachedSos = false;
+  let reachedEoi = false;
 
   while (pos < bytes.length) {
     if (bytes[pos] !== 0xff) {
       return { ok: false, message: 'Invalid JPEG marker boundary.' };
     }
+    const ffRunStart = pos;
     while (pos < bytes.length && bytes[pos] === 0xff) {
       pos += 1;
     }
-    if (pos >= bytes.length) break;
+    if (pos >= bytes.length) {
+      return { ok: false, message: 'Truncated JPEG marker.' };
+    }
+    if (pos - ffRunStart > 1) {
+      // Collapse redundant 0xFF padding bytes cleanly
+      metadataRemoved = true;
+    }
     const marker = bytes[pos];
     pos += 1;
 
     segmentCount += 1;
-    if (segmentCount > MAX_PRE_SOS_SEGMENTS) {
-      return { ok: false, message: 'JPEG exceeds maximum pre-scan segment limit.' };
+    if (segmentCount > MAX_JPEG_SEGMENTS) {
+      return { ok: false, message: 'JPEG exceeds maximum segment limit.' };
     }
 
-    // EOI
+    // EOI (End of Image)
     if (marker === 0xd9) {
-      kept.push(new Uint8Array([0xff, 0xd9]));
-      break;
-    }
-
-    // Restart markers (RST0..RST7) are invalid outside entropy-coded SOS scan data (ITU-T T.81)
-    if (marker >= 0xd0 && marker <= 0xd7) {
-      return { ok: false, message: 'Unexpected JPEG restart marker before scan data.' };
-    }
-
-    // Standalone TEM marker
-    if (marker === 0x01) {
-      seenNonApp0Segment = true;
-      kept.push(new Uint8Array([0xff, marker]));
-      continue;
-    }
-
-    // SOS: remainder of stream is entropy-coded image data through EOI
-    if (marker === 0xda) {
-      if (pos + 2 > bytes.length) {
-        return { ok: false, message: 'Truncated JPEG SOS segment.' };
+      if (!seenSof || scanCount === 0) {
+        return { ok: false, message: 'JPEG EOI appeared before valid frame and scan data.' };
       }
-      reachedSos = true;
-      kept.push(bytes.subarray(pos - 2));
+      kept.push(new Uint8Array([0xff, 0xd9]));
+      reachedEoi = true;
+      if (pos < bytes.length) {
+        // Strip arbitrary post-EOI trailing payloads (Motion Photo, UltraHDR gain map, MPF, polyglots)
+        metadataRemoved = true;
+      }
       break;
+    }
+
+    // Reject standalone/invalid markers outside entropy-coded scans (ITU-T T.81)
+    if (
+      marker === 0x00 ||
+      marker === 0x01 ||
+      marker === 0xd8 ||
+      (marker >= 0xd0 && marker <= 0xd7)
+    ) {
+      return { ok: false, message: 'Invalid or unexpected standalone JPEG marker.' };
     }
 
     if (pos + 2 > bytes.length) {
@@ -284,28 +291,161 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
     const segEnd = pos + segLen;
     const segPayload = bytes.subarray(pos + 2, segEnd);
 
-    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
-    const isSof =
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf);
-    if (isSof) {
-      if (segPayload.length < 5) {
+    // SOS (Start of Scan): validate header, scan entropy-coded data through stuffed 0xFF00 &
+    // RST0..RST7 markers until the next real JPEG marker (supports progressive/multi-scan JPEGs).
+    if (marker === 0xda) {
+      if (!seenSof) {
+        return { ok: false, message: 'JPEG SOS appeared before SOF frame header.' };
+      }
+      scanCount += 1;
+      if (scanCount > MAX_JPEG_SCANS) {
+        return { ok: false, message: 'JPEG exceeds maximum scan limit.' };
+      }
+      if (segPayload.length < 6) {
+        return { ok: false, message: 'Truncated JPEG SOS header.' };
+      }
+      const scanComponents = segPayload[0];
+      if (
+        scanComponents < 1 ||
+        scanComponents > 4 ||
+        segPayload.length !== 4 + scanComponents * 2
+      ) {
+        return { ok: false, message: 'Malformed JPEG SOS header length.' };
+      }
+
+      let scanPos = segEnd;
+      let nextMarkerPos = -1;
+      while (scanPos < bytes.length) {
+        if (bytes[scanPos] !== 0xff) {
+          scanPos += 1;
+          continue;
+        }
+        const candidateStart = scanPos;
+        if (scanPos + 1 >= bytes.length) {
+          return { ok: false, message: 'Truncated JPEG scan data before EOI.' };
+        }
+        // Single 0xFF 0x00 is a byte-stuffed literal 0xFF inside entropy-coded scan data
+        if (bytes[scanPos + 1] === 0x00) {
+          scanPos += 2;
+          continue;
+        }
+        let mPos = scanPos + 1;
+        while (mPos < bytes.length && bytes[mPos] === 0xff) {
+          mPos += 1;
+        }
+        if (mPos >= bytes.length) {
+          return { ok: false, message: 'Truncated JPEG scan data before EOI.' };
+        }
+        const scanMarker = bytes[mPos];
+        if (scanMarker === 0x00) {
+          return { ok: false, message: 'Malformed byte-stuffing sequence in JPEG scan data.' };
+        }
+        // RST0..RST7 restart markers are valid inside entropy-coded scan data
+        if (scanMarker >= 0xd0 && scanMarker <= 0xd7) {
+          scanPos = mPos + 1;
+          continue;
+        }
+        nextMarkerPos = candidateStart;
+        break;
+      }
+
+      if (nextMarkerPos < 0) {
+        return { ok: false, message: 'Truncated JPEG missing EOI marker.' };
+      }
+
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, nextMarkerPos));
+      pos = nextMarkerPos;
+      continue;
+    }
+
+    // Supported coding processes: Baseline DCT (SOF0), Extended Sequential DCT (SOF1), Progressive DCT (SOF2).
+    // Unsupported exotic variants (lossless SOF3, arithmetic/differential/hierarchical SOF5..SOF15) fail closed.
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (seenSof) {
+        return { ok: false, message: 'Multiple JPEG SOF frames are not supported.' };
+      }
+      if (scanCount > 0) {
+        return { ok: false, message: 'Unexpected JPEG SOF frame after scan data.' };
+      }
+      if (segPayload.length < 9) {
         return { ok: false, message: 'Truncated JPEG SOF frame.' };
+      }
+      const precision = segPayload[0];
+      if (precision !== 8 && precision !== 12) {
+        return { ok: false, message: 'Unsupported JPEG sample precision.' };
+      }
+      const componentCount = segPayload[5];
+      if (
+        componentCount < 1 ||
+        componentCount > 4 ||
+        segPayload.length !== 6 + componentCount * 3
+      ) {
+        return { ok: false, message: 'Malformed JPEG SOF frame length.' };
       }
       height = readUint16BE(segPayload, 1);
       width = readUint16BE(segPayload, 3);
+      if (width <= 0 || height <= 0) {
+        return { ok: false, message: 'JPEG image missing valid frame dimensions.' };
+      }
+      seenSof = true;
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
+    }
+
+    // Required structural coding tables (valid both before and between progressive scans):
+    // DHT (0xC4), DQT (0xDB), DRI (0xDD).
+    if (marker === 0xc4 || marker === 0xdb || marker === 0xdd) {
+      if (marker === 0xdd && segPayload.length !== 2) {
+        return { ok: false, message: 'Malformed JPEG DRI segment length.' };
+      }
+      seenNonApp0Segment = true;
+      kept.push(bytes.subarray(segStart, segEnd));
+      pos = segEnd;
+      continue;
+    }
+
+    // APP0 (0xE0): retain at most one leading thumbnail-free JFIF\0 header; strip JFIF RGB
+    // thumbnails, JFXX\0 extension thumbnails, duplicate APP0s, and non-JFIF APP0 payloads.
+    if (marker === 0xe0) {
+      if (
+        !seenJfifApp0 &&
+        !seenNonApp0Segment &&
+        segPayload.length >= 14 &&
+        asciiAt(segPayload, 0, 5) === 'JFIF\0'
+      ) {
+        seenJfifApp0 = true;
+        const xThumb = segPayload[12];
+        const yThumb = segPayload[13];
+        if (xThumb === 0 && yThumb === 0 && segPayload.length === 14) {
+          kept.push(bytes.subarray(segStart, segEnd));
+        } else {
+          // Rewrite as clean 18-byte raw (length=16) thumbnail-free JFIF APP0 preserving version/units/density
+          const cleanJfif = new Uint8Array(18);
+          cleanJfif[0] = 0xff;
+          cleanJfif[1] = 0xe0;
+          cleanJfif[2] = 0x00;
+          cleanJfif[3] = 0x10; // segment length = 16 (2 length bytes + 14 JFIF payload bytes)
+          cleanJfif.set(segPayload.subarray(0, 12), 4);
+          cleanJfif[16] = 0x00; // Xthumbnail = 0
+          cleanJfif[17] = 0x00; // Ythumbnail = 0
+          kept.push(cleanJfif);
+          metadataRemoved = true;
+        }
+        orientationInsertIndex = kept.length;
+      } else {
+        metadataRemoved = true;
+      }
+      pos = segEnd;
+      continue;
     }
 
     // Strip EXIF/XMP (APP1), IPTC (APP13), Comments (COM), and non-JFIF APPn metadata (APP2..APP15)
-    const isMetadataMarker =
-      marker === 0xe1 ||
-      marker === 0xfe ||
-      (marker >= 0xe2 && marker <= 0xef);
-
-    if (isMetadataMarker) {
-      if (marker === 0xe1 && !parsedPrimaryExif) {
+    // across both pre-scan and inter-scan segments.
+    if (marker === 0xe1 || marker === 0xfe || (marker >= 0xe2 && marker <= 0xef)) {
+      if (marker === 0xe1 && !parsedPrimaryExif && scanCount === 0) {
         const parsedOrientation = parseExifOrientation(segPayload);
         if (parsedOrientation !== null) {
           orientation = parsedOrientation;
@@ -313,21 +453,20 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
         }
       }
       metadataRemoved = true;
-    } else {
-      kept.push(bytes.subarray(segStart, segEnd));
-      if (marker === 0xe0 && !seenNonApp0Segment) {
-        // Keep JFIF APP0 immediately after SOI; insert minimal Orientation APP1 right after APP0
-        orientationInsertIndex = kept.length;
-      } else {
-        seenNonApp0Segment = true;
-      }
+      pos = segEnd;
+      continue;
     }
 
-    pos = segEnd;
+    // Any other marker (unsupported SOF variants, DAC, DNL, DHP, EXP, reserved JPGn/0x02..0xBF/0xF0..0xFD)
+    // fails closed rather than smuggling unknown segments through.
+    return {
+      ok: false,
+      message: `Unsupported or malformed JPEG marker (0x${marker.toString(16).padStart(2, '0')}).`,
+    };
   }
 
-  if (!reachedSos || width <= 0 || height <= 0) {
-    return { ok: false, message: 'JPEG image missing valid frame dimensions or scan data.' };
+  if (!seenSof || scanCount === 0 || !reachedEoi || width <= 0 || height <= 0) {
+    return { ok: false, message: 'JPEG image missing valid frame dimensions, scan data, or EOI marker.' };
   }
 
   // Re-emit a minimal Orientation-only EXIF APP1 segment for orientations 2..8 so

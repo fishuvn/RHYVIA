@@ -121,6 +121,14 @@ export async function POST(request: Request) {
     const durationMs = Date.now() - startedAt;
     if (caught instanceof MediaProviderError) {
       const httpStatus = caught.httpStatus ?? 503;
+      const safeErrorMessage =
+        caught.code === 'UNCONFIGURED'
+          ? 'Outbox worker dependency is unconfigured or awaiting migration.'
+          : caught.code === 'AUTH_ERROR'
+            ? 'Outbox worker database authorization failed.'
+            : caught.code === 'UNKNOWN_BUCKET'
+              ? 'Outbox worker bucket scope was rejected.'
+              : 'Outbox drain failed due to a storage or database error.';
       console.error(
         JSON.stringify({
           event: 'media_outbox_drain_error',
@@ -134,7 +142,7 @@ export async function POST(request: Request) {
         })
       );
       return NextResponse.json(
-        { code: caught.code, error: caught.message, retryable: caught.retryable },
+        { code: caught.code, error: safeErrorMessage, retryable: caught.retryable },
         { status: httpStatus, headers: NO_STORE_HEADERS }
       );
     }

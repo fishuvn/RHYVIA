@@ -138,12 +138,12 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     rec.status = 'processing';
     return true;
   }
-  async markReady(): Promise<MediaObjectRecord> {
+  async markReady(): Promise<MediaObjectRecord | null> {
     throw new Error('not used');
   }
   async markFailed(mediaId: string, failureCode: string): Promise<void> {
     const rec = this.records.get(mediaId);
-    if (rec) {
+    if (rec && rec.status === 'processing') {
       rec.status = 'failed';
       rec.failureCode = failureCode;
     }
@@ -166,12 +166,18 @@ class SharedInMemoryMediaRepository implements MediaRepository {
     objectKey: string;
     reason: MediaDeletionOutboxRecord['reason'];
     lastErrorCode?: string | null;
+    forceEnqueueIfDeleted?: boolean;
   }): Promise<void> {
     this.enqueueCalls.push(input.mediaId);
     const rec = this.records.get(input.mediaId);
     if (rec) {
-      rec.status = 'pending_delete';
-      rec.deletionStatus = 'queued';
+      if (rec.deletionStatus === 'deleted' && !input.forceEnqueueIfDeleted) {
+        return;
+      }
+      if (rec.deletionStatus !== 'deleted') {
+        rec.status = 'pending_delete';
+        rec.deletionStatus = 'queued';
+      }
     }
     const id = `job-${this.outbox.size + 1}`;
     this.outbox.set(id, {

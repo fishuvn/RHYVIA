@@ -16,55 +16,70 @@ const authorizeSchema = z.object({
   entityId: z.string().uuid().nullable().optional(),
 });
 
+const ERROR_HEADERS = {
+  'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL,
+  Vary: 'Authorization, Cookie',
+};
+
 export async function POST(request: Request) {
-  const actor = await resolveMediaApiActor(request);
-  if (!actor) {
-    return NextResponse.json(
-      { code: 'UNAUTHENTICATED', error: 'Sign in to upload media.', retryable: false },
-      { status: 401, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
-    );
-  }
-
-  const configured = createConfiguredMediaService();
-  if (!configured.ok) {
-    return NextResponse.json(
-      { code: configured.code, error: configured.message, retryable: false },
-      { status: 503, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
-    );
-  }
-
-  let body: unknown;
   try {
-    body = await request.json();
+    const actor = await resolveMediaApiActor(request);
+    if (!actor) {
+      return NextResponse.json(
+        { code: 'UNAUTHENTICATED', error: 'Sign in to upload media.', retryable: false },
+        { status: 401, headers: ERROR_HEADERS }
+      );
+    }
+
+    const configured = createConfiguredMediaService();
+    if (!configured.ok) {
+      return NextResponse.json(
+        { code: configured.code, error: configured.message, retryable: false },
+        { status: 503, headers: ERROR_HEADERS }
+      );
+    }
+
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { code: 'VALIDATION_ERROR', error: 'Invalid JSON request body.', retryable: false },
+        { status: 400, headers: ERROR_HEADERS }
+      );
+    }
+
+    const parsed = authorizeSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          code: 'VALIDATION_ERROR',
+          error: 'Unsupported media MIME type or byte size exceeds policy limit.',
+          retryable: false,
+        },
+        { status: 400, headers: ERROR_HEADERS }
+      );
+    }
+
+    const result = await configured.service.authorizeUpload(actor, parsed.data);
+    if (!result.ok) {
+      return NextResponse.json(result.error, {
+        status: result.httpStatus,
+        headers: ERROR_HEADERS,
+      });
+    }
+
+    return NextResponse.json(result.data, {
+      status: result.httpStatus,
+      headers: {
+        'Cache-Control': result.cacheControl ?? PRIVATE_MEDIA_CACHE_CONTROL,
+        Vary: 'Authorization, Cookie',
+      },
+    });
   } catch {
     return NextResponse.json(
-      { code: 'VALIDATION_ERROR', error: 'Invalid JSON request body.', retryable: false },
-      { status: 400, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
+      { code: 'INTERNAL_ERROR', error: 'Could not process media upload authorization.', retryable: true },
+      { status: 500, headers: ERROR_HEADERS }
     );
   }
-
-  const parsed = authorizeSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      {
-        code: 'VALIDATION_ERROR',
-        error: 'Unsupported media MIME type or byte size exceeds policy limit.',
-        retryable: false,
-      },
-      { status: 400, headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL } }
-    );
-  }
-
-  const result = await configured.service.authorizeUpload(actor, parsed.data);
-  if (!result.ok) {
-    return NextResponse.json(result.error, {
-      status: result.httpStatus,
-      headers: { 'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL },
-    });
-  }
-
-  return NextResponse.json(result.data, {
-    status: result.httpStatus,
-    headers: { 'Cache-Control': result.cacheControl ?? PRIVATE_MEDIA_CACHE_CONTROL },
-  });
 }

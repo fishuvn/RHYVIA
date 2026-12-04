@@ -193,6 +193,17 @@ function toRepositoryError(
       httpStatus: 503,
     });
   }
+  if (
+    error.code === '23503' ||
+    error.code === '23514' ||
+    error.code === '22P02' ||
+    error.code === 'P0001'
+  ) {
+    return new MediaProviderError('INVALID_INPUT', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 400,
+    });
+  }
   return new MediaProviderError('PROVIDER_ERROR', `${context}: ${detail}`, {
     retryable: true,
     httpStatus: 503,
@@ -339,7 +350,7 @@ export class SupabaseMediaRepository implements MediaRepository {
     exifStripped: boolean;
     variants: MediaVariantMap;
     finalizedAt: string;
-  }): Promise<MediaObjectRecord> {
+  }): Promise<MediaObjectRecord | null> {
     const { data, error } = await this.admin
       .from('media_objects')
       .update({
@@ -356,16 +367,15 @@ export class SupabaseMediaRepository implements MediaRepository {
         failure_code: null,
       })
       .eq('id', input.mediaId)
+      .eq('status', 'processing')
+      .eq('deletion_status', 'active')
       .select('*')
-      .single<MediaObjectRow>();
+      .maybeSingle<MediaObjectRow>();
 
-    if (error || !data) {
-      throw toRepositoryError(
-        'Failed to mark media ready',
-        error ?? { message: 'missing returned row' }
-      );
+    if (error) {
+      throw toRepositoryError('Failed to mark media ready', error);
     }
-    return mapMediaRow(data);
+    return data ? mapMediaRow(data) : null;
   }
 
   async markFailed(mediaId: string, failureCode: string): Promise<void> {
@@ -439,14 +449,21 @@ export class SupabaseMediaRepository implements MediaRepository {
     objectKey: string;
     reason: MediaDeletionReason;
     lastErrorCode?: string | null;
+    forceEnqueueIfDeleted?: boolean;
   }): Promise<void> {
-    const { error: updateError } = await this.admin
+    const { data: updatedRows, error: updateError } = await this.admin
       .from('media_objects')
       .update({ status: 'pending_delete', deletion_status: 'queued' })
       .eq('id', input.mediaId)
-      .neq('deletion_status', 'deleted');
+      .neq('deletion_status', 'deleted')
+      .select('id');
     if (updateError) {
       throw toRepositoryError('Failed to queue media for deletion', updateError);
+    }
+
+    if (!input.forceEnqueueIfDeleted && (!Array.isArray(updatedRows) || updatedRows.length === 0)) {
+      // Record is already deleted (e.g. concurrent outbox completion); avoid redundant outbox row.
+      return;
     }
 
     const { error: insertError } = await this.admin.from('media_deletion_outbox').insert({
@@ -631,19 +648,88 @@ export class SupabaseMediaRepository implements MediaRepository {
     photoType?: 'cabinet' | 'atmosphere' | 'entrance' | 'other';
     cabinetId?: string | null;
   }): Promise<void> {
+    // Re-verify the media record is still ready & active immediately before attaching
+    // so a concurrent deletion cannot leave a dangling entity reference.
+    const latestMedia = await this.findById(input.record.id);
+    if (!latestMedia || latestMedia.status !== 'ready' || latestMedia.deletionStatus !== 'active') {
+      throw new MediaProviderError(
+        'CONFLICT',
+        'Media object is no longer active and cannot be attached.',
+        { retryable: false, httpStatus: 409 }
+      );
+    }
+
     if (input.record.purpose === 'avatar') {
+      const { data: profile, error: profileError } = await this.admin
+        .from('profiles')
+        .select('avatar_media_id')
+        .eq('id', input.actorId)
+        .maybeSingle<{ avatar_media_id: string | null }>();
+      if (profileError) {
+        throw toRepositoryError('Failed to inspect current profile avatar', profileError);
+      }
+      if (!profile) {
+        throw new MediaProviderError('NOT_FOUND', 'Profile not found for avatar attachment.', {
+          retryable: false,
+          httpStatus: 404,
+        });
+      }
+
+      const currentAvatarId = profile.avatar_media_id;
+      if (currentAvatarId === input.record.id) {
+        // Already attached — idempotent no-op.
+        return;
+      }
+
+      if (currentAvatarId) {
+        const currentAvatar = await this.findById(currentAvatarId);
+        if (
+          currentAvatar &&
+          currentAvatar.status === 'ready' &&
+          currentAvatar.deletionStatus === 'active'
+        ) {
+          const currentTime = Date.parse(currentAvatar.finalizedAt ?? currentAvatar.createdAt);
+          const candidateTime = Date.parse(latestMedia.finalizedAt ?? latestMedia.createdAt);
+          if (
+            Number.isFinite(currentTime) &&
+            Number.isFinite(candidateTime) &&
+            currentTime > candidateTime
+          ) {
+            // Stale retry — do not overwrite a newer active avatar.
+            return;
+          }
+        }
+      }
+
       const displayUrl = input.record.variants.thumb ?? input.canonicalUrl;
-      const { error } = await this.admin
+      const updateQuery = this.admin
         .from('profiles')
         .update({
           avatar_media_id: input.record.id,
           avatar_url: displayUrl,
         })
         .eq('id', input.actorId);
+      const { error } = currentAvatarId
+        ? await updateQuery.eq('avatar_media_id', currentAvatarId)
+        : await updateQuery.is('avatar_media_id', null);
       if (error) {
         throw toRepositoryError('Failed to attach avatar media to profile', error);
       }
     } else if (input.record.purpose === 'venue_photo' && input.record.entityId && input.photoType) {
+      const { data: existingPhoto, error: lookupError } = await this.admin
+        .from('venue_photos')
+        .select('id')
+        .eq('media_id', input.record.id)
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+      if (lookupError) {
+        throw toRepositoryError('Failed to check existing venue photo attachment', lookupError);
+      }
+      if (existingPhoto) {
+        // Already attached — avoid creating duplicate venue_photos rows on retry/replay.
+        return;
+      }
+
       const { error } = await this.admin.from('venue_photos').insert({
         venue_id: input.record.entityId,
         cabinet_id: input.cabinetId ?? null,
@@ -654,7 +740,7 @@ export class SupabaseMediaRepository implements MediaRepository {
         photo_type: input.photoType,
         is_cover: false,
       });
-      if (error) {
+      if (error && error.code !== '23505') {
         throw toRepositoryError('Failed to attach venue photo media', error);
       }
     }
