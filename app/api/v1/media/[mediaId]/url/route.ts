@@ -20,7 +20,14 @@ export async function GET(
     const configured = createConfiguredMediaService();
     if (!configured.ok) {
       return NextResponse.json(
-        { code: configured.code, error: configured.message, retryable: false },
+        {
+          code: configured.code,
+          error:
+            configured.code === 'PRODUCTION_BUCKET_COLLISION'
+              ? 'Media storage environment configuration is blocked.'
+              : 'Media storage service is temporarily unavailable.',
+          retryable: false,
+        },
         { status: 503, headers: ERROR_HEADERS }
       );
     }

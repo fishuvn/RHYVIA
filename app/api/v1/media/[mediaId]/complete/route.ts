@@ -17,10 +17,57 @@ const completeBodySchema = z
   })
   .optional();
 
+const MAX_COMPLETE_BODY_BYTES = 16_384;
+
 const ERROR_HEADERS = {
   'Cache-Control': PRIVATE_MEDIA_CACHE_CONTROL,
   Vary: 'Authorization, Cookie',
 };
+
+async function readBoundedTextBody(
+  request: Request,
+  maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false; tooLarge: boolean }> {
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, tooLarge: true };
+    }
+  }
+  if (!request.body) {
+    return { ok: true, text: '' };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Best-effort stream cancel
+        }
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, tooLarge: false };
+  }
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder('utf-8').decode(combined) };
+}
 
 export async function POST(
   request: Request,
@@ -38,18 +85,38 @@ export async function POST(
     const configured = createConfiguredMediaService();
     if (!configured.ok) {
       return NextResponse.json(
-        { code: configured.code, error: configured.message, retryable: false },
+        {
+          code: configured.code,
+          error:
+            configured.code === 'PRODUCTION_BUCKET_COLLISION'
+              ? 'Media storage environment configuration is blocked.'
+              : 'Media storage service is temporarily unavailable.',
+          retryable: false,
+        },
         { status: 503, headers: ERROR_HEADERS }
       );
     }
 
     const { mediaId } = await context.params;
     let parsedOptions: z.infer<typeof completeBodySchema>;
-    const contentLength = request.headers.get('content-length');
-    if (contentLength && contentLength !== '0') {
+    const bodyRead = await readBoundedTextBody(request, MAX_COMPLETE_BODY_BYTES);
+    if (!bodyRead.ok) {
+      return NextResponse.json(
+        {
+          code: 'VALIDATION_ERROR',
+          error: bodyRead.tooLarge
+            ? 'Completion payload exceeds maximum allowed size.'
+            : 'Invalid JSON request body.',
+          retryable: false,
+        },
+        { status: bodyRead.tooLarge ? 413 : 400, headers: ERROR_HEADERS }
+      );
+    }
+    const rawText = bodyRead.text;
+    if (rawText.trim().length > 0) {
       let raw: unknown;
       try {
-        raw = await request.json();
+        raw = JSON.parse(rawText);
       } catch {
         return NextResponse.json(
           { code: 'VALIDATION_ERROR', error: 'Invalid JSON request body.', retryable: false },

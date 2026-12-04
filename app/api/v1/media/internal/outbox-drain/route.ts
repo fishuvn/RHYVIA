@@ -36,32 +36,52 @@ export async function GET() {
  */
 export async function POST(request: Request) {
   const startedAt = Date.now();
-  const auth = verifyOutboxWorkerRequest(request);
-  if (!auth.ok) {
-    return NextResponse.json(
-      { code: auth.code, error: auth.error, retryable: false },
-      { status: auth.status, headers: NO_STORE_HEADERS }
-    );
-  }
-
-  const envGuard = verifyOutboxWorkerEnvironment();
-  if (!envGuard.ok) {
-    return NextResponse.json(
-      { code: envGuard.code, error: envGuard.error, retryable: false },
-      { status: envGuard.status, headers: NO_STORE_HEADERS }
-    );
-  }
-
-  const configured = createConfiguredMediaService();
-  if (!configured.ok) {
-    return NextResponse.json(
-      { code: configured.code, error: configured.message, retryable: false },
-      { status: 503, headers: NO_STORE_HEADERS }
-    );
-  }
-
-  const options = parseOutboxDrainOptions(request);
+  let appEnv = 'unknown';
+  let requestId = 'unknown';
+  let authMode = 'unknown';
   try {
+    const auth = verifyOutboxWorkerRequest(request);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { code: auth.code, error: auth.error, retryable: false },
+        { status: auth.status, headers: NO_STORE_HEADERS }
+      );
+    }
+    requestId = auth.requestId;
+    authMode = auth.authMode;
+
+    const envGuard = verifyOutboxWorkerEnvironment();
+    if (!envGuard.ok) {
+      return NextResponse.json(
+        {
+          code: envGuard.code,
+          error:
+            envGuard.code === 'PRODUCTION_BUCKET_COLLISION'
+              ? 'Outbox worker bucket configuration is blocked.'
+              : 'Outbox drain worker is disabled in this environment.',
+          retryable: false,
+        },
+        { status: envGuard.status, headers: NO_STORE_HEADERS }
+      );
+    }
+    appEnv = envGuard.appEnv;
+
+    const configured = createConfiguredMediaService();
+    if (!configured.ok) {
+      return NextResponse.json(
+        {
+          code: configured.code,
+          error:
+            configured.code === 'PRODUCTION_BUCKET_COLLISION'
+              ? 'Outbox worker bucket configuration is blocked.'
+              : 'Outbox worker media service is unconfigured.',
+          retryable: false,
+        },
+        { status: 503, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const options = parseOutboxDrainOptions(request);
     const swept = await configured.service.sweepExpiredPendingUploads(options.sweepLimit);
     const elapsedAfterSweep = Date.now() - startedAt;
     const budgetExhausted = elapsedAfterSweep >= options.maxDurationMs;
@@ -80,9 +100,9 @@ export async function POST(request: Request) {
     // Structured, PII-free, secret-free operational telemetry
     const telemetry = {
       event: 'media_outbox_drain',
-      appEnv: envGuard.appEnv,
-      requestId: auth.requestId,
-      authMode: auth.authMode,
+      appEnv,
+      requestId,
+      authMode,
       durationMs,
       swept: swept.swept,
       claimed: drained.claimed,
@@ -97,9 +117,9 @@ export async function POST(request: Request) {
       console.error(
         JSON.stringify({
           event: 'media_outbox_drain_completion_errors',
-          appEnv: envGuard.appEnv,
-          requestId: auth.requestId,
-          authMode: auth.authMode,
+          appEnv,
+          requestId,
+          authMode,
           durationMs,
           completionErrors,
         })
@@ -109,7 +129,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         ok: true,
-        requestId: auth.requestId,
+        requestId,
         durationMs,
         budgetExhausted,
         swept: swept.swept,
@@ -132,9 +152,9 @@ export async function POST(request: Request) {
       console.error(
         JSON.stringify({
           event: 'media_outbox_drain_error',
-          appEnv: envGuard.appEnv,
-          requestId: auth.requestId,
-          authMode: auth.authMode,
+          appEnv,
+          requestId,
+          authMode,
           durationMs,
           code: caught.code,
           httpStatus,
@@ -149,9 +169,9 @@ export async function POST(request: Request) {
     console.error(
       JSON.stringify({
         event: 'media_outbox_drain_error',
-        appEnv: envGuard.appEnv,
-        requestId: auth.requestId,
-        authMode: auth.authMode,
+        appEnv,
+        requestId,
+        authMode,
         durationMs,
         code: 'INTERNAL_ERROR',
         httpStatus: 500,

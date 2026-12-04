@@ -204,6 +204,16 @@ export function buildMinimalOrientationExifSegment(orientation: number): Uint8Ar
   ]);
 }
 
+/**
+ * Full-stream ITU-T T.81 JPEG validator and metadata stripper.
+ *
+ * Deliberate privacy tradeoff: APP2 ICC color profiles are stripped because ICC profile
+ * descriptions/tags can carry arbitrary user/device strings; wide-gamut (e.g. Display P3)
+ * photos therefore render as sRGB (color-profile fidelity is NOT claimed where ICC is stripped).
+ * By contrast, at most one strictly validated 12-byte Adobe APP14 color-transform marker
+ * ("Adobe" + 7 numeric bytes, zero text/PII) is preserved so 4-component CMYK/YCCK and
+ * 3-component Adobe RGB JPEGs retain accurate channel-decoding semantics.
+ */
 function inspectAndStripJpeg(bytes: Uint8Array): {
   ok: true;
   width: number;
@@ -225,6 +235,9 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
   let seenNonApp0Segment = false;
   let seenJfifApp0 = false;
   let seenSof = false;
+  let sofComponentCount = 0;
+  let adobeApp14Payload: Uint8Array | null = null;
+  let adobeColorTransform: number | null = null;
   let pos = 2;
   let width = 0;
   let height = 0;
@@ -388,6 +401,7 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
       if (width <= 0 || height <= 0) {
         return { ok: false, message: 'JPEG image missing valid frame dimensions.' };
       }
+      sofComponentCount = componentCount;
       seenSof = true;
       seenNonApp0Segment = true;
       kept.push(bytes.subarray(segStart, segEnd));
@@ -442,8 +456,49 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
       continue;
     }
 
-    // Strip EXIF/XMP (APP1), IPTC (APP13), Comments (COM), and non-JFIF APPn metadata (APP2..APP15)
-    // across both pre-scan and inter-scan segments.
+    // APP14 (0xEE): preserve at most one strictly validated 12-byte Adobe color-transform marker
+    // ("Adobe" + version + flags0 + flags1 + transform in {0,1,2}) so CMYK/YCCK and Adobe RGB
+    // JPEGs decode accurately. Reject malformed/inter-scan/conflicting Adobe APP14 markers;
+    // strip non-Adobe APP14 payloads as untrusted metadata.
+    if (marker === 0xee) {
+      const isAdobePrefix = segPayload.length >= 5 && asciiAt(segPayload, 0, 5) === 'Adobe';
+      if (isAdobePrefix) {
+        if (scanCount > 0) {
+          return { ok: false, message: 'Unexpected Adobe APP14 marker after scan data.' };
+        }
+        if (segPayload.length !== 12) {
+          return { ok: false, message: 'Malformed Adobe APP14 marker length.' };
+        }
+        const transform = segPayload[11];
+        if (transform > 2) {
+          return { ok: false, message: 'Unsupported Adobe APP14 color transform value.' };
+        }
+        if (adobeApp14Payload) {
+          let identical = adobeApp14Payload.length === segPayload.length;
+          for (let i = 0; identical && i < segPayload.length; i += 1) {
+            if (adobeApp14Payload[i] !== segPayload[i]) identical = false;
+          }
+          if (!identical) {
+            return { ok: false, message: 'Conflicting Adobe APP14 color-transform markers.' };
+          }
+          // Duplicate identical Adobe APP14: drop redundant copy
+          metadataRemoved = true;
+        } else {
+          adobeApp14Payload = segPayload;
+          adobeColorTransform = transform;
+          seenNonApp0Segment = true;
+          kept.push(bytes.subarray(segStart, segEnd));
+        }
+      } else {
+        metadataRemoved = true;
+      }
+      pos = segEnd;
+      continue;
+    }
+
+    // Strip EXIF/XMP (APP1), ICC profiles (APP2), IPTC (APP13), Comments (COM), and remaining
+    // non-essential APPn metadata (APP2..APP15 except validated Adobe APP14 above) across both
+    // pre-scan and inter-scan segments.
     if (marker === 0xe1 || marker === 0xfe || (marker >= 0xe2 && marker <= 0xef)) {
       if (marker === 0xe1 && !parsedPrimaryExif && scanCount === 0) {
         const parsedOrientation = parseExifOrientation(segPayload);
@@ -467,6 +522,22 @@ function inspectAndStripJpeg(bytes: Uint8Array): {
 
   if (!seenSof || scanCount === 0 || !reachedEoi || width <= 0 || height <= 0) {
     return { ok: false, message: 'JPEG image missing valid frame dimensions, scan data, or EOI marker.' };
+  }
+
+  // Validate Adobe APP14 color transform compatibility against SOF component count:
+  // transform 0 = Grayscale (1), RGB (3), or CMYK (4); transform 1 = YCbCr (3); transform 2 = YCCK (4).
+  if (adobeColorTransform !== null) {
+    const validForComponents =
+      (adobeColorTransform === 0 &&
+        (sofComponentCount === 1 || sofComponentCount === 3 || sofComponentCount === 4)) ||
+      (adobeColorTransform === 1 && sofComponentCount === 3) ||
+      (adobeColorTransform === 2 && sofComponentCount === 4);
+    if (!validForComponents) {
+      return {
+        ok: false,
+        message: 'Adobe APP14 color transform conflicts with JPEG component count.',
+      };
+    }
   }
 
   // Re-emit a minimal Orientation-only EXIF APP1 segment for orientations 2..8 so

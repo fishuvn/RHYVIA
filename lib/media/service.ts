@@ -77,7 +77,11 @@ export interface MediaRepository {
     finalizedAt: string;
   }): Promise<MediaObjectRecord | null>;
   markFailed(mediaId: string, failureCode: string): Promise<void>;
-  markDeleted(mediaId: string, deletedAt: string): Promise<void>;
+  markDeleted(
+    mediaId: string,
+    deletedAt: string,
+    allowedCurrentStatuses?: readonly MediaObjectRecord['status'][]
+  ): Promise<boolean>;
   detachMediaFromEntities(record: MediaObjectRecord): Promise<void>;
   markPendingDeleteAndEnqueue(input: {
     mediaId: string;
@@ -173,7 +177,7 @@ function mapRepositoryError(
       return err(400, 'VALIDATION_ERROR', fallbackMessage, false);
     }
     if (caught.code === 'CONFLICT') {
-      return err(409, 'CONFLICT', fallbackMessage, false);
+      return err(409, 'CONFLICT', fallbackMessage, caught.retryable);
     }
     if (caught.code === 'NOT_FOUND') {
       return err(404, 'NOT_FOUND', fallbackMessage, false);
@@ -643,7 +647,14 @@ export class MediaService {
           });
         } catch (caught) {
           if (caught instanceof MediaProviderError && caught.code === 'CONFLICT') {
-            return err(409, 'CONFLICT', 'Media object was deleted and cannot be attached.', false);
+            return err(
+              409,
+              'CONFLICT',
+              caught.retryable
+                ? 'Target record changed concurrently while attaching media. Please retry.'
+                : 'Media object was deleted or superseded and cannot be attached.',
+              caught.retryable
+            );
           }
           if (caught instanceof MediaProviderError && caught.code === 'INVALID_INPUT') {
             return err(
@@ -860,7 +871,14 @@ export class MediaService {
           });
         } catch (caught) {
           if (caught instanceof MediaProviderError && caught.code === 'CONFLICT') {
-            return err(409, 'CONFLICT', 'Media object was deleted and cannot be attached.', false);
+            return err(
+              409,
+              'CONFLICT',
+              caught.retryable
+                ? 'Target record changed concurrently while attaching media. Please retry.'
+                : 'Media object was deleted or superseded and cannot be attached.',
+              caught.retryable
+            );
           }
           if (caught instanceof MediaProviderError && caught.code === 'INVALID_INPUT') {
             return err(
@@ -1101,11 +1119,11 @@ export class MediaService {
 
     const reason: MediaDeletionReason = reasonOverride ?? (isOwner ? 'user_delete' : 'mod_delete');
 
-    // If an upload is actively in 'processing', transition it immediately to 'pending_delete'
-    // + enqueue durable outbox cleanup rather than claiming 200 deleted while an in-flight
-    // completeUpload could still be writing to storage. Conditional markReady will reject
-    // the in-flight completion with 409 CONFLICT.
-    if (record.status === 'processing') {
+    // If an upload is still 'pending_upload' or actively 'processing', transition it
+    // durably to 'pending_delete' + enqueue outbox cleanup BEFORE any storage deletion.
+    // This prevents a concurrent completeUpload from racing markProcessing -> putObject ->
+    // markReady after deleteObject and leaving an orphaned R2 object.
+    if (record.status === 'pending_upload' || record.status === 'processing') {
       try {
         await this.repo.markPendingDeleteAndEnqueue({
           mediaId: record.id,
@@ -1113,13 +1131,14 @@ export class MediaService {
           bucket: record.bucket,
           objectKey: record.objectKey,
           reason,
-          lastErrorCode: 'DELETE_DURING_PROCESSING',
+          lastErrorCode:
+            record.status === 'processing' ? 'DELETE_DURING_PROCESSING' : 'DELETE_PENDING_UPLOAD',
         });
         await this.repo.detachMediaFromEntities(record);
       } catch (caught) {
         return mapRepositoryError(
           caught,
-          'Could not queue media deletion while upload is finalizing. Please retry.'
+          'Could not queue media deletion while upload is pending or finalizing. Please retry.'
         );
       }
       return {
@@ -1152,17 +1171,78 @@ export class MediaService {
       storageErrorCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
     }
 
-    // 2A. Storage delete confirmed: mark media_objects deleted BEFORE detaching entity
+    // 2A. Storage delete confirmed: conditionally mark media_objects deleted (guarding against
+    //     overwriting a concurrent pending_upload/processing transition) BEFORE detaching entity
     //     references so database deletion triggers observe deletion_status = 'deleted'
     //     and do not enqueue a redundant outbox job.
     if (storageDeleted) {
+      let marked = false;
       try {
-        await this.repo.markDeleted(record.id, this.now().toISOString());
-        await this.repo.detachMediaFromEntities(record);
+        marked = await this.repo.markDeleted(record.id, this.now().toISOString(), [
+          'ready',
+          'failed',
+          'pending_delete',
+          'deleted',
+        ]);
       } catch (caught) {
         return mapRepositoryError(
           caught,
           'Media object was removed from storage, but finalizing database cleanup failed. Retry deletion to complete cleanup.'
+        );
+      }
+      if (!marked) {
+        // State changed concurrently (e.g. pending_upload/processing); fall back to durable outbox
+        // rather than reporting 200 deleted over an unconfirmed state transition.
+        try {
+          await this.repo.markPendingDeleteAndEnqueue({
+            mediaId: record.id,
+            provider: record.provider,
+            bucket: record.bucket,
+            objectKey: record.objectKey,
+            reason,
+            lastErrorCode: 'MARK_DELETED_STATE_CONFLICT',
+            forceEnqueueIfDeleted: true,
+          });
+          await this.repo.detachMediaFromEntities(record);
+        } catch (caught) {
+          return mapRepositoryError(
+            caught,
+            'Media deletion encountered a concurrent state change and cleanup could not be queued. Please retry.'
+          );
+        }
+        return {
+          ok: true,
+          httpStatus: 202,
+          cacheControl: PRIVATE_MEDIA_CACHE_CONTROL,
+          data: {
+            mediaId: record.id,
+            deletionStatus: 'queued',
+            retryable: true,
+            idempotentReplay: false,
+          },
+        };
+      }
+      try {
+        await this.repo.detachMediaFromEntities(record);
+      } catch (caught) {
+        // Enqueue durable best-effort cleanup so outbox-drain removes lingering entity refs even
+        // if the client never retries DELETE. Still NEVER return 200 deleted on detach failure.
+        try {
+          await this.repo.markPendingDeleteAndEnqueue({
+            mediaId: record.id,
+            provider: record.provider,
+            bucket: record.bucket,
+            objectKey: record.objectKey,
+            reason,
+            lastErrorCode: 'ENTITY_DETACH_FAILED',
+            forceEnqueueIfDeleted: true,
+          });
+        } catch {
+          // Caller still receives structured non-2xx error below; never claims deletion succeeded.
+        }
+        return mapRepositoryError(
+          caught,
+          'Media object was removed from storage, but cleaning up linked entity references failed. Retry deletion to complete cleanup.'
         );
       }
       return {
@@ -1286,10 +1366,12 @@ export class MediaService {
         deleteErrorCode = caught instanceof MediaProviderError ? caught.code : 'DELETE_FAILED';
       }
 
-      // 2. Before marking the outbox job completed, ensure linked entity references are
-      //    detached idempotently (recovers from an initial DELETE that enqueued the job
-      //    but failed during detachMediaFromEntities without a client retry).
-      if (deleteSucceeded && job.mediaObjectId) {
+      // 2. Always attempt idempotent entity-reference detachment whenever mediaObjectId is
+      //    present—even if remote R2 deletion failed—so deleted/moderated media never remains
+      //    visibly linked during prolonged R2 outages or after dead-lettering.
+      let detachSucceeded = true;
+      let detachErrorCode: string | null = null;
+      if (job.mediaObjectId) {
         try {
           const mediaRecord = await this.repo.findById(job.mediaObjectId);
           if (mediaRecord) {
@@ -1302,17 +1384,22 @@ export class MediaService {
           ) {
             throw caught;
           }
-          deleteSucceeded = false;
-          deleteErrorCode = 'ENTITY_DETACH_FAILED';
+          detachSucceeded = false;
+          detachErrorCode = 'ENTITY_DETACH_FAILED';
         }
       }
+
+      const jobSucceeded = deleteSucceeded && detachSucceeded;
+      const finalErrorCode = deleteSucceeded
+        ? detachErrorCode
+        : (deleteErrorCode ?? detachErrorCode);
 
       // 3. Persist job completion independently; transient single-job DB completion
       //    errors do not misreport a succeeded deletion as DELETE_FAILED or abort
       //    remaining claimed jobs in the batch.
-      const persisted = await recordCompletion(job.id, deleteSucceeded, deleteErrorCode);
+      const persisted = await recordCompletion(job.id, jobSucceeded, finalErrorCode);
       if (persisted) {
-        if (deleteSucceeded) completed += 1;
+        if (jobSucceeded) completed += 1;
         else retried += 1;
       }
     }
@@ -1378,8 +1465,12 @@ export class MediaService {
     try {
       const outcome = await recordStorage.deleteObject(record.objectKey);
       if (outcome.deleted) {
-        await this.repo.markDeleted(record.id, this.now().toISOString());
-        return;
+        const marked = await this.repo.markDeleted(record.id, this.now().toISOString(), [
+          'failed',
+          'pending_delete',
+          'deleted',
+        ]);
+        if (marked) return;
       }
       await this.repo.markPendingDeleteAndEnqueue({
         mediaId: record.id,

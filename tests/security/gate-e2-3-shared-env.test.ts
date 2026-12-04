@@ -148,13 +148,24 @@ class SharedInMemoryMediaRepository implements MediaRepository {
       rec.failureCode = failureCode;
     }
   }
-  async markDeleted(mediaId: string, deletedAt: string): Promise<void> {
+  async markDeleted(
+    mediaId: string,
+    deletedAt: string,
+    allowedCurrentStatuses?: readonly MediaObjectRecord['status'][]
+  ): Promise<boolean> {
     const rec = this.records.get(mediaId);
-    if (rec) {
-      rec.status = 'deleted';
-      rec.deletionStatus = 'deleted';
-      rec.deletedAt = deletedAt;
+    if (!rec) return false;
+    if (
+      allowedCurrentStatuses &&
+      allowedCurrentStatuses.length > 0 &&
+      !allowedCurrentStatuses.includes(rec.status)
+    ) {
+      return false;
     }
+    rec.status = 'deleted';
+    rec.deletionStatus = 'deleted';
+    rec.deletedAt = deletedAt;
+    return true;
   }
   async detachMediaFromEntities(record: MediaObjectRecord): Promise<void> {
     this.detachCalls.push(record.id);
@@ -170,6 +181,9 @@ class SharedInMemoryMediaRepository implements MediaRepository {
   }): Promise<void> {
     this.enqueueCalls.push(input.mediaId);
     const rec = this.records.get(input.mediaId);
+    if (!rec && !input.forceEnqueueIfDeleted) {
+      return;
+    }
     if (rec) {
       if (rec.deletionStatus === 'deleted' && !input.forceEnqueueIfDeleted) {
         return;
@@ -177,6 +191,16 @@ class SharedInMemoryMediaRepository implements MediaRepository {
       if (rec.deletionStatus !== 'deleted') {
         rec.status = 'pending_delete';
         rec.deletionStatus = 'queued';
+      }
+    }
+    for (const existing of this.outbox.values()) {
+      if (
+        existing.provider === input.provider &&
+        existing.bucket === input.bucket &&
+        existing.objectKey === input.objectKey &&
+        (existing.status === 'pending' || existing.status === 'processing')
+      ) {
+        return;
       }
     }
     const id = `job-${this.outbox.size + 1}`;

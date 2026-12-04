@@ -468,7 +468,7 @@ describe('Gate E2.1 Shield — Cache-Control (F-C05), Rate Limiting & OAuth Call
           variants: args.variants,
         })),
         markFailed: vi.fn().mockResolvedValue(undefined),
-        markDeleted: vi.fn().mockResolvedValue(undefined),
+        markDeleted: vi.fn().mockResolvedValue(true),
         detachMediaFromEntities: vi.fn().mockResolvedValue(undefined),
         markPendingDeleteAndEnqueue: vi.fn().mockResolvedValue(undefined),
         claimDeletionJobs: vi.fn().mockResolvedValue([]),

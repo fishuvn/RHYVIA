@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { DELETE as deleteMediaRoute } from '@/app/api/v1/media/[mediaId]/route';
+import { POST as completeMediaRoute } from '@/app/api/v1/media/[mediaId]/complete/route';
+import { GET as mediaUrlRoute } from '@/app/api/v1/media/[mediaId]/url/route';
+import { POST as outboxDrainRoute } from '@/app/api/v1/media/internal/outbox-drain/route';
+import { POST as uploadAuthorizationsRoute } from '@/app/api/v1/media/upload-authorizations/route';
 import type { AuthGuardProfile } from '@/lib/errors';
 import { validateCloudflareR2Config } from '@/lib/media/config';
 import {
@@ -176,7 +180,18 @@ class InMemoryMediaRepo implements MediaRepository {
   outbox = new Map<string, MediaDeletionOutboxRecord>();
   quotaOverride: MediaUsageQuotaSnapshot | null = null;
   profiles = new Map<string, { avatar_media_id: string | null; avatar_url: string | null }>();
-  venuePhotos = new Map<string, { id: string; media_id: string | null; media_url: string }>();
+  missingProfiles = new Set<string>();
+  venuePhotos = new Map<
+    string,
+    {
+      id: string;
+      venue_id: string;
+      uploaded_by: string | null;
+      media_id: string | null;
+      media_url: string;
+      client_request_id: string | null;
+    }
+  >();
   problemReports = new Map<
     string,
     { id: string; media_id: string | null; media_url: string | null; media_type: string | null }
@@ -185,7 +200,213 @@ class InMemoryMediaRepo implements MediaRepository {
   failNextDetach: Error | null = null;
   failNextMarkDeleted: Error | null = null;
   failNextFindById: Error | null = null;
-  attachMediaToEntity?: MediaRepository['attachMediaToEntity'];
+  simulateDbTriggers = true;
+  retryBackoffMs = 0;
+  now: () => Date = () => new Date();
+  beforeAttachWrite: ((input: { record: MediaObjectRecord; actorId: string }) => Promise<void>) | null = null;
+  private enqueueFromDbTrigger(rec: MediaObjectRecord, reason: MediaDeletionOutboxRecord['reason']): void {
+    if (rec.deletionStatus === 'deleted') return;
+    rec.status = 'pending_delete';
+    rec.deletionStatus = 'queued';
+    for (const existing of this.outbox.values()) {
+      if (
+        existing.provider === rec.provider &&
+        existing.bucket === rec.bucket &&
+        existing.objectKey === rec.objectKey &&
+        (existing.status === 'pending' || existing.status === 'processing')
+      ) {
+        return;
+      }
+    }
+    const id = `job-${this.outbox.size + 1}`;
+    this.outbox.set(id, {
+      id,
+      mediaObjectId: rec.id,
+      provider: rec.provider,
+      bucket: rec.bucket,
+      objectKey: rec.objectKey,
+      reason,
+      status: 'pending',
+      attempts: 0,
+      maxAttempts: 3,
+      nextAttemptAt: new Date(0).toISOString(),
+      leaseExpiresAt: null,
+      lastErrorCode: null,
+    });
+  }
+
+  attachMediaToEntity?: MediaRepository['attachMediaToEntity'] = async (input) => {
+    const latestMedia = await this.findById(input.record.id);
+    if (!latestMedia || latestMedia.status !== 'ready' || latestMedia.deletionStatus !== 'active') {
+      throw new MediaProviderError(
+        'CONFLICT',
+        'Media object is no longer active and cannot be attached.',
+        { retryable: false, httpStatus: 409 }
+      );
+    }
+
+    const compensateIfDeleted = async () => {
+      const post = await this.findById(input.record.id);
+      if (!post || post.status !== 'ready' || post.deletionStatus !== 'active') {
+        try {
+          await this.detachMediaFromEntities(input.record);
+        } catch (detachErr) {
+          try {
+            await this.markPendingDeleteAndEnqueue({
+              mediaId: input.record.id,
+              provider: input.record.provider,
+              bucket: input.record.bucket,
+              objectKey: input.record.objectKey,
+              reason: 'entity_delete',
+              lastErrorCode: 'ATTACH_RACE_DETACH_FAILED',
+              forceEnqueueIfDeleted: true,
+            });
+          } catch {
+            throw detachErr;
+          }
+          throw detachErr;
+        }
+        throw new MediaProviderError(
+          'CONFLICT',
+          'Media object was deleted during attachment and compensating cleanup removed the reference.',
+          { retryable: false, httpStatus: 409 }
+        );
+      }
+    };
+
+    if (input.record.purpose === 'avatar') {
+      if (this.missingProfiles.has(input.actorId)) {
+        throw new MediaProviderError('NOT_FOUND', 'Profile not found for avatar attachment.', {
+          retryable: false,
+          httpStatus: 404,
+        });
+      }
+      if (!this.profiles.has(input.actorId)) {
+        this.profiles.set(input.actorId, { avatar_media_id: null, avatar_url: null });
+      }
+      const profile = this.profiles.get(input.actorId)!;
+      const currentAvatarId = profile.avatar_media_id;
+      if (currentAvatarId === input.record.id) {
+        await compensateIfDeleted();
+        return;
+      }
+
+      const candidateCreatedMs = Date.parse(latestMedia.createdAt);
+      if (!Number.isFinite(candidateCreatedMs)) {
+        throw new MediaProviderError('CONFLICT', 'Cannot safely verify avatar ordering.', {
+          retryable: false,
+          httpStatus: 409,
+        });
+      }
+      for (const other of this.records.values()) {
+        if (
+          other.ownerId === input.actorId &&
+          other.purpose === 'avatar' &&
+          other.id !== input.record.id &&
+          other.finalizedAt !== null &&
+          ['ready', 'pending_delete', 'deleted'].includes(other.status)
+        ) {
+          const otherMs = Date.parse(other.createdAt);
+          if (Number.isFinite(otherMs) && otherMs >= candidateCreatedMs) {
+            throw new MediaProviderError(
+              'CONFLICT',
+              'A newer or concurrent avatar already superseded this upload.',
+              { retryable: false, httpStatus: 409 }
+            );
+          }
+        }
+      }
+      if (currentAvatarId) {
+        const currentAvatar = await this.findById(currentAvatarId);
+        if (
+          currentAvatar &&
+          currentAvatar.status === 'ready' &&
+          currentAvatar.deletionStatus === 'active'
+        ) {
+          const currentCreatedMs = Date.parse(currentAvatar.createdAt);
+          if (!Number.isFinite(currentCreatedMs) || currentCreatedMs >= candidateCreatedMs) {
+            throw new MediaProviderError(
+              'CONFLICT',
+              'Cannot overwrite an active avatar whose ordering is newer or ambiguous.',
+              { retryable: false, httpStatus: 409 }
+            );
+          }
+        }
+      }
+
+      if (this.beforeAttachWrite) {
+        await this.beforeAttachWrite({ record: input.record, actorId: input.actorId });
+      }
+
+      const liveProfile = this.profiles.get(input.actorId);
+      if (!liveProfile || liveProfile.avatar_media_id !== currentAvatarId) {
+        throw new MediaProviderError(
+          'CONFLICT',
+          'Profile avatar changed concurrently during attachment. Please retry.',
+          { retryable: true, httpStatus: 409 }
+        );
+      }
+      const prevAvatarId = liveProfile.avatar_media_id;
+      liveProfile.avatar_media_id = input.record.id;
+      liveProfile.avatar_url = input.record.variants.thumb ?? input.canonicalUrl;
+
+      // Model trg_profiles_enqueue_avatar_replace
+      if (this.simulateDbTriggers && prevAvatarId && prevAvatarId !== input.record.id) {
+        const prevRec = this.records.get(prevAvatarId);
+        if (prevRec) {
+          this.enqueueFromDbTrigger(prevRec, 'replace');
+        }
+      }
+
+      await compensateIfDeleted();
+    } else if (input.record.purpose === 'venue_photo' && input.record.entityId && input.photoType) {
+      for (const existing of this.venuePhotos.values()) {
+        if (existing.media_id === input.record.id) {
+          await compensateIfDeleted();
+          return;
+        }
+      }
+
+      if (this.beforeAttachWrite) {
+        await this.beforeAttachWrite({ record: input.record, actorId: input.actorId });
+      }
+
+      // Enforce idx_venue_photos_idempotency (uploaded_by, client_request_id) WHERE NOT NULL
+      if (input.record.clientRequestId) {
+        for (const existing of this.venuePhotos.values()) {
+          if (
+            existing.uploaded_by === input.actorId &&
+            existing.client_request_id === input.record.clientRequestId
+          ) {
+            if (
+              existing.media_id === input.record.id &&
+              existing.venue_id === input.record.entityId
+            ) {
+              await compensateIfDeleted();
+              return;
+            }
+            throw new MediaProviderError(
+              'CONFLICT',
+              'Venue photo attachment conflicted with a different existing record.',
+              { retryable: false, httpStatus: 409 }
+            );
+          }
+        }
+      }
+
+      const id = `vp-${this.venuePhotos.size + 1}`;
+      this.venuePhotos.set(id, {
+        id,
+        venue_id: input.record.entityId,
+        uploaded_by: input.actorId,
+        media_id: input.record.id,
+        media_url: input.record.variants.detail ?? input.canonicalUrl,
+        client_request_id: input.record.clientRequestId ?? null,
+      });
+
+      await compensateIfDeleted();
+    }
+  };
 
   async findById(mediaId: string): Promise<MediaObjectRecord | null> {
     if (this.failNextFindById) {
@@ -206,21 +427,38 @@ class InMemoryMediaRepo implements MediaRepository {
     return null;
   }
 
-  async getUserQuotaUsage(ownerId: string): Promise<MediaUsageQuotaSnapshot> {
+  async getUserQuotaUsage(ownerId: string, windowSeconds: number): Promise<MediaUsageQuotaSnapshot> {
     if (this.quotaOverride) return this.quotaOverride;
+    const cutoffMs = this.now().getTime() - windowSeconds * 1000;
     let activeObjectCount = 0;
     let activeTotalBytes = 0;
+    let recentAuthorizations = 0;
     for (const r of this.records.values()) {
-      if (r.ownerId === ownerId && ['pending_upload', 'processing', 'ready'].includes(r.status)) {
+      if (r.ownerId !== ownerId) continue;
+      if (['pending_upload', 'processing', 'ready'].includes(r.status)) {
         activeObjectCount += 1;
         activeTotalBytes += r.byteSize ?? r.expectedByteSize;
       }
+      if (Date.parse(r.createdAt) >= cutoffMs) {
+        recentAuthorizations += 1;
+      }
     }
-    return { activeObjectCount, activeTotalBytes, recentAuthorizations: activeObjectCount };
+    return { activeObjectCount, activeTotalBytes, recentAuthorizations };
   }
 
   async createPendingMedia(input: Parameters<MediaRepository['createPendingMedia']>[0]): Promise<MediaObjectRecord> {
-    const nowIso = new Date().toISOString();
+    for (const existing of this.records.values()) {
+      if (
+        existing.objectKey === input.objectKey ||
+        (existing.ownerId === input.ownerId && existing.clientRequestId === input.clientRequestId)
+      ) {
+        throw new MediaProviderError('CONFLICT', 'duplicate key value violates unique constraint', {
+          retryable: false,
+          httpStatus: 409,
+        });
+      }
+    }
+    const nowIso = this.now().toISOString();
     const rec: MediaObjectRecord = {
       id: input.id,
       ownerId: input.ownerId,
@@ -278,6 +516,7 @@ class InMemoryMediaRepo implements MediaRepository {
       variants: input.variants,
       finalizedAt: input.finalizedAt,
       failureCode: null,
+      updatedAt: this.now().toISOString(),
     });
     return rec;
   }
@@ -290,7 +529,11 @@ class InMemoryMediaRepo implements MediaRepository {
     }
   }
 
-  async markDeleted(mediaId: string, deletedAt: string): Promise<void> {
+  async markDeleted(
+    mediaId: string,
+    deletedAt: string,
+    allowedCurrentStatuses?: readonly MediaObjectRecord['status'][]
+  ): Promise<boolean> {
     this.callLog.push(`markDeleted:${mediaId}`);
     if (this.failNextMarkDeleted) {
       const errToThrow = this.failNextMarkDeleted;
@@ -298,11 +541,18 @@ class InMemoryMediaRepo implements MediaRepository {
       throw errToThrow;
     }
     const rec = this.records.get(mediaId);
-    if (rec) {
-      rec.status = 'deleted';
-      rec.deletionStatus = 'deleted';
-      rec.deletedAt = deletedAt;
+    if (!rec) return false;
+    if (
+      allowedCurrentStatuses &&
+      allowedCurrentStatuses.length > 0 &&
+      !allowedCurrentStatuses.includes(rec.status)
+    ) {
+      return false;
     }
+    rec.status = 'deleted';
+    rec.deletionStatus = 'deleted';
+    rec.deletedAt = deletedAt;
+    return true;
   }
 
   async detachMediaFromEntities(record: MediaObjectRecord): Promise<void> {
@@ -317,12 +567,26 @@ class InMemoryMediaRepo implements MediaRepository {
         if (profile.avatar_media_id === record.id) {
           profile.avatar_media_id = null;
           profile.avatar_url = null;
+          // Model trg_profiles_enqueue_avatar_replace (no-op when deletionStatus === 'deleted')
+          if (this.simulateDbTriggers) {
+            const live = this.records.get(record.id);
+            if (live) {
+              this.enqueueFromDbTrigger(live, 'replace');
+            }
+          }
         }
       }
     } else if (record.purpose === 'venue_photo') {
       for (const [photoId, photo] of this.venuePhotos.entries()) {
         if (photo.media_id === record.id) {
           this.venuePhotos.delete(photoId);
+          // Model trg_venue_photos_enqueue_media_delete (no-op when deletionStatus === 'deleted')
+          if (this.simulateDbTriggers) {
+            const live = this.records.get(record.id);
+            if (live) {
+              this.enqueueFromDbTrigger(live, 'entity_delete');
+            }
+          }
         }
       }
     } else if (record.purpose === 'report_media') {
@@ -333,6 +597,11 @@ class InMemoryMediaRepo implements MediaRepository {
           report.media_type = null;
         }
       }
+    } else {
+      throw new MediaProviderError('PROVIDER_ERROR', 'Unsupported media purpose', {
+        retryable: false,
+        httpStatus: 500,
+      });
     }
   }
 
@@ -341,6 +610,9 @@ class InMemoryMediaRepo implements MediaRepository {
   ): Promise<void> {
     this.callLog.push(`enqueue:${input.mediaId}`);
     const rec = this.records.get(input.mediaId);
+    if (!rec && !input.forceEnqueueIfDeleted) {
+      return;
+    }
     if (rec && rec.deletionStatus === 'deleted' && !input.forceEnqueueIfDeleted) {
       return;
     }
@@ -378,19 +650,35 @@ class InMemoryMediaRepo implements MediaRepository {
 
   async claimDeletionJobs(
     limit: number,
-    _leaseSeconds: number,
+    leaseSeconds: number,
     scope: MediaStorageScope
   ): Promise<MediaDeletionOutboxRecord[]> {
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!cleanProvider || cleanBuckets.length === 0) {
+      throw new MediaProviderError('UNKNOWN_BUCKET', 'OUTBOX_SCOPE_REQUIRED', {
+        retryable: false,
+        httpStatus: 400,
+      });
+    }
+    const nowMs = this.now().getTime();
+    const leaseUntil = new Date(nowMs + leaseSeconds * 1000).toISOString();
     const claimed: MediaDeletionOutboxRecord[] = [];
     for (const job of this.outbox.values()) {
+      const pendingReady = job.status === 'pending' && Date.parse(job.nextAttemptAt) <= nowMs;
+      const expiredLease =
+        job.status === 'processing' &&
+        job.leaseExpiresAt !== null &&
+        Date.parse(job.leaseExpiresAt) <= nowMs;
       if (
-        job.status === 'pending' &&
-        job.provider === scope.provider &&
-        scope.buckets.includes(job.bucket) &&
+        (pendingReady || expiredLease) &&
+        job.provider === cleanProvider &&
+        cleanBuckets.includes(job.bucket) &&
         claimed.length < limit
       ) {
         job.status = 'processing';
         job.attempts += 1;
+        job.leaseExpiresAt = leaseUntil;
         claimed.push(job);
       }
     }
@@ -399,20 +687,36 @@ class InMemoryMediaRepo implements MediaRepository {
 
   async completeDeletionJob(jobId: string, succeeded: boolean, errorCode?: string | null): Promise<void> {
     const job = this.outbox.get(jobId);
-    if (!job) return;
+    if (!job) {
+      throw new MediaProviderError('NOT_FOUND', 'Outbox job was not found during completion', {
+        retryable: false,
+        httpStatus: 404,
+      });
+    }
+    if (job.status === 'completed') {
+      return;
+    }
+    job.leaseExpiresAt = null;
     if (succeeded) {
       job.status = 'completed';
-      if (job.mediaObjectId) await this.markDeleted(job.mediaObjectId, new Date().toISOString());
+      job.lastErrorCode = null;
+      if (job.mediaObjectId) {
+        await this.markDeleted(job.mediaObjectId, this.now().toISOString());
+      }
     } else if (job.attempts >= job.maxAttempts) {
       job.status = 'dead_letter';
       job.lastErrorCode = errorCode ?? 'DELETE_FAILED';
       if (job.mediaObjectId) {
         const rec = this.records.get(job.mediaObjectId);
-        if (rec) rec.deletionStatus = 'failed';
+        if (rec && rec.deletionStatus !== 'deleted') {
+          rec.deletionStatus = 'failed';
+          rec.failureCode = job.lastErrorCode;
+        }
       }
     } else {
       job.status = 'pending';
       job.lastErrorCode = errorCode ?? 'DELETE_FAILED';
+      job.nextAttemptAt = new Date(this.now().getTime() + this.retryBackoffMs * job.attempts).toISOString();
     }
   }
 
@@ -421,13 +725,21 @@ class InMemoryMediaRepo implements MediaRepository {
     limit: number,
     scope: MediaStorageScope
   ): Promise<MediaObjectRecord[]> {
+    const cleanProvider = scope?.provider?.trim() ?? '';
+    const cleanBuckets = (scope?.buckets ?? []).map((b) => b.trim()).filter(Boolean);
+    if (!cleanProvider || cleanBuckets.length === 0) {
+      throw new MediaProviderError('UNKNOWN_BUCKET', 'OUTBOX_SCOPE_REQUIRED', {
+        retryable: false,
+        httpStatus: 400,
+      });
+    }
     return [...this.records.values()]
       .filter(
         (r) =>
           r.status === 'pending_upload' &&
           r.uploadExpiresAt <= nowIso &&
-          r.provider === scope.provider &&
-          scope.buckets.includes(r.bucket)
+          r.provider === cleanProvider &&
+          cleanBuckets.includes(r.bucket)
       )
       .slice(0, limit);
   }
@@ -1116,13 +1428,36 @@ function extractJpegSegments(bytes: Uint8Array): Array<{ marker: number; payload
     if (pos >= bytes.length) break;
     const marker = bytes[pos];
     pos += 1;
-    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0xd9) break;
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
     const segLen = (bytes[pos] << 8) | bytes[pos + 1];
     const raw = bytes.subarray(pos - 2, pos + segLen);
     const payload = bytes.subarray(pos + 2, pos + segLen);
     segments.push({ marker, payload, raw });
     pos += segLen;
+    if (marker === 0xda) {
+      // Advance through entropy-coded scan data (0xFF00 byte-stuffing & RST0..RST7) to next marker
+      while (pos < bytes.length) {
+        if (bytes[pos] !== 0xff) {
+          pos += 1;
+          continue;
+        }
+        if (pos + 1 >= bytes.length) return segments;
+        if (bytes[pos + 1] === 0x00) {
+          pos += 2;
+          continue;
+        }
+        let mPos = pos + 1;
+        while (mPos < bytes.length && bytes[mPos] === 0xff) mPos += 1;
+        if (mPos >= bytes.length) return segments;
+        const m = bytes[mPos];
+        if (m >= 0xd0 && m <= 0xd7) {
+          pos = mPos + 1;
+          continue;
+        }
+        break;
+      }
+    }
   }
   return segments;
 }
@@ -1643,7 +1978,9 @@ describe('F-C05 JPEG Orientation Preservation Without Retaining Identifying EXIF
 
 describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error Propagation', () => {
   function createHarness() {
+    let currentTime = new Date('2026-12-04T10:00:00.000Z');
     const repo = new InMemoryMediaRepo();
+    repo.now = () => currentTime;
     const provider = new InMemoryStorageProvider();
     const privateProvider = new InMemoryStorageProvider();
     Object.defineProperty(privateProvider, 'bucket', { value: 'rhyvia-media-private-staging' });
@@ -1652,6 +1989,8 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       '33333333-3333-4333-8333-333333333301',
       '33333333-3333-4333-8333-333333333302',
       '33333333-3333-4333-8333-333333333303',
+      '33333333-3333-4333-8333-333333333304',
+      '33333333-3333-4333-8333-333333333305',
     ];
     const service = new MediaService({
       repository: repo,
@@ -1664,10 +2003,18 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
         uploadTtlSeconds: 300,
         signedReadTtlSeconds: 300,
       },
-      now: () => new Date('2026-12-04T10:00:00.000Z'),
-      generateId: () => ids[idSeq++] ?? '33333333-3333-4333-8333-333333333399',
+      now: () => currentTime,
+      generateId: () => ids[idSeq++] ?? `33333333-3333-4333-8333-3333333333${String(idSeq + 10).padStart(2, '0')}`,
     });
-    return { repo, provider, privateProvider, service };
+    return {
+      repo,
+      provider,
+      privateProvider,
+      service,
+      setTime: (d: Date) => {
+        currentTime = d;
+      },
+    };
   }
 
   async function seedReadyMedia(
@@ -1714,13 +2061,19 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
     });
     harness.repo.venuePhotos.set('vp-1', {
       id: 'vp-1',
+      venue_id: '77777777-7777-4777-8777-777777777701',
+      uploaded_by: USER_A.id,
       media_id: venuePhoto.mediaId,
       media_url: 'https://media-staging.rhyvia.app/vp-1.png',
+      client_request_id: '10000000-0000-4000-8000-000000000002',
     });
     harness.repo.venuePhotos.set('vp-other', {
       id: 'vp-other',
+      venue_id: '77777777-7777-4777-8777-777777777701',
+      uploaded_by: USER_B.id,
       media_id: unrelatedId,
       media_url: 'https://media-staging.rhyvia.app/vp-other.png',
+      client_request_id: null,
     });
     harness.repo.problemReports.set('pr-1', {
       id: 'pr-1',
@@ -1781,7 +2134,8 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       avatar_url: 'https://media-staging.rhyvia.app/avatar-retry.png',
     });
 
-    // Attempt 1: storage delete + markDeleted succeed, but entity detach fails -> MUST NOT return 200
+    // Attempt 1: storage delete + markDeleted succeed, but entity detach fails -> MUST NOT return 200,
+    // and enqueues durable best-effort ENTITY_DETACH_FAILED cleanup (never misclassified as DELETE_FAILED)
     harness.repo.failNextDetach = new MediaProviderError('PROVIDER_ERROR', 'Transient DB timeout', {
       retryable: true,
       httpStatus: 503,
@@ -1793,7 +2147,8 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       expect(firstAttempt.error.code).toBe('INTERNAL_ERROR');
       expect(firstAttempt.error.retryable).toBe(true);
     }
-    expect(harness.repo.outbox.size).toBe(0); // Never misclassified as storage DELETE_FAILED
+    expect(harness.repo.outbox.size).toBe(1);
+    expect([...harness.repo.outbox.values()][0]?.lastErrorCode).toBe('ENTITY_DETACH_FAILED');
     expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(avatar.mediaId);
 
     // Attempt 2 (retry on already-deleted record): runs idempotent detach and succeeds with 200 replay
@@ -1810,8 +2165,11 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
     const venuePhoto = await seedReadyMedia(harness, 'venue_photo', '20000000-0000-4000-8000-000000000002');
     harness.repo.venuePhotos.set('vp-race', {
       id: 'vp-race',
+      venue_id: '77777777-7777-4777-8777-777777777701',
+      uploaded_by: USER_A.id,
       media_id: venuePhoto.mediaId,
       media_url: 'https://media-staging.rhyvia.app/vp-race.png',
+      client_request_id: '20000000-0000-4000-8000-000000000002',
     });
     const [r1, r2] = await Promise.all([
       harness.service.deleteMedia(USER_A, venuePhoto.mediaId),
@@ -1827,8 +2185,11 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
     const vp = await seedReadyMedia(harness, 'venue_photo', '30000000-0000-4000-8000-000000000001');
     harness.repo.venuePhotos.set('vp-queued', {
       id: 'vp-queued',
+      venue_id: '77777777-7777-4777-8777-777777777701',
+      uploaded_by: USER_A.id,
       media_id: vp.mediaId,
       media_url: 'https://media-staging.rhyvia.app/vp-queued.png',
+      client_request_id: '30000000-0000-4000-8000-000000000001',
     });
 
     // Storage outage -> enqueue FIRST, then detach entity ref, return 202 queued
@@ -2096,8 +2457,11 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
         }
         harness.repo.venuePhotos.set(`vp-${harness.repo.venuePhotos.size + 1}`, {
           id: `vp-${harness.repo.venuePhotos.size + 1}`,
+          venue_id: venueId,
+          uploaded_by: USER_A.id,
           media_id: record.id,
           media_url: canonicalUrl,
+          client_request_id: record.clientRequestId,
         });
       }
     };
@@ -2226,8 +2590,29 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
         if (table === 'media_objects') {
           return {
             select: () => ({
-              eq: (_col: string, val: string) => ({
+              eq: (col: string, val: string) => ({
                 maybeSingle: async () => ({ data: dbMediaRows[val] ?? null, error: null }),
+                eq: () => ({
+                  neq: (_c: string, excludeId: string) => ({
+                    in: () => ({
+                      not: () => ({
+                        gte: (_gc: string, minCreatedAt: string) => ({
+                          limit: async () => ({
+                            data: Object.values(dbMediaRows).filter(
+                              (r) =>
+                                r.owner_id === val &&
+                                r.purpose === 'avatar' &&
+                                r.id !== excludeId &&
+                                r.finalized_at !== null &&
+                                String(r.created_at) >= minCreatedAt
+                            ),
+                            error: null,
+                          }),
+                        }),
+                      }),
+                    }),
+                  }),
+                }),
               }),
             }),
           };
@@ -2241,14 +2626,18 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
             }),
             update: (payload: unknown) => ({
               eq: () => ({
-                eq: async (_c: string, prev: string) => {
-                  profileUpdates.push({ payload, filter: `eq:${prev}` });
-                  return { error: null };
-                },
-                is: async () => {
-                  profileUpdates.push({ payload, filter: 'is:null' });
-                  return { error: null };
-                },
+                eq: (_c: string, prev: string) => ({
+                  select: async () => {
+                    profileUpdates.push({ payload, filter: `eq:${prev}` });
+                    return { data: [{ id: USER_A.id }], error: null };
+                  },
+                }),
+                is: () => ({
+                  select: async () => {
+                    profileUpdates.push({ payload, filter: 'is:null' });
+                    return { data: [{ id: USER_A.id }], error: null };
+                  },
+                }),
               }),
             }),
           };
@@ -2259,7 +2648,10 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
               eq: (_col: string, val: string) => ({
                 limit: () => ({
                   maybeSingle: async () => ({
-                    data: val === existingVpId ? { id: 'existing-vp-row' } : null,
+                    data:
+                      val === existingVpId
+                        ? { id: 'existing-vp-row', media_id: existingVpId, venue_id: venueId, uploaded_by: USER_A.id }
+                        : null,
                     error: null,
                   }),
                 }),
@@ -2277,11 +2669,13 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
 
     const sbRepo = new SupabaseMediaRepository(fakeAdmin);
     const oldRec = (await sbRepo.findById(olderAvatarId))!;
-    await sbRepo.attachMediaToEntity({
-      record: oldRec,
-      actorId: USER_A.id,
-      canonicalUrl: 'https://media-staging.rhyvia.app/old.png',
-    });
+    await expect(
+      sbRepo.attachMediaToEntity({
+        record: oldRec,
+        actorId: USER_A.id,
+        canonicalUrl: 'https://media-staging.rhyvia.app/old.png',
+      })
+    ).rejects.toMatchObject({ code: 'CONFLICT', httpStatus: 409, retryable: false });
     expect(profileUpdates).toHaveLength(0); // stale retry did NOT overwrite newer avatar
 
     const vpRec = (await sbRepo.findById(existingVpId))!;
@@ -2373,8 +2767,11 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
     const vp = await seedReadyMedia(harness, 'venue_photo', '80000000-0000-4000-8000-000000000001');
     harness.repo.venuePhotos.set('vp-outbox', {
       id: 'vp-outbox',
+      venue_id: '77777777-7777-4777-8777-777777777701',
+      uploaded_by: USER_A.id,
       media_id: vp.mediaId,
       media_url: 'https://media-staging.rhyvia.app/vp-outbox.png',
+      client_request_id: '80000000-0000-4000-8000-000000000001',
     });
 
     // Initial DELETE hits R2 failure AND fails during detachMediaFromEntities -> caller gets 503 and never retries
@@ -2479,6 +2876,780 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
     } finally {
       actorSpy.mockRestore();
       cfgSpy.mockRestore();
+    }
+  });
+
+  it('HIGH-1 (remediation): compensating post-write cleanup removes dangling avatar/venue_photo refs when deleteMedia races inside attachMediaToEntity, and Path 2A enqueues durable cleanup on detach failure', async () => {
+    const harness = createHarness();
+    const venueId = '77777777-7777-4777-8777-777777777710';
+
+    // 1. Venue photo attach vs synchronous deleteMedia race inside attachMediaToEntity
+    const vpAuth = await harness.service.authorizeUpload(USER_A, {
+      purpose: 'venue_photo',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '91000000-0000-4000-8000-000000000001',
+      entityId: venueId,
+    });
+    expect(vpAuth.ok).toBe(true);
+    if (!vpAuth.ok) return;
+    await harness.provider.putObject({
+      objectKey: vpAuth.data.objectKey,
+      body: buildTestPng(400, 400),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+
+    const deleteOutcomes: Array<Awaited<ReturnType<MediaService['deleteMedia']>>> = [];
+    harness.repo.beforeAttachWrite = async ({ record }) => {
+      harness.repo.beforeAttachWrite = null;
+      // Synchronous deleteMedia completes (200 deleted, zero outbox) AFTER attach pre-check and BEFORE insert
+      deleteOutcomes.push(await harness.service.deleteMedia(USER_A, record.id));
+    };
+
+    const vpComplete = await harness.service.completeUpload(USER_A, vpAuth.data.mediaId, {
+      photoType: 'cabinet',
+    });
+    expect(deleteOutcomes).toHaveLength(1);
+    expect(deleteOutcomes[0]?.ok).toBe(true);
+    expect(deleteOutcomes[0]?.httpStatus).toBe(200);
+    expect(vpComplete.ok).toBe(false);
+    expect(vpComplete.httpStatus).toBe(409);
+    if (!vpComplete.ok) expect(vpComplete.error.code).toBe('CONFLICT');
+    // Compensating cleanup detached the just-inserted row; zero dangling venue_photos remain
+    expect(harness.repo.venuePhotos.size).toBe(0);
+    expect(harness.provider.objects.has(vpAuth.data.objectKey)).toBe(false);
+
+    // 2. Avatar attach vs synchronous deleteMedia race inside attachMediaToEntity
+    const avAuth = await harness.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '91000000-0000-4000-8000-000000000002',
+    });
+    expect(avAuth.ok).toBe(true);
+    if (!avAuth.ok) return;
+    await harness.provider.putObject({
+      objectKey: avAuth.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+
+    harness.repo.beforeAttachWrite = async ({ record }) => {
+      harness.repo.beforeAttachWrite = null;
+      await harness.service.deleteMedia(USER_A, record.id);
+    };
+    const avComplete = await harness.service.completeUpload(USER_A, avAuth.data.mediaId);
+    expect(avComplete.ok).toBe(false);
+    expect(avComplete.httpStatus).toBe(409);
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBeNull();
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_url).toBeNull();
+
+    // 3. Synchronous delete Path 2A: markDeleted succeeds, detach fails -> enqueues durable outbox job,
+    //    returns 503 (never 200), and outbox-drain detaches even when client never retries DELETE
+    harness.setTime(new Date('2026-12-04T10:00:05.000Z'));
+    const av2 = await seedReadyMedia(harness, 'avatar', '91000000-0000-4000-8000-000000000003');
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(av2.mediaId);
+    harness.repo.failNextDetach = new MediaProviderError('PROVIDER_ERROR', 'Transient detach outage', {
+      retryable: true,
+      httpStatus: 503,
+    });
+    const failedSyncDel = await harness.service.deleteMedia(USER_A, av2.mediaId);
+    expect(failedSyncDel.ok).toBe(false);
+    expect(failedSyncDel.httpStatus).toBe(503);
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(av2.mediaId);
+    // Outbox drain recovers without client retry
+    const drained = await harness.service.processDeletionOutboxBatch(10, 60);
+    expect(drained.completed).toBe(1);
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBeNull();
+  });
+
+  it('HIGH-2 (remediation): deleteMedia during pending_upload durably queues deletion before storage delete, blocks markProcessing/markReady, and leaves zero orphaned R2 objects across both interleavings', async () => {
+    // Interleaving A: deleteMedia runs on pending_upload BEFORE completeUpload calls markProcessing
+    const h1 = createHarness();
+    const auth1 = await h1.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '92000000-0000-4000-8000-000000000001',
+    });
+    expect(auth1.ok).toBe(true);
+    if (!auth1.ok) return;
+    await h1.provider.putObject({
+      objectKey: auth1.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+
+    const delPending = await h1.service.deleteMedia(USER_A, auth1.data.mediaId);
+    expect(delPending.ok).toBe(true);
+    expect(delPending.httpStatus).toBe(202);
+    if (delPending.ok) expect(delPending.data.deletionStatus).toBe('queued');
+    expect((await h1.repo.findById(auth1.data.mediaId))?.status).toBe('pending_delete');
+    expect(h1.repo.outbox.size).toBe(1);
+
+    const lateComplete = await h1.service.completeUpload(USER_A, auth1.data.mediaId);
+    expect(lateComplete.ok).toBe(false);
+    expect(lateComplete.httpStatus).toBe(409);
+    expect(h1.repo.profiles.get(USER_A.id)?.avatar_media_id ?? null).toBeNull();
+
+    // Outbox drains the raw pending upload cleanly -> zero R2 objects left
+    const drained1 = await h1.service.processDeletionOutboxBatch(10, 60);
+    expect(drained1).toEqual({ claimed: 1, completed: 1, retried: 0 });
+    expect(h1.provider.objects.has(auth1.data.objectKey)).toBe(false);
+    expect((await h1.repo.findById(auth1.data.mediaId))?.status).toBe('deleted');
+
+    // Interleaving B: deleteMedia reads pending_upload, completeUpload races into processing + getObjectBytes,
+    // deleteMedia transitions to pending_delete + outbox BEFORE any deleteObject, completeUpload writes putObject
+    // then loses conditional markReady and cleans up R2 (even when initial deleteObject fails -> outbox retry)
+    const h2 = createHarness();
+    const auth2 = await h2.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '92000000-0000-4000-8000-000000000002',
+    });
+    expect(auth2.ok).toBe(true);
+    if (!auth2.ok) return;
+    await h2.provider.putObject({
+      objectKey: auth2.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+
+    const origGetBytes = h2.provider.getObjectBytes.bind(h2.provider);
+    const concurrentDelResults: Array<Awaited<ReturnType<MediaService['deleteMedia']>>> = [];
+    h2.provider.getObjectBytes = async (key, max) => {
+      const bytes = await origGetBytes(key, max);
+      // Simulate deleteMedia arriving mid-flight while completeUpload holds bytes before putObject
+      concurrentDelResults.push(await h2.service.deleteMedia(USER_A, auth2.data.mediaId));
+      // Force completeUpload's immediate race-cleanup deleteObject to fail once so outbox must clean it
+      h2.provider.failNextDelete = true;
+      return bytes;
+    };
+
+    const racedComplete = await h2.service.completeUpload(USER_A, auth2.data.mediaId);
+    expect(concurrentDelResults).toHaveLength(1);
+    expect(concurrentDelResults[0]?.ok).toBe(true);
+    expect(concurrentDelResults[0]?.httpStatus).toBe(202);
+    expect(racedComplete.ok).toBe(false);
+    expect(racedComplete.httpStatus).toBe(409);
+    expect(h2.repo.profiles.get(USER_A.id)?.avatar_media_id ?? null).toBeNull();
+    // Outbox drain removes the sanitized R2 object that failed immediate cleanup -> zero orphans
+    const drained2 = await h2.service.processDeletionOutboxBatch(10, 60);
+    expect(drained2).toEqual({ claimed: 1, completed: 1, retried: 0 });
+    expect(h2.provider.objects.has(auth2.data.objectKey)).toBe(false);
+    expect((await h2.repo.findById(auth2.data.mediaId))?.status).toBe('deleted');
+
+    // Conditional markDeleted refuses to overwrite 'processing' or 'pending_upload'
+    const h3 = createHarness();
+    const auth3 = await h3.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '92000000-0000-4000-8000-000000000003',
+    });
+    expect(auth3.ok).toBe(true);
+    if (!auth3.ok) return;
+    expect(
+      await h3.repo.markDeleted(auth3.data.mediaId, '2026-12-04T10:00:00.000Z', [
+        'ready',
+        'failed',
+        'pending_delete',
+        'deleted',
+      ])
+    ).toBe(false);
+    expect((await h3.repo.findById(auth3.data.mediaId))?.status).toBe('pending_upload');
+  });
+
+  it('HIGH-3 (remediation): venue_photos insert passes client_request_id, concurrent retries deduplicate on 23505 only for matching media/venue/uploader, and unrelated 23505 fails closed with 409', async () => {
+    const venueId = '77777777-7777-4777-8777-777777777720';
+    const mediaId = '93000000-0000-4000-8000-000000000001';
+    const otherMediaId = '93000000-0000-4000-8000-000000000099';
+    const clientReqId = '93000000-0000-4000-8000-000000000011';
+
+    type VpRow = {
+      id: string;
+      venue_id: string;
+      uploaded_by: string | null;
+      media_id: string | null;
+      media_url: string;
+      client_request_id: string | null;
+    };
+    const insertedRows: VpRow[] = [];
+    const mediaRow = {
+      id: mediaId,
+      owner_id: USER_A.id,
+      provider: 'cloudflare_r2',
+      bucket: 'rhyvia-media-staging',
+      object_key: `m/vp/2026/12/${mediaId}/src.png`,
+      purpose: 'venue_photo',
+      visibility: 'public',
+      mime_type: 'image/png',
+      expected_byte_size: 1024,
+      byte_size: 1024,
+      width: 400,
+      height: 400,
+      orientation: 1,
+      sha256_checksum: 'a'.repeat(64),
+      exif_stripped: true,
+      variants: { detail: 'https://media-staging.rhyvia.app/vp.png' },
+      status: 'ready',
+      deletion_status: 'active',
+      client_request_id: clientReqId,
+      entity_type: 'venue',
+      entity_id: venueId,
+      upload_expires_at: '2026-12-04T10:05:00.000Z',
+      finalized_at: '2026-12-04T10:00:00.000Z',
+      deleted_at: null,
+      failure_code: null,
+      created_at: '2026-12-04T10:00:00.000Z',
+      updated_at: '2026-12-04T10:00:00.000Z',
+    };
+
+    // Simulate real Postgres idx_venue_photos_idempotency (uploaded_by, client_request_id) WHERE NOT NULL
+    let skipFirstPrecheck = true;
+    const makeVenuePhotoAdmin = () =>
+      ({
+        from: (table: string) => {
+          if (table === 'media_objects') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({ data: mediaRow, error: null }),
+                }),
+              }),
+            };
+          }
+          if (table === 'venue_photos') {
+            return {
+              select: () => ({
+                eq: (col1: string, val1: string) => ({
+                  limit: () => ({
+                    maybeSingle: async () => {
+                      if (skipFirstPrecheck) {
+                        // Force concurrent race past the SELECT pre-check directly into INSERT
+                        return { data: null, error: null };
+                      }
+                      const found = insertedRows.find(
+                        (r) => (col1 === 'media_id' ? r.media_id === val1 : r.uploaded_by === val1)
+                      );
+                      return { data: found ?? null, error: null };
+                    },
+                  }),
+                  eq: (col2: string, val2: string) => ({
+                    limit: () => ({
+                      maybeSingle: async () => {
+                        const found = insertedRows.find(
+                          (r) =>
+                            (col1 === 'uploaded_by' ? r.uploaded_by === val1 : true) &&
+                            (col2 === 'client_request_id'
+                              ? r.client_request_id === val2
+                              : col2 === 'media_id'
+                                ? r.media_id === val2
+                                : true)
+                        );
+                        return { data: found ?? null, error: null };
+                      },
+                    }),
+                  }),
+                }),
+              }),
+              insert: async (payload: Omit<VpRow, 'id'>) => {
+                // Enforce unique index idx_venue_photos_idempotency
+                if (payload.uploaded_by && payload.client_request_id) {
+                  const dup = insertedRows.find(
+                    (r) =>
+                      r.uploaded_by === payload.uploaded_by &&
+                      r.client_request_id === payload.client_request_id
+                  );
+                  if (dup) {
+                    return { error: { code: '23505', message: 'duplicate key value violates unique constraint "idx_venue_photos_idempotency"' } };
+                  }
+                }
+                insertedRows.push({ id: `vp-${insertedRows.length + 1}`, ...payload });
+                return { error: null };
+              },
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        },
+      }) as unknown as ConstructorParameters<typeof SupabaseMediaRepository>[0];
+
+    const sbRepo = new SupabaseMediaRepository(makeVenuePhotoAdmin());
+    const rec = (await sbRepo.findById(mediaId))!;
+
+    // Concurrent retries both bypass SELECT pre-check -> second hits real 23505 on (uploaded_by, client_request_id)
+    // and resolves cleanly after verifying matching media_id/venue_id/uploaded_by
+    await Promise.all([
+      sbRepo.attachMediaToEntity({
+        record: rec,
+        actorId: USER_A.id,
+        canonicalUrl: 'https://media-staging.rhyvia.app/vp.png',
+        photoType: 'cabinet',
+      }),
+      sbRepo.attachMediaToEntity({
+        record: rec,
+        actorId: USER_A.id,
+        canonicalUrl: 'https://media-staging.rhyvia.app/vp.png',
+        photoType: 'cabinet',
+      }),
+    ]);
+    expect(insertedRows).toHaveLength(1);
+    expect(insertedRows[0]?.client_request_id).toBe(clientReqId);
+    expect(insertedRows[0]?.media_id).toBe(mediaId);
+
+    // Unrelated 23505 (same client_request_id already belongs to a DIFFERENT media_id) -> MUST reject 409 CONFLICT
+    insertedRows[0]!.media_id = otherMediaId;
+    skipFirstPrecheck = true;
+    await expect(
+      sbRepo.attachMediaToEntity({
+        record: rec,
+        actorId: USER_A.id,
+        canonicalUrl: 'https://media-staging.rhyvia.app/vp.png',
+        photoType: 'cabinet',
+      })
+    ).rejects.toMatchObject({ code: 'CONFLICT', httpStatus: 409, retryable: false });
+  });
+
+  it('HIGH-4 (remediation): preserves strictly validated single Adobe APP14 for CMYK/YCCK and Adobe RGB JPEGs, strips ICC/GPS/non-Adobe APP14, and rejects malformed/conflicting APP14 & invalid stuffing', async () => {
+    const processor = new LocalSafeImageProcessor();
+    const ascii = (s: string) => Array.from(s).map((c) => c.charCodeAt(0));
+    const makeSegment = (marker: number, payload: number[]) => {
+      const len = payload.length + 2;
+      return [0xff, marker, (len >>> 8) & 0xff, len & 0xff, ...payload];
+    };
+    const makeSof = (w: number, h: number, components: number) => {
+      const compBytes: number[] = [];
+      for (let i = 1; i <= components; i += 1) compBytes.push(i, 0x11, 0);
+      return makeSegment(0xc0, [8, (h >>> 8) & 0xff, h & 0xff, (w >>> 8) & 0xff, w & 0xff, components, ...compBytes]);
+    };
+    const makeAdobeApp14 = (transform: number) =>
+      makeSegment(0xee, [...ascii('Adobe'), 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, transform]);
+    const sosAndEoi = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xff, 0x00, 0xbb, 0xff, 0xd9];
+
+    // 1. 4-component YCCK (transform=2) + 4-component CMYK (transform=0) + 3-component Adobe RGB (transform=0)
+    //    with redundant 0xFF fill bytes, EXIF GPS, APP2 ICC, and non-Adobe APP14 -> preserves exact 12-byte Adobe APP14, strips everything else
+    for (const { label, components, transform } of [
+      { label: '1-comp Adobe Grayscale', components: 1, transform: 0 },
+      { label: '4-comp YCCK', components: 4, transform: 2 },
+      { label: '4-comp CMYK', components: 4, transform: 0 },
+      { label: '3-comp Adobe RGB', components: 3, transform: 0 },
+      { label: '3-comp Adobe YCbCr', components: 3, transform: 1 },
+    ]) {
+      const jpeg = new Uint8Array([
+        0xff, 0xd8,
+        0xff, 0xff, 0xe1, 0x00, 0x12, ...ascii('Exif\0\0GPS_TAG_12'), // redundant 0xFF fill + EXIF
+        ...makeSegment(0xe2, ascii('ICC_PROFILE_DISPLAY_P3_SECRET')), // APP2 ICC (deliberately stripped)
+        ...makeSegment(0xee, ascii('NOT_ADOBE_ARBITRARY_SECRET')), // non-Adobe APP14 (stripped)
+        ...makeAdobeApp14(transform), // valid 12-byte Adobe APP14 (preserved)
+        ...makeSof(800, 600, components),
+        ...sosAndEoi,
+      ]);
+      const res = await processor.processImage({
+        bytes: jpeg,
+        claimedMimeType: 'image/jpeg',
+        maxBytes: 8 * 1024 * 1024,
+      });
+      expect(res.ok, label).toBe(true);
+      if (res.ok) {
+        const decoded = new TextDecoder('latin1').decode(res.data.sanitizedBytes);
+        expect(decoded, label).not.toContain('GPS_TAG_12');
+        expect(decoded, label).not.toContain('ICC_PROFILE_DISPLAY_P3_SECRET');
+        expect(decoded, label).not.toContain('NOT_ADOBE_ARBITRARY_SECRET');
+        const app14s = extractJpegSegments(res.data.sanitizedBytes).filter((s) => s.marker === 0xee);
+        expect(app14s, label).toHaveLength(1);
+        expect(app14s[0]?.payload.byteLength, label).toBe(12);
+        expect(app14s[0]?.payload[11], label).toBe(transform);
+      }
+    }
+
+    // 2. Reject malformed, conflicting, inter-scan, or component-mismatched Adobe APP14 + malformed 0xFF 0xFF 0x00 scan stuffing
+    const badJpegs: Array<{ label: string; bytes: Uint8Array }> = [
+      {
+        label: 'oversized Adobe APP14 (smuggled bytes)',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeSegment(0xee, [...ascii('Adobe'), 0, 100, 0, 0, 0, 0, 2, 0x41, 0x42]), ...makeSof(100, 100, 4), ...sosAndEoi]),
+      },
+      {
+        label: 'invalid Adobe transform 3',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeAdobeApp14(3), ...makeSof(100, 100, 4), ...sosAndEoi]),
+      },
+      {
+        label: 'conflicting duplicate Adobe APP14 (0 vs 2)',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeAdobeApp14(0), ...makeAdobeApp14(2), ...makeSof(100, 100, 4), ...sosAndEoi]),
+      },
+      {
+        label: 'Adobe YCCK transform=2 on 3-component JPEG',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeAdobeApp14(2), ...makeSof(100, 100, 3), ...sosAndEoi]),
+      },
+      {
+        label: 'Adobe YCbCr transform=1 on 4-component JPEG',
+        bytes: new Uint8Array([0xff, 0xd8, ...makeAdobeApp14(1), ...makeSof(100, 100, 4), ...sosAndEoi]),
+      },
+      {
+        label: 'inter-scan Adobe APP14',
+        bytes: new Uint8Array([
+          0xff, 0xd8, ...makeSof(100, 100, 4),
+          0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa,
+          ...makeAdobeApp14(2),
+          0xff, 0xd9,
+        ]),
+      },
+      {
+        label: 'malformed 0xFF 0xFF 0x00 byte stuffing inside scan',
+        bytes: new Uint8Array([
+          0xff, 0xd8, ...makeSof(100, 100, 3),
+          0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xff, 0xff, 0x00, 0xbb,
+          0xff, 0xd9,
+        ]),
+      },
+    ];
+    for (const { label, bytes } of badJpegs) {
+      const r = await processor.processImage({
+        bytes,
+        claimedMimeType: 'image/jpeg',
+        maxBytes: 8 * 1024 * 1024,
+      });
+      expect(r.ok, label).toBe(false);
+      if (!r.ok) expect(r.code, label).toBe('CORRUPT_IMAGE');
+    }
+  });
+
+  it('MEDIUM-1 (remediation): avatar attachment rejects equal timestamps, clock-skew stale retries, null-avatar resurrection, and CAS 0-row contention without deleting newer avatars', async () => {
+    const harness = createHarness();
+
+    // 1. Upload & complete Avatar 1 at T0 (10:00:00Z), then Avatar 2 at T1 (10:00:05Z)
+    harness.setTime(new Date('2026-12-04T10:00:00.000Z'));
+    const av1 = await seedReadyMedia(harness, 'avatar', '94000000-0000-4000-8000-000000000001');
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(av1.mediaId);
+
+    // Simulate cross-instance JS clock skew: Avatar 1 has a future JS finalizedAt (+60s),
+    // while Avatar 2 has a strictly later DB created_at (10:00:05Z).
+    const av1Rec = (await harness.repo.findById(av1.mediaId))!;
+    av1Rec.finalizedAt = '2026-12-04T10:01:00.000Z';
+
+    harness.setTime(new Date('2026-12-04T10:00:05.000Z'));
+    const av2 = await seedReadyMedia(harness, 'avatar', '94000000-0000-4000-8000-000000000002');
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(av2.mediaId);
+
+    // Even if Avatar 1 were somehow still active/ready, a stale retry with skewed JS finalizedAt
+    // MUST fail closed with 409 CONFLICT and NEVER overwrite or delete Avatar 2
+    av1Rec.status = 'ready';
+    av1Rec.deletionStatus = 'active';
+    const skewRetry = await harness.service.completeUpload(USER_A, av1.mediaId);
+    expect(skewRetry.ok).toBe(false);
+    expect(skewRetry.httpStatus).toBe(409);
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(av2.mediaId);
+    expect((await harness.repo.findById(av2.mediaId))?.status).toBe('ready');
+
+    // 2. Null-avatar resurrection prevention: user deletes Avatar 2 (avatar_media_id -> null),
+    //    then delayed retry of older ready Avatar 1 MUST NOT resurrect Avatar 1
+    const delAv2 = await harness.service.deleteMedia(USER_A, av2.mediaId);
+    expect(delAv2.ok).toBe(true);
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBeNull();
+    const resurrectRetry = await harness.service.completeUpload(USER_A, av1.mediaId);
+    expect(resurrectRetry.ok).toBe(false);
+    expect(resurrectRetry.httpStatus).toBe(409);
+    expect(harness.repo.profiles.get(USER_A.id)?.avatar_media_id).toBeNull();
+
+    // 3. Equal DB created_at timestamps: two avatars created in the same millisecond -> second fails closed (409)
+    const hEq = createHarness();
+    hEq.setTime(new Date('2026-12-04T11:00:00.000Z'));
+    const eq1 = await seedReadyMedia(hEq, 'avatar', '94000000-0000-4000-8000-000000000011');
+    const eq2Auth = await hEq.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '94000000-0000-4000-8000-000000000012',
+    });
+    expect(eq2Auth.ok).toBe(true);
+    if (!eq2Auth.ok) return;
+    await hEq.provider.putObject({
+      objectKey: eq2Auth.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    const eq2Complete = await hEq.service.completeUpload(USER_A, eq2Auth.data.mediaId);
+    expect(eq2Complete.ok).toBe(false);
+    expect(eq2Complete.httpStatus).toBe(409);
+    expect(hEq.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(eq1.mediaId);
+    expect((await hEq.repo.findById(eq1.mediaId))?.status).toBe('ready');
+
+    // 4. CAS 0-row contention: profile avatar changes between read and CAS UPDATE -> returns retryable 409 (NOT 200)
+    const hCas = createHarness();
+    hCas.setTime(new Date('2026-12-04T12:00:00.000Z'));
+    const casAuth = await hCas.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '94000000-0000-4000-8000-000000000021',
+    });
+    expect(casAuth.ok).toBe(true);
+    if (!casAuth.ok) return;
+    await hCas.provider.putObject({
+      objectKey: casAuth.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    hCas.repo.beforeAttachWrite = async () => {
+      hCas.repo.beforeAttachWrite = null;
+      // Concurrent writer updates profile avatar_media_id right before CAS UPDATE
+      hCas.repo.profiles.set(USER_A.id, {
+        avatar_media_id: '99999999-9999-4999-8999-999999999999',
+        avatar_url: 'https://media-staging.rhyvia.app/other.png',
+      });
+    };
+    const casRes = await hCas.service.completeUpload(USER_A, casAuth.data.mediaId);
+    expect(casRes.ok).toBe(false);
+    expect(casRes.httpStatus).toBe(409);
+    if (!casRes.ok) {
+      expect(casRes.error.code).toBe('CONFLICT');
+      expect(casRes.error.retryable).toBe(true);
+    }
+    expect(hCas.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(
+      '99999999-9999-4999-8999-999999999999'
+    );
+
+    // 5. Unfinalized/cancelled newer avatar (finalized_at = null) MUST NOT block an older valid avatar from attaching
+    const hUnfin = createHarness();
+    hUnfin.setTime(new Date('2026-12-04T13:00:00.000Z'));
+    const olderAuth = await hUnfin.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '94000000-0000-4000-8000-000000000031',
+    });
+    expect(olderAuth.ok).toBe(true);
+    if (!olderAuth.ok) return;
+    await hUnfin.provider.putObject({
+      objectKey: olderAuth.data.objectKey,
+      body: buildTestPng(256, 256),
+      contentType: 'image/png',
+      cacheControl: 'public, max-age=31536000, immutable',
+    });
+    // Newer avatar authorized later and cancelled while still pending_upload (never finalized -> finalizedAt = null)
+    hUnfin.setTime(new Date('2026-12-04T13:00:05.000Z'));
+    const abandonedAuth = await hUnfin.service.authorizeUpload(USER_A, {
+      purpose: 'avatar',
+      mimeType: 'image/png',
+      byteSize: 2048,
+      clientRequestId: '94000000-0000-4000-8000-000000000032',
+    });
+    expect(abandonedAuth.ok).toBe(true);
+    if (!abandonedAuth.ok) return;
+    expect((await hUnfin.service.deleteMedia(USER_A, abandonedAuth.data.mediaId)).httpStatus).toBe(202);
+    // Older avatar completes and attaches cleanly
+    const olderDone = await hUnfin.service.completeUpload(USER_A, olderAuth.data.mediaId);
+    expect(olderDone.ok).toBe(true);
+    expect(olderDone.httpStatus).toBe(200);
+    expect(hUnfin.repo.profiles.get(USER_A.id)?.avatar_media_id).toBe(olderAuth.data.mediaId);
+  });
+
+  it('MEDIUM-2 & MEDIUM-3 (remediation): outbox-drain detaches entity refs even during prolonged R2 outage through dead-letter, and honors backoff & lease expiration', async () => {
+    const harness = createHarness();
+    harness.repo.retryBackoffMs = 30_000;
+    const vp = await seedReadyMedia(harness, 'venue_photo', '95000000-0000-4000-8000-000000000001');
+    harness.repo.venuePhotos.set('vp-outage', {
+      id: 'vp-outage',
+      venue_id: '77777777-7777-4777-8777-777777777730',
+      uploaded_by: USER_A.id,
+      media_id: vp.mediaId,
+      media_url: 'https://media-staging.rhyvia.app/vp-outage.png',
+      client_request_id: '95000000-0000-4000-8000-000000000001',
+    });
+
+    // Initial DELETE fails both R2 delete and detach -> 503, outbox job exists, entity still linked
+    harness.provider.failNextDelete = true;
+    harness.repo.failNextDetach = new MediaProviderError('PROVIDER_ERROR', 'Transient DB blip', {
+      retryable: true,
+      httpStatus: 503,
+    });
+    const delFail = await harness.service.deleteMedia(USER_A, vp.mediaId);
+    expect(delFail.ok).toBe(false);
+    expect(harness.repo.venuePhotos.has('vp-outage')).toBe(true);
+
+    // Outbox Attempt 1 during prolonged R2 outage: R2 fails, YET entity reference IS detached immediately,
+    // and job remains incomplete (pending with retry backoff)
+    harness.provider.failNextDelete = true;
+    const d1 = await harness.service.processDeletionOutboxBatch(10, 60);
+    expect(d1).toEqual({ claimed: 1, completed: 0, retried: 1 });
+    expect(harness.repo.venuePhotos.has('vp-outage')).toBe(false);
+    const job = [...harness.repo.outbox.values()][0]!;
+    expect(job.status).toBe('pending');
+    expect(job.lastErrorCode).toBe('NETWORK_ERROR');
+
+    // Backoff enforced: immediate re-drain claims 0 jobs before nextAttemptAt
+    expect(await harness.service.processDeletionOutboxBatch(10, 60)).toEqual({
+      claimed: 0,
+      completed: 0,
+      retried: 0,
+    });
+
+    // Attempt 2 & Attempt 3: prolonged R2 outage exhausts maxAttempts -> dead_letter, entity already detached
+    harness.setTime(new Date('2026-12-04T10:02:00.000Z'));
+    harness.provider.failNextDelete = true;
+    expect(await harness.service.processDeletionOutboxBatch(10, 60)).toEqual({
+      claimed: 1,
+      completed: 0,
+      retried: 1,
+    });
+    harness.setTime(new Date('2026-12-04T10:05:00.000Z'));
+    harness.provider.failNextDelete = true;
+    expect(await harness.service.processDeletionOutboxBatch(10, 60)).toEqual({
+      claimed: 1,
+      completed: 0,
+      retried: 1,
+    });
+    expect(job.status).toBe('dead_letter');
+    expect((await harness.repo.findById(vp.mediaId))?.deletionStatus).toBe('failed');
+    expect(harness.repo.venuePhotos.has('vp-outage')).toBe(false);
+
+    // Lease expiration parity: crashed 'processing' job is reclaimed after leaseExpiresAt
+    job.status = 'processing';
+    job.attempts = 1;
+    job.leaseExpiresAt = '2026-12-04T10:06:00.000Z';
+    harness.setTime(new Date('2026-12-04T10:06:01.000Z'));
+    expect(await harness.service.processDeletionOutboxBatch(10, 60)).toEqual({
+      claimed: 1,
+      completed: 1,
+      retried: 0,
+    });
+    expect(job.status).toBe('completed');
+    expect((await harness.repo.findById(vp.mediaId))?.deletionStatus).toBe('deleted');
+  });
+
+  it('Low-severity route hardening: all 5 media routes return private no-store JSON errors, mask env/bucket names on 503, parse chunked /complete bodies without Content-Length, and catch outbox-drain construction throws', async () => {
+    const actorSpy = vi.spyOn(supabaseRepoModule, 'resolveMediaApiActor');
+    const cfgSpy = vi.spyOn(supabaseRepoModule, 'createConfiguredMediaService');
+    const origSecret = process.env.RHYVIA_MEDIA_WORKER_SECRET;
+    const origEnv = process.env.RHYVIA_APP_ENV;
+    const origAllow = process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN;
+    try {
+      // 1. Public 503 masking on /url, /upload-authorizations, /complete, and DELETE /[mediaId]
+      cfgSpy.mockReturnValue({
+        ok: false,
+        code: 'UNCONFIGURED',
+        message: 'Missing SUPABASE_SERVICE_ROLE_KEY and CLOUDFLARE_R2_SECRET_ACCESS_KEY for bucket rhyvia',
+      });
+      actorSpy.mockResolvedValue(USER_A);
+
+      const url503 = await mediaUrlRoute(
+        new Request('https://rhyvia.app/api/v1/media/33333333-3333-4333-8333-333333333301/url'),
+        { params: Promise.resolve({ mediaId: '33333333-3333-4333-8333-333333333301' }) }
+      );
+      expect(url503.status).toBe(503);
+      expect(url503.headers.get('cache-control')).toContain('no-store');
+      expect(url503.headers.get('vary')).toContain('Authorization');
+      const urlBody = await url503.json();
+      expect(urlBody.code).toBe('UNCONFIGURED');
+      expect(urlBody.error).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
+      expect(urlBody.error).not.toContain('CLOUDFLARE_R2');
+      expect(urlBody.error).not.toContain('rhyvia');
+
+      const auth503 = await uploadAuthorizationsRoute(
+        new Request('https://rhyvia.app/api/v1/media/upload-authorizations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        })
+      );
+      expect(auth503.status).toBe(503);
+      expect(auth503.headers.get('cache-control')).toContain('no-store');
+      const authBody = await auth503.json();
+      expect(authBody.error).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
+
+      // 2. /complete parses JSON payload even when Content-Length header is omitted (HTTP/2 / chunked)
+      const routeHarness = createHarness();
+      const venueId = '77777777-7777-4777-8777-777777777740';
+      const vpAuth = await routeHarness.service.authorizeUpload(USER_A, {
+        purpose: 'venue_photo',
+        mimeType: 'image/png',
+        byteSize: 2048,
+        clientRequestId: '96000000-0000-4000-8000-000000000001',
+        entityId: venueId,
+      });
+      expect(vpAuth.ok).toBe(true);
+      if (!vpAuth.ok) return;
+      await routeHarness.provider.putObject({
+        objectKey: vpAuth.data.objectKey,
+        body: buildTestPng(400, 400),
+        contentType: 'image/png',
+        cacheControl: 'public, max-age=31536000, immutable',
+      });
+      cfgSpy.mockReturnValue({ ok: true, service: routeHarness.service });
+
+      // Construct Request with JSON body and explicitly NO Content-Length header
+      const chunkedReq = new Request(
+        `https://rhyvia.app/api/v1/media/${vpAuth.data.mediaId}/complete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ photoType: 'cabinet', caption: 'Chunked upload' }),
+        }
+      );
+      expect(chunkedReq.headers.get('content-length')).toBeNull();
+      const completeRes = await completeMediaRoute(chunkedReq, {
+        params: Promise.resolve({ mediaId: vpAuth.data.mediaId }),
+      });
+      expect(completeRes.status).toBe(200);
+      expect(completeRes.headers.get('cache-control')).toContain('no-store');
+      // Venue photo was actually attached (photoType was NOT silently dropped)
+      expect(routeHarness.repo.venuePhotos.size).toBe(1);
+
+      // Malformed JSON without Content-Length returns 400 with private no-store headers
+      const badJsonRes = await completeMediaRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuth.data.mediaId}/complete`, {
+          method: 'POST',
+          body: '{broken-json',
+        }),
+        { params: Promise.resolve({ mediaId: vpAuth.data.mediaId }) }
+      );
+      expect(badJsonRes.status).toBe(400);
+      expect(badJsonRes.headers.get('cache-control')).toContain('no-store');
+
+      // Oversized /complete payload fails closed with 413 and private no-store headers (DoS bound)
+      const hugeRes = await completeMediaRoute(
+        new Request(`https://rhyvia.app/api/v1/media/${vpAuth.data.mediaId}/complete`, {
+          method: 'POST',
+          body: JSON.stringify({ caption: 'a'.repeat(20_000) }),
+        }),
+        { params: Promise.resolve({ mediaId: vpAuth.data.mediaId }) }
+      );
+      expect(hugeRes.status).toBe(413);
+      expect(hugeRes.headers.get('cache-control')).toContain('no-store');
+
+      // 3. outbox-drain catches synchronous createConfiguredMediaService() throws inside try/catch
+      process.env.RHYVIA_MEDIA_WORKER_SECRET = 'test-worker-secret-at-least-32-chars-long';
+      process.env.RHYVIA_APP_ENV = 'production';
+      process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN = 'true';
+      cfgSpy.mockImplementationOnce(() => {
+        throw new Error('INVALID_SUPABASE_URL_SYNCHRONOUS_THROW');
+      });
+      const drain500 = await outboxDrainRoute(
+        new Request('https://rhyvia.app/api/v1/media/internal/outbox-drain', {
+          method: 'POST',
+          headers: { 'X-Rhyvia-Media-Worker-Secret': process.env.RHYVIA_MEDIA_WORKER_SECRET },
+        })
+      );
+      expect(drain500.status).toBe(500);
+      expect(drain500.headers.get('cache-control')).toContain('no-store');
+      const drainBody = await drain500.json();
+      expect(drainBody.code).toBe('INTERNAL_ERROR');
+      expect(drainBody.error).not.toContain('INVALID_SUPABASE_URL_SYNCHRONOUS_THROW');
+    } finally {
+      actorSpy.mockRestore();
+      cfgSpy.mockRestore();
+      if (origSecret === undefined) delete process.env.RHYVIA_MEDIA_WORKER_SECRET;
+      else process.env.RHYVIA_MEDIA_WORKER_SECRET = origSecret;
+      if (origEnv === undefined) delete process.env.RHYVIA_APP_ENV;
+      else process.env.RHYVIA_APP_ENV = origEnv;
+      if (origAllow === undefined) delete process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN;
+      else process.env.RHYVIA_ALLOW_NON_PROD_OUTBOX_DRAIN = origAllow;
     }
   });
 });
