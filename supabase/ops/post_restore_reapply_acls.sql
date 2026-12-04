@@ -41,12 +41,19 @@ BEGIN;
 
 SET search_path = public, extensions, pg_temp;
 
--- 1. Re-apply table-level revocations (202611290003 & 202612040001 / M0-SEC-L1)
+-- 1. Re-apply table-level revocations (202611290003, 202612040001 / M0-SEC-L1, & 202612040003)
 REVOKE SELECT ON TABLE public.problem_reports FROM anon;
 REVOKE SELECT ON TABLE public.venue_revisions FROM anon;
 REVOKE INSERT, UPDATE, DELETE ON TABLE public.venue_revisions FROM anon, authenticated;
 GRANT SELECT ON TABLE public.problem_reports TO authenticated, service_role;
 GRANT SELECT ON TABLE public.venue_revisions TO authenticated, service_role;
+
+REVOKE ALL ON TABLE public.media_deletion_outbox FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.media_deletion_outbox TO service_role;
+
+REVOKE ALL ON TABLE public.media_objects FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON TABLE public.media_objects TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.media_objects TO service_role;
 
 -- 2. Re-apply least-privilege EXECUTE ACLs and safe `pg_temp`-final search_path
 --    on ALL RHYVIA-owned public SECURITY DEFINER functions
@@ -62,6 +69,7 @@ DECLARE
     'enqueue_notification',
     'consume_rate_limit',
     'enforce_write_rate_limit',
+    'guard_entity_media_attach',
     'guard_problem_report_media_update',
     'handle_new_user',
     'notify_on_forum_post',
@@ -170,6 +178,30 @@ BEGIN
      OR has_table_privilege('authenticated', 'public.venue_revisions', 'UPDATE')
      OR has_table_privilege('authenticated', 'public.venue_revisions', 'DELETE') THEN
     RAISE EXCEPTION 'POST_RESTORE_ACL_VERIFY_FAILED: unauthorized table privileges remain on public.venue_revisions.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF has_table_privilege('anon', 'public.media_deletion_outbox', 'SELECT')
+     OR has_table_privilege('anon', 'public.media_deletion_outbox', 'INSERT')
+     OR has_table_privilege('anon', 'public.media_deletion_outbox', 'UPDATE')
+     OR has_table_privilege('anon', 'public.media_deletion_outbox', 'DELETE')
+     OR has_table_privilege('authenticated', 'public.media_deletion_outbox', 'SELECT')
+     OR has_table_privilege('authenticated', 'public.media_deletion_outbox', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.media_deletion_outbox', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.media_deletion_outbox', 'DELETE')
+     OR has_table_privilege('anon', 'public.media_objects', 'INSERT')
+     OR has_table_privilege('anon', 'public.media_objects', 'UPDATE')
+     OR has_table_privilege('anon', 'public.media_objects', 'DELETE')
+     OR has_table_privilege('anon', 'public.media_objects', 'TRUNCATE')
+     OR has_table_privilege('anon', 'public.media_objects', 'REFERENCES')
+     OR has_table_privilege('anon', 'public.media_objects', 'TRIGGER')
+     OR has_table_privilege('authenticated', 'public.media_objects', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.media_objects', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.media_objects', 'DELETE')
+     OR has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE')
+     OR has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES')
+     OR has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER') THEN
+    RAISE EXCEPTION 'POST_RESTORE_ACL_VERIFY_FAILED: unauthorized table privileges remain on public.media_deletion_outbox or public.media_objects.'
       USING ERRCODE = '55000';
   END IF;
 

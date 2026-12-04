@@ -63,8 +63,12 @@ DROP FUNCTION IF EXISTS public.search_nearby_venues(double precision, double pre
 -- 3. Drop RLS helper functions (after policies are removed with tables or explicitly)
 -- -----------------------------------------------------------------------------
 -- Break circular & cross-module FKs (drop triggers referencing media columns first)
+DROP TRIGGER IF EXISTS trg_profiles_guard_avatar_media ON public.profiles;
+DROP TRIGGER IF EXISTS trg_venue_photos_guard_media_attach ON public.venue_photos;
+DROP TRIGGER IF EXISTS trg_problem_reports_guard_media_attach ON public.problem_reports;
 DROP TRIGGER IF EXISTS trg_profiles_enqueue_avatar_replace ON public.profiles;
 DROP TRIGGER IF EXISTS trg_venue_photos_enqueue_media_delete ON public.venue_photos;
+DROP TRIGGER IF EXISTS trg_problem_reports_enqueue_media_delete ON public.problem_reports;
 ALTER TABLE IF EXISTS public.venue_change_requests
   DROP CONSTRAINT IF EXISTS fk_venue_change_requests_base_revision;
 ALTER TABLE IF EXISTS public.profiles
@@ -130,6 +134,7 @@ DROP FUNCTION IF EXISTS public.is_not_banned();
 DROP FUNCTION IF EXISTS public.current_user_role();
 
 DROP FUNCTION IF EXISTS public.enqueue_media_deletion_on_entity_delete();
+DROP FUNCTION IF EXISTS public.guard_entity_media_attach();
 DROP FUNCTION IF EXISTS public.notify_on_profile_security_change();
 DROP FUNCTION IF EXISTS public.notify_on_problem_report_update();
 DROP FUNCTION IF EXISTS public.notify_on_venue_change_decision();

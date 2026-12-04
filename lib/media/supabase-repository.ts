@@ -193,7 +193,13 @@ function toRepositoryError(
       httpStatus: 503,
     });
   }
-  if (error.code === '23505') {
+  if (error.code === 'P0002' || detail.includes('MEDIA_NOT_FOUND')) {
+    return new MediaProviderError('NOT_FOUND', `${context}: ${detail}`, {
+      retryable: false,
+      httpStatus: 404,
+    });
+  }
+  if (error.code === '23505' || (error.code === 'P0001' && detail.includes('MEDIA_NOT_ACTIVE'))) {
     return new MediaProviderError('CONFLICT', `${context}: ${detail}`, {
       retryable: false,
       httpStatus: 409,

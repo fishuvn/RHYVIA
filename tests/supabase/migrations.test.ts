@@ -247,6 +247,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612030001_gate_e1_security_hardening.sql',
       '202612040001_gate_e2_shield_privacy_rls.sql',
       '202612040002_gate_e2_3_outbox_bucket_scoping.sql',
+      '202612040003_gate_e_media_deletion_auth_hardening.sql',
     ]);
   });
 
@@ -442,6 +443,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     ];
     const internalTriggerFns = [
       'enforce_write_rate_limit',
+      'guard_entity_media_attach',
       'guard_problem_report_media_update',
       'handle_new_user',
       'notify_on_forum_post',
@@ -519,7 +521,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     }
 
     // 3. Service-role-only RPCs & internal triggers MUST revoke PUBLIC, anon, authenticated and grant ONLY service_role
-    const grantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql')}`;
+    const grantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql')}\n${readSql('supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql')}`;
     for (const fn of [...serviceOnlyRpcs, ...internalTriggerFns]) {
       expect(
         grantSources,
@@ -555,7 +557,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       /GRANT EXECUTE ON FUNCTION public\.is_mod_or_admin\(\) TO anon,\s*authenticated,\s*service_role;/i
     );
 
-    // 6. All 4 service-only RPCs enforce database-execution-context internal role guards (not JWT claim strings)
+    // 6. All 6 service-only RPCs enforce database-execution-context internal role guards (not JWT claim strings)
     for (const fn of serviceOnlyRpcs) {
       const def = finalDefs.get(fn);
       expect(def, `Missing final definition for ${fn}`).toBeDefined();
@@ -693,5 +695,39 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(e23Down).not.toMatch(/DROP FUNCTION IF EXISTS public\.complete_media_deletion_job/i);
     expect(e23Down).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(fullRollback).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
+
+    // Gate E Media Deletion & Attach Authorization Hardening (202612040003)
+    const eAuth = readSql('supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql');
+    const eAuthDown = readSql('supabase/rollbacks/20261204_gate_e_media_deletion_auth_hardening_down.sql');
+    expect(eAuth).toMatch(/CREATE OR REPLACE FUNCTION public\.guard_entity_media_attach\(\)/i);
+    expect(eAuth).toMatch(/SET search_path = public, extensions, pg_temp/i);
+    expect(eAuth).toContain('FOR UPDATE;');
+    expect(eAuth).toContain('FORBIDDEN_MEDIA_OWNERSHIP');
+    expect(eAuth).toContain('INVALID_MEDIA_PURPOSE');
+    expect(eAuth).toContain('MEDIA_NOT_ACTIVE');
+    expect(eAuth).toContain('INVALID_MEDIA_ENTITY_BINDING');
+    expect(eAuth).toContain('IMMUTABLE_VENUE_PHOTO_MEDIA');
+    expect(eAuth).toContain('IMMUTABLE_REPORT_FIELDS');
+    expect(eAuth).toContain('EXISTS (SELECT 1 FROM public.profiles p WHERE p.avatar_media_id = v_media_id)');
+    expect(eAuth).toContain('EXISTS (SELECT 1 FROM public.venue_photos vp WHERE vp.media_id = v_media_id)');
+    expect(eAuth).toContain('EXISTS (SELECT 1 FROM public.problem_reports pr WHERE pr.media_id = v_media_id)');
+    expect(eAuth).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/GRANT SELECT ON TABLE public\.media_objects TO anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/REVOKE ALL ON FUNCTION public\.guard_entity_media_attach\(\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/GRANT EXECUTE ON FUNCTION public\.guard_entity_media_attach\(\) TO service_role;/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_profiles_guard_avatar_media/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_venue_photos_guard_media_attach/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_problem_reports_guard_media_attach/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_problem_reports_enqueue_media_delete/i);
+    expect(postRestoreAcls).toContain("'guard_entity_media_attach'");
+    expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuthDown).toMatch(/DROP FUNCTION IF EXISTS public\.guard_entity_media_attach\(\);/i);
+    expect(eAuthDown).not.toMatch(/GRANT EXECUTE ON FUNCTION public\.enqueue_media_deletion_on_entity_delete\(\) TO[^;]*\b(?:anon|authenticated)\b/i);
+    expect(eAuthDown).toMatch(/REVOKE ALL ON FUNCTION public\.enqueue_media_deletion_on_entity_delete\(\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuthDown).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuthDown).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(fullRollback).toMatch(/DROP FUNCTION IF EXISTS public\.guard_entity_media_attach\(\);/i);
   });
 });
