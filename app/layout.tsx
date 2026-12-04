@@ -1,7 +1,13 @@
 import type { Metadata, Viewport } from 'next';
 import localFont from 'next/font/local';
+import { headers } from 'next/headers';
 import './globals.css';
 import { isSupabaseConfigured } from '@/lib/env';
+import { getMaintenanceState } from '@/lib/maintenance/server';
+import {
+  INACTIVE_MAINTENANCE_STATE,
+  MAINTENANCE_PAGE_HEADER,
+} from '@/lib/maintenance/status';
 import { getCurrentUserWithProfile } from '@/lib/supabase/server';
 import { THEME_INIT_SCRIPT } from '@/lib/theme';
 import { ThemeProvider } from '@/components/theme/ThemeProvider';
@@ -62,7 +68,11 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
   const supabaseReady = isSupabaseConfigured();
-  const { profile } = supabaseReady ? await getCurrentUserWithProfile() : { profile: null };
+  const [{ profile }, maintenance] = supabaseReady
+    ? await Promise.all([getCurrentUserWithProfile(), getMaintenanceState()])
+    : [{ profile: null }, INACTIVE_MAINTENANCE_STATE];
+  const suppressMaintenanceBanner =
+    maintenance.active && (await headers()).get(MAINTENANCE_PAGE_HEADER) === '1';
 
   return (
     <html
@@ -84,6 +94,7 @@ export default async function RootLayout({
           <SystemBanners
             supabaseConfigured={supabaseReady}
             isBanned={Boolean(profile?.is_banned)}
+            maintenance={suppressMaintenanceBanner ? INACTIVE_MAINTENANCE_STATE : maintenance}
           />
           <Navbar profile={profile} />
           <main id="main-content" className="flex-1">

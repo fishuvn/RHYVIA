@@ -4,6 +4,8 @@ import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { readMaintenanceState } from '@/lib/maintenance/server';
+import { DEFAULT_MAINTENANCE_MESSAGE } from '@/lib/maintenance/status';
 import { resolveRequestOrigin } from '@/lib/auth/origin';
 import { sanitizeNextPath } from '@/lib/auth/safe-next';
 import { fail, ok, type ActionResult } from '@/lib/errors';
@@ -117,6 +119,11 @@ export async function signUpWithEmailAction(
     return fail('UNCONFIGURED', 'Supabase authentication is not configured in this environment.');
   }
 
+  const maintenance = await readMaintenanceState(supabase);
+  if (maintenance.active) {
+    return fail('FORBIDDEN', maintenance.message ?? DEFAULT_MAINTENANCE_MESSAGE);
+  }
+
   const origin = await resolveRequestOrigin();
   const nextPath = sanitizeNextPath(parsed.data.next, '/map');
 
@@ -178,6 +185,11 @@ export async function requestPasswordResetAction(
   const supabase = await createServerSupabaseClient();
   if (!supabase) {
     return fail('UNCONFIGURED', 'Supabase authentication is not configured in this environment.');
+  }
+
+  const maintenance = await readMaintenanceState(supabase);
+  if (maintenance.active) {
+    return fail('FORBIDDEN', maintenance.message ?? DEFAULT_MAINTENANCE_MESSAGE);
   }
 
   const origin = await resolveRequestOrigin();
