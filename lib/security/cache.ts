@@ -1,3 +1,5 @@
+import { normalizeRoutePathname } from '@/lib/auth/route-policy';
+
 export const PRIVATE_NO_STORE_CACHE_CONTROL = 'private, no-store, max-age=0';
 
 const PRIVATE_PATH_PREFIXES = [
@@ -10,7 +12,7 @@ const PRIVATE_PATH_PREFIXES = [
 ] as const;
 
 export function isPrivateOrAccountPath(pathname: string): boolean {
-  const normalized = pathname.trim().toLowerCase();
+  const normalized = normalizeRoutePathname(pathname);
   return PRIVATE_PATH_PREFIXES.some(
     (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
   );
