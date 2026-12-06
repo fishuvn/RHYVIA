@@ -43,6 +43,12 @@ const eslintConfig = [
               allowTypeImports: true,
             },
             {
+              name: '@/lib/maintenance/server',
+              message:
+                'Layer boundary violation (docs/ARCHITECTURE.md): components/** must not import server maintenance loaders. Load maintenance state in app/ Server Components and pass props down.',
+              allowTypeImports: true,
+            },
+            {
               name: 'next/headers',
               message:
                 'Layer boundary violation (docs/ARCHITECTURE.md): components/** must not import next/headers. Read cookies/headers in app/ Server Components, route handlers, or actions/ and pass values down as props.',

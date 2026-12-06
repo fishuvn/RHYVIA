@@ -32,6 +32,8 @@ tags:
     description: Public cabinet-aware arcade venue discovery, detail, and geocoding endpoints.
   - name: Songs
     description: Public rhythm-game song and chart catalog search endpoints.
+  - name: Media
+    description: Server-authorized Cloudflare R2 media upload, completion, signed private delivery, and deletion lifecycle (M8).
   - name: Account
     description: Authenticated user account export and permanent deletion Edge Functions.
   - name: Internal
@@ -314,6 +316,8 @@ paths:
                   configured: { type: boolean }
         '400':
           $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimitedResponse'
         '503':
           $ref: '#/components/responses/ErrorResponse'
   /functions/v1/account-delete:
@@ -367,6 +371,152 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+  /api/v1/media/upload-authorizations:
+    post:
+      tags: [Media]
+      operationId: authorizeMediaUpload
+      summary: Allocate an opaque object key and expiring scoped upload grant (M8)
+      security:
+        - SupabaseBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [purpose, mimeType, byteSize, clientRequestId]
+              properties:
+                purpose:
+                  type: string
+                  enum: [venue_photo, avatar, report_media]
+                mimeType:
+                  type: string
+                  enum: [image/jpeg, image/png, image/webp, image/avif]
+                byteSize:
+                  type: integer
+                  minimum: 1
+                  maximum: 8388608
+                clientRequestId:
+                  type: string
+                  format: uuid
+                entityId:
+                  type: string
+                  format: uuid
+      responses:
+        '201':
+          description: Scoped expiring upload authorization created
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimitedResponse'
+  /api/v1/media/{mediaId}/complete:
+    post:
+      tags: [Media]
+      operationId: completeMediaUpload
+      summary: Verify uploaded object, strip EXIF/GPS metadata, and finalize media asset (M8)
+      security:
+        - SupabaseBearerAuth: []
+      parameters:
+        - name: mediaId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Media finalized (or idempotent replay if already ready)
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/ErrorResponse'
+  /api/v1/media/{mediaId}/url:
+    get:
+      tags: [Media]
+      operationId: resolveMediaVariantUrl
+      summary: Resolve an approved variant URL (public variant or short-lived authorized private URL)
+      security:
+        - {}
+        - SupabaseBearerAuth: []
+      parameters:
+        - name: mediaId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: variant
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [thumb, card, detail]
+            default: card
+      responses:
+        '200':
+          description: Resolved variant delivery URL
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+  /api/v1/media/{mediaId}:
+    delete:
+      tags: [Media]
+      operationId: deleteMediaObject
+      summary: Delete a media object immediately or enqueue durable retryable deletion (M8)
+      security:
+        - SupabaseBearerAuth: []
+      parameters:
+        - name: mediaId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Media object deleted (or already deleted idempotently)
+        '202':
+          description: Object deletion queued in durable outbox for retry
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+  /api/v1/media/internal/outbox-drain:
+    post:
+      tags: [Internal]
+      operationId: drainMediaDeletionOutbox
+      summary: Internal server-only media deletion outbox drain and expired pending upload sweeper (M8)
+      security:
+        - MediaWorkerSecretHeader: []
+      parameters:
+        - name: X-Rhyvia-Worker-Timestamp
+          in: header
+          required: false
+          description: Unix epoch seconds for HMAC replay protection (required when RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=true).
+          schema: { type: string }
+        - name: X-Rhyvia-Worker-Signature
+          in: header
+          required: false
+          description: Lowercase hex HMAC-SHA256 over "<timestamp>.<rawBody>" using RHYVIA_MEDIA_WORKER_SECRET.
+          schema: { type: string }
+      responses:
+        '200':
+          description: Outbox batch and expired pending-upload sweep processed (bounded batch and duration telemetry)
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
   /functions/v1/account-export:
     get:
       tags: [Account]
@@ -422,6 +572,10 @@ components:
       type: apiKey
       in: header
       name: X-Rhyvia-Webhook-Secret
+    MediaWorkerSecretHeader:
+      type: apiKey
+      in: header
+      name: x-rhyvia-media-worker-secret
   responses:
     ErrorResponse:
       description: Standardized error payload
@@ -449,6 +603,7 @@ components:
       type: object
       required: [error]
       properties:
+        code: { type: string }
         error: { type: string }
         message: { type: string }
         retryable: { type: boolean }

@@ -1,7 +1,13 @@
 import type { Metadata, Viewport } from 'next';
-import { Bricolage_Grotesque, JetBrains_Mono, Public_Sans } from 'next/font/google';
+import localFont from 'next/font/local';
+import { headers } from 'next/headers';
 import './globals.css';
 import { isSupabaseConfigured } from '@/lib/env';
+import { getMaintenanceState } from '@/lib/maintenance/server';
+import {
+  INACTIVE_MAINTENANCE_STATE,
+  MAINTENANCE_PAGE_HEADER,
+} from '@/lib/maintenance/status';
 import { getCurrentUserWithProfile } from '@/lib/supabase/server';
 import { THEME_INIT_SCRIPT } from '@/lib/theme';
 import { ThemeProvider } from '@/components/theme/ThemeProvider';
@@ -9,25 +15,31 @@ import { Navbar } from '@/components/layout/Navbar';
 import { Footer } from '@/components/layout/Footer';
 import { SystemBanners } from '@/components/layout/SystemBanners';
 
-const bricolage = Bricolage_Grotesque({
-  subsets: ['latin'],
-  weight: ['600', '700', '800'],
+const bricolage = localFont({
+  src: './fonts/bricolage-grotesque-latin-wght-normal.woff2',
+  weight: '200 800',
+  style: 'normal',
   variable: '--font-bricolage',
   display: 'swap',
+  fallback: ['ui-sans-serif', 'system-ui', 'sans-serif'],
 });
 
-const publicSans = Public_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+const publicSans = localFont({
+  src: './fonts/public-sans-latin-wght-normal.woff2',
+  weight: '100 900',
+  style: 'normal',
   variable: '--font-public-sans',
   display: 'swap',
+  fallback: ['ui-sans-serif', 'system-ui', 'sans-serif'],
 });
 
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
+const jetbrainsMono = localFont({
+  src: './fonts/jetbrains-mono-latin-wght-normal.woff2',
+  weight: '100 800',
+  style: 'normal',
   variable: '--font-jetbrains-mono',
   display: 'swap',
+  fallback: ['ui-monospace', 'SFMono-Regular', 'monospace'],
 });
 
 export const metadata: Metadata = {
@@ -56,7 +68,11 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
   const supabaseReady = isSupabaseConfigured();
-  const { profile } = supabaseReady ? await getCurrentUserWithProfile() : { profile: null };
+  const [{ profile }, maintenance] = supabaseReady
+    ? await Promise.all([getCurrentUserWithProfile(), getMaintenanceState()])
+    : [{ profile: null }, INACTIVE_MAINTENANCE_STATE];
+  const suppressMaintenanceBanner =
+    maintenance.active && (await headers()).get(MAINTENANCE_PAGE_HEADER) === '1';
 
   return (
     <html
@@ -78,6 +94,7 @@ export default async function RootLayout({
           <SystemBanners
             supabaseConfigured={supabaseReady}
             isBanned={Boolean(profile?.is_banned)}
+            maintenance={suppressMaintenanceBanner ? INACTIVE_MAINTENANCE_STATE : maintenance}
           />
           <Navbar profile={profile} />
           <main id="main-content" className="flex-1">

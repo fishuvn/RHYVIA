@@ -12,6 +12,8 @@ import {
   ok,
   type ActionResult,
 } from '@/lib/errors';
+import { createConfiguredMediaService } from '@/lib/media/supabase-repository';
+import { isSafeMediaHttpsUrl } from '@/lib/media/validation';
 import { profileUpdateSchema } from '@/lib/validation/schemas';
 
 const passwordUpdateSchema = z
@@ -122,6 +124,24 @@ export async function updatePasswordAction(
 export async function signOutAllSessionsAction(): Promise<void> {
   const supabase = await createServerSupabaseClient();
   if (supabase) {
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (user) {
+        // Purge caller's registered device push tokens before global session revocation
+        // (permitted by device_push_tokens_delete_own RLS). Fail gracefully if table is absent.
+        const { error: tokenErr } = await supabase
+          .from('device_push_tokens')
+          .delete()
+          .eq('user_id', user.id);
+        if (tokenErr && tokenErr.code !== '42P01' && tokenErr.code !== 'PGRST205') {
+          console.error('[signOutAllSessionsAction] push token cleanup error:', tokenErr.message);
+        }
+      }
+    } catch {
+      // Never block global sign-out on transient push-token cleanup errors.
+    }
     await supabase.auth.signOut({ scope: 'global' });
   }
   redirect('/auth/login');
@@ -197,4 +217,150 @@ export async function unlinkIdentityAction(
 
   revalidatePath('/profile');
   return ok({ unlinked: true });
+}
+
+const avatarUpdateSchema = z.object({
+  mediaId: z.string().uuid(),
+  avatarUrl: z.string().trim().min(1).max(500).refine(isSafeMediaHttpsUrl, {
+    message: 'Avatar URL must be a valid HTTPS URL.',
+  }),
+});
+
+export async function updateProfileAvatarAction(input: {
+  mediaId: string;
+  avatarUrl: string;
+}): Promise<ActionResult<{ avatarUrl: string }>> {
+  const { profile } = await getCurrentUserWithProfile();
+  const guard = checkWritePermission(profile);
+  if (!guard.ok) return guard;
+
+  const parsed = avatarUpdateSchema.safeParse(input);
+  if (!parsed.success) {
+    return fail('VALIDATION_ERROR', 'Invalid avatar media reference.');
+  }
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return fail('UNCONFIGURED', 'Supabase is not configured.');
+  }
+
+  const { data: mediaRecord, error: mediaErr } = await supabase
+    .from('media_objects')
+    .select('id, owner_id, purpose, status, deletion_status, variants')
+    .eq('id', parsed.data.mediaId)
+    .maybeSingle<{
+      id: string;
+      owner_id: string | null;
+      purpose: string;
+      status: string;
+      deletion_status: string;
+      variants?: Record<string, string> | null;
+    }>();
+
+  if (mediaErr) {
+    return mapSupabaseActionError('updateProfileAvatarAction', mediaErr, 'Could not verify avatar media.');
+  }
+  if (!mediaRecord || mediaRecord.owner_id !== guard.data.id) {
+    return fail('FORBIDDEN', 'You can only assign avatar media that you own.');
+  }
+  if (
+    mediaRecord.purpose !== 'avatar' ||
+    mediaRecord.status !== 'ready' ||
+    mediaRecord.deletion_status !== 'active'
+  ) {
+    return fail('VALIDATION_ERROR', 'Avatar media must be finalized and active before assignment.');
+  }
+
+  const verifiedVariants = Object.values(mediaRecord.variants ?? {}).filter(
+    (v): v is string => typeof v === 'string' && v.length > 0
+  );
+  const canonicalAvatarUrl =
+    mediaRecord.variants?.thumb ??
+    mediaRecord.variants?.card ??
+    (verifiedVariants.includes(parsed.data.avatarUrl) ? parsed.data.avatarUrl : null) ??
+    (verifiedVariants.length === 0 ? parsed.data.avatarUrl : null);
+
+  if (!canonicalAvatarUrl || !isSafeMediaHttpsUrl(canonicalAvatarUrl)) {
+    return fail('VALIDATION_ERROR', 'Avatar URL does not match verified media record.');
+  }
+
+  const { data: current } = await supabase
+    .from('profiles')
+    .select('avatar_media_id')
+    .eq('id', guard.data.id)
+    .maybeSingle<{ avatar_media_id?: string | null }>();
+
+  const { error } = await supabase
+    .from('profiles')
+    .update({
+      avatar_url: canonicalAvatarUrl,
+      avatar_media_id: mediaRecord.id,
+    })
+    .eq('id', guard.data.id);
+
+  if (error) {
+    return mapSupabaseActionError('updateProfileAvatarAction', error, 'Could not save avatar.');
+  }
+
+  if (current?.avatar_media_id && current.avatar_media_id !== mediaRecord.id) {
+    const configured = createConfiguredMediaService();
+    if (configured.ok) {
+      await configured.service.deleteMedia(guard.data, current.avatar_media_id, 'replace');
+    }
+  }
+
+  revalidatePath('/profile');
+  revalidatePath('/', 'layout');
+  return ok({ avatarUrl: canonicalAvatarUrl });
+}
+
+export async function removeProfileAvatarAction(): Promise<ActionResult<{ removed: boolean }>> {
+  const { profile } = await getCurrentUserWithProfile();
+  const guard = checkWritePermission(profile);
+  if (!guard.ok) return guard;
+
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return fail('UNCONFIGURED', 'Supabase is not configured.');
+  }
+
+  const { data: current } = await supabase
+    .from('profiles')
+    .select('avatar_media_id')
+    .eq('id', guard.data.id)
+    .maybeSingle<{ avatar_media_id?: string | null }>();
+
+  if (current?.avatar_media_id) {
+    const configured = createConfiguredMediaService();
+    if (!configured.ok) {
+      return fail(
+        'INTERNAL_ERROR',
+        'Avatar deletion requires configured media storage to avoid orphaned objects.'
+      );
+    }
+    const delResult = await configured.service.deleteMedia(
+      guard.data,
+      current.avatar_media_id,
+      'user_delete'
+    );
+    if (!delResult.ok && delResult.error.code !== 'NOT_FOUND') {
+      return fail('INTERNAL_ERROR', delResult.error.error);
+    }
+  }
+
+  const { error } = await supabase
+    .from('profiles')
+    .update({
+      avatar_url: null,
+      avatar_media_id: null,
+    })
+    .eq('id', guard.data.id);
+
+  if (error) {
+    return mapSupabaseActionError('removeProfileAvatarAction', error, 'Could not remove avatar.');
+  }
+
+  revalidatePath('/profile');
+  revalidatePath('/', 'layout');
+  return ok({ removed: true });
 }

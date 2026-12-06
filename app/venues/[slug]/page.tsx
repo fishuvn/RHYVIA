@@ -33,10 +33,8 @@ export default async function VenueDetailPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const [bundle, { profile }] = await Promise.all([
-    getVenueDetailBySlug(slug),
-    getCurrentUserWithProfile(),
-  ]);
+  const { profile } = await getCurrentUserWithProfile();
+  const bundle = await getVenueDetailBySlug(slug, profile?.id ?? null);
 
   if (!bundle) {
     notFound();

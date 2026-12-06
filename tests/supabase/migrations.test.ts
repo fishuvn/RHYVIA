@@ -242,6 +242,13 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612010001_mobile_readiness.sql',
       '202612010002_notifications_v1.sql',
       '202612020001_m3_venue_discovery.sql',
+      '202612020002_harden_rpc_execute_grants.sql',
+      '202612020003_m8_media_infrastructure.sql',
+      '202612030001_gate_e1_security_hardening.sql',
+      '202612040001_gate_e2_shield_privacy_rls.sql',
+      '202612040002_gate_e2_3_outbox_bucket_scoping.sql',
+      '202612040003_gate_e_media_deletion_auth_hardening.sql',
+      '202612050001_gate_e_a3_public_privacy_hardening.sql',
     ]);
   });
 
@@ -418,5 +425,335 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(fullRollback).toMatch(
       /DROP FUNCTION IF EXISTS public\.search_nearby_venues\([\s\S]*?integer,\s*integer,\s*integer\s*\)/i
     );
+  });
+
+  it('enforces complete SECURITY DEFINER classification, least-privilege EXECUTE grants, pinned search_path, and internal role guards', () => {
+    const migrationFiles = fs.readdirSync(MIGRATIONS_DIR).sort();
+    const allSql = migrationFiles.map((f) => readSql(`supabase/migrations/${f}`)).join('\n');
+    const hardeningSql = readSql('supabase/migrations/202612020002_harden_rpc_execute_grants.sql');
+    const hardeningDown = readSql('supabase/rollbacks/20261202_harden_rpc_execute_grants_down.sql');
+
+    // Canonical classification of every RHYVIA-owned SECURITY DEFINER function in public
+    const serviceOnlyRpcs = [
+      'claim_notification_deliveries',
+      'complete_notification_delivery',
+      'enqueue_notification',
+      'consume_rate_limit',
+      'claim_media_deletion_jobs',
+      'complete_media_deletion_job',
+    ];
+    const internalTriggerFns = [
+      'enforce_write_rate_limit',
+      'guard_entity_media_attach',
+      'guard_problem_report_media_update',
+      'handle_new_user',
+      'notify_on_forum_post',
+      'notify_on_problem_report_update',
+      'notify_on_profile_security_change',
+      'notify_on_venue_change_decision',
+      'sync_approved_venue_photos',
+      'sync_thread_reply_stats',
+      'validate_venue_photo_cabinet',
+      'enqueue_media_deletion_on_entity_delete',
+    ];
+    const authenticatedOnlyFns = [
+      'confirm_cabinet_working',
+      'toggle_forum_vote',
+      'register_push_token',
+      'mark_all_notifications_read',
+      'current_user_role',
+      'is_not_banned',
+      'is_admin',
+      'is_flaggable_problem_report',
+    ];
+    const modAdminFns = [
+      'approve_venue_change_request',
+      'reject_venue_change_request',
+      'mod_update_venue',
+      'set_venue_verified',
+      'revert_venue_revision',
+      'mod_update_problem_report',
+      'mod_resolve_content_flag',
+      'mod_upsert_song',
+      'set_user_ban',
+      'mod_upsert_game',
+    ];
+    const publicByDesignFns = [
+      'is_mod_or_admin',
+      'get_public_profiles',
+      'get_public_venue_problem_reports',
+      'get_recent_public_problem_reports',
+      'get_public_venue_revisions',
+      'venue_open_report_count',
+      'cabinet_has_open_high_report',
+    ];
+
+    const expectedAllDefiners = new Set([
+      ...serviceOnlyRpcs,
+      ...internalTriggerFns,
+      ...authenticatedOnlyFns,
+      ...modAdminFns,
+      ...publicByDesignFns,
+    ]);
+
+    // 1. Parse final definition of EVERY SECURITY DEFINER function across all migrations
+    const finalDefs = new Map<string, { header: string; body: string }>();
+    for (const block of allSql.split(/CREATE OR REPLACE FUNCTION\s+/i).slice(1)) {
+      const [header = '', rest = ''] = block.split(/AS\s+\$\$/i);
+      const body = rest.split(/\$\$;/)[0] ?? '';
+      const nameMatch = header.match(/^(?:public\.)?([a-z_]+)\s*\(/i);
+      if (!nameMatch) continue;
+      const fnName = nameMatch[1].toLowerCase();
+      if (/SECURITY DEFINER/i.test(header)) {
+        finalDefs.set(fnName, { header, body });
+      } else {
+        finalDefs.delete(fnName);
+      }
+    }
+
+    // Fail if any new SECURITY DEFINER function is added without explicit classification & grant review
+    expect([...finalDefs.keys()].sort()).toEqual([...expectedAllDefiners].sort());
+
+    // 2. Every SECURITY DEFINER function must pin search_path = public, extensions, pg_temp
+    for (const [fnName, def] of finalDefs.entries()) {
+      expect(def.header, `SECURITY DEFINER function ${fnName} missing pinned search_path + pg_temp`).toMatch(
+        /SET\s+search_path\s*=\s*public,\s*extensions,\s*pg_temp/i
+      );
+    }
+
+    // 3. Service-role-only RPCs & internal triggers MUST revoke PUBLIC, anon, authenticated and grant ONLY service_role
+    const grantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql')}\n${readSql('supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql')}`;
+    for (const fn of [...serviceOnlyRpcs, ...internalTriggerFns]) {
+      expect(
+        grantSources,
+        `Service-only function ${fn} must revoke EXECUTE from PUBLIC, anon, authenticated`
+      ).toMatch(
+        new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon,\\s*authenticated;`, 'i')
+      );
+      expect(grantSources, `Service-only function ${fn} must grant EXECUTE only to service_role`).toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO service_role;`, 'i')
+      );
+      expect(grantSources, `Service-only function ${fn} must never grant EXECUTE to anon or authenticated`).not.toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO[^;]*\\b(?:anon|authenticated)\\b`, 'i')
+      );
+    }
+
+    // 4. Authenticated-only & Mod/Admin-only functions MUST revoke PUBLIC and anon, and preserve authenticated + service_role
+    const authGrantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612040001_gate_e2_shield_privacy_rls.sql')}`;
+    for (const fn of [...authenticatedOnlyFns, ...modAdminFns]) {
+      expect(authGrantSources, `Function ${fn} must revoke EXECUTE from PUBLIC, anon`).toMatch(
+        new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon;`, 'i')
+      );
+      expect(authGrantSources, `Function ${fn} must grant EXECUTE to authenticated, service_role`).toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO authenticated,\\s*service_role;`, 'i')
+      );
+      expect(authGrantSources, `Function ${fn} must never grant EXECUTE to anon`).not.toMatch(
+        new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${fn}\\([^)]*\\) TO[^;]*\\banon\\b`, 'i')
+      );
+    }
+
+    // 5. Public-by-design RLS helper is_mod_or_admin() retains anon, authenticated, service_role (never PUBLIC)
+    expect(hardeningSql).toMatch(/REVOKE ALL ON FUNCTION public\.is_mod_or_admin\(\) FROM PUBLIC;/i);
+    expect(hardeningSql).toMatch(
+      /GRANT EXECUTE ON FUNCTION public\.is_mod_or_admin\(\) TO anon,\s*authenticated,\s*service_role;/i
+    );
+
+    // 6. All 6 service-only RPCs enforce database-execution-context internal role guards (not JWT claim strings)
+    for (const fn of serviceOnlyRpcs) {
+      const def = finalDefs.get(fn);
+      expect(def, `Missing final definition for ${fn}`).toBeDefined();
+      expect(def?.body, `${fn} missing current_setting('role', true) check`).toContain(
+        "current_setting('role', true)"
+      );
+      expect(def?.body, `${fn} missing service_role check`).toContain("'service_role'");
+      expect(def?.body, `${fn} missing session_user owner check`).toContain('session_user');
+      expect(def?.body, `${fn} missing 42501 FORBIDDEN exception`).toMatch(
+        /RAISE EXCEPTION 'FORBIDDEN' USING ERRCODE = '42501'/i
+      );
+      expect(def?.body, `${fn} must not rely on user-controlled request.jwt.claims`).not.toMatch(
+        /request\.jwt\.claim/i
+      );
+    }
+
+    // Trigger-callable helpers check pg_trigger_depth() > 0; worker-only RPCs do not allow triggers
+    expect(finalDefs.get('enqueue_notification')?.body).toContain('pg_trigger_depth() > 0');
+    expect(finalDefs.get('consume_rate_limit')?.body).toContain('pg_trigger_depth() > 0');
+    expect(finalDefs.get('consume_rate_limit')?.body).toContain('PG_CONTEXT');
+    expect(finalDefs.get('claim_notification_deliveries')?.body).not.toContain('pg_trigger_depth()');
+    expect(finalDefs.get('complete_notification_delivery')?.body).not.toContain('pg_trigger_depth()');
+
+    // 7. All authenticated & mod/admin RPCs retain internal auth.uid()/role checks
+    for (const fn of ['confirm_cabinet_working', 'toggle_forum_vote', 'register_push_token', 'mark_all_notifications_read']) {
+      expect(finalDefs.get(fn)?.body, `${fn} missing auth.uid() guard`).toContain('auth.uid()');
+    }
+    for (const fn of [
+      'approve_venue_change_request',
+      'reject_venue_change_request',
+      'mod_update_venue',
+      'set_venue_verified',
+      'revert_venue_revision',
+      'mod_update_problem_report',
+      'mod_resolve_content_flag',
+      'mod_upsert_song',
+    ]) {
+      expect(finalDefs.get(fn)?.body, `${fn} missing is_mod_or_admin() guard`).toContain('is_mod_or_admin()');
+    }
+    for (const fn of ['set_user_ban', 'mod_upsert_game']) {
+      expect(finalDefs.get(fn)?.body, `${fn} missing is_admin() guard`).toContain('is_admin()');
+    }
+
+    // 8. Paired rollback must never re-grant anon/authenticated on service-only RPCs
+    const allDownRevokes = `${hardeningDown}\n${readSql('supabase/rollbacks/20261202_m8_media_infrastructure_down.sql')}`;
+    for (const fn of serviceOnlyRpcs) {
+      expect(allDownRevokes).toMatch(
+        new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon,\\s*authenticated;`, 'i')
+      );
+    }
+  });
+
+  it('enforces M8 media infrastructure additive schema, private report invariant, outbox isolation, and paired rollback', () => {
+    const m8 = readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql');
+    const m8Down = readSql('supabase/rollbacks/20261202_m8_media_infrastructure_down.sql');
+    const fullRollback = readSql('supabase/rollback.sql');
+
+    // Additive-only: never modifies legacy storage.buckets or storage.objects
+    expect(m8).not.toMatch(/INSERT\s+INTO\s+storage\.buckets/i);
+    expect(m8).not.toMatch(/UPDATE\s+storage\.buckets/i);
+    expect(m8).not.toMatch(/ON\s+storage\.objects/i);
+
+    for (const table of ['media_objects', 'media_deletion_outbox']) {
+      expect(m8).toMatch(new RegExp(`CREATE TABLE IF NOT EXISTS\\s+public\\.${table}\\b`, 'i'));
+      expect(m8).toMatch(new RegExp(`ALTER TABLE\\s+public\\.${table}\\s+ENABLE ROW LEVEL SECURITY`, 'i'));
+      expect(m8Down).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
+      expect(fullRollback).toMatch(new RegExp(`DROP TABLE IF EXISTS\\s+public\\.${table}\\b`, 'i'));
+    }
+
+    // Server-only deletion outbox has zero client policies; media_objects has SELECT only
+    expect(m8).not.toMatch(/CREATE POLICY.*ON\s+public\.media_deletion_outbox/i);
+    expect(m8).not.toMatch(/CREATE POLICY.*ON\s+public\.media_objects[\s\S]*?FOR\s+(?:INSERT|UPDATE|DELETE)/i);
+
+    // Report privacy invariant & durable SKIP LOCKED worker claim
+    expect(m8).toContain("CHECK (purpose <> 'report_media' OR visibility = 'private')");
+    expect(m8).toMatch(/FOR UPDATE OF d SKIP LOCKED/i);
+    expect(m8).toMatch(/dead_letter/i);
+
+    // Paired down script drops all M8 functions and additive columns
+    for (const fn of [
+      'claim_media_deletion_jobs',
+      'complete_media_deletion_job',
+      'enqueue_media_deletion_on_entity_delete',
+    ]) {
+      expect(m8Down).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
+      expect(fullRollback).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
+    }
+
+    // Gate E2.3 / E2.3.1 / E2.3.3 fail-closed bucket-scoped outbox claiming + complete_media_deletion_job repair + paused down-migration
+    const e23 = readSql('supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql');
+    const e23Down = readSql('supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql');
+    expect(e23).not.toMatch(/p_provider\s+text\s+DEFAULT\s+NULL/i);
+    expect(e23).not.toMatch(/p_allowed_buckets\s+text\[\]\s+DEFAULT\s+NULL/i);
+    expect(e23).toContain('OUTBOX_PROVIDER_REQUIRED');
+    expect(e23).toContain('INVALID_OUTBOX_PROVIDER');
+    expect(e23).toContain('OUTBOX_BUCKETS_REQUIRED');
+    expect(e23).toContain('INVALID_OUTBOX_BUCKET');
+    expect(e23).toContain('MIXED_ENVIRONMENT_BUCKETS');
+    expect(e23).toContain('array_ndims(p_allowed_buckets) IS DISTINCT FROM 1');
+    expect(e23).toContain('cardinality(p_allowed_buckets)');
+    expect(e23).toContain("v_bucket ~ '(^|-)(staging|stg|preview|dev|development|test|local|sandbox|qa|uat)(-|$)'");
+    expect(e23).toMatch(/ELSE\s+v_has_prod_r2 := true;/i);
+    expect(e23).toContain('AND provider = v_provider');
+    expect(e23).toContain('AND bucket = ANY(v_buckets)');
+    expect(e23).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(e23).toMatch(/GRANT EXECUTE ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\) TO service_role;/i);
+    // H-1 & NEW-L1: Repaired complete_media_deletion_job writes valid status = 'completed', rejects NULL p_succeeded, guards terminal 'completed'
+    expect(e23).toMatch(/CREATE OR REPLACE FUNCTION public\.complete_media_deletion_job\(/i);
+    expect(e23).toContain('OUTBOX_SUCCEEDED_REQUIRED');
+    expect(e23).toContain("IF v_job.status = 'completed' THEN");
+    expect(e23).toContain("SET status = 'completed'");
+    expect(e23).not.toContain("SET status = 'succeeded'");
+    expect(e23).not.toContain('completed_at = now()');
+    expect(e23).toMatch(/REVOKE ALL ON FUNCTION public\.complete_media_deletion_job\(uuid,\s*boolean,\s*text\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(e23).toMatch(/GRANT EXECUTE ON FUNCTION public\.complete_media_deletion_job\(uuid,\s*boolean,\s*text\) TO service_role;/i);
+    // NEW-H2 + Gate E2.4.2 M0-DR-B1 & M0-SEC-L1: Post-restore ACL re-hardening script
+    // pins safe search_path (pg_temp last), revokes anon SELECT + anon/auth writes on
+    // venue_revisions, safely skips ONLY exact Supabase platform rls_auto_enable()
+    // event_trigger, and fails closed on unclassified functions (including unexpected event triggers).
+    const postRestoreAcls = readSql('supabase/ops/post_restore_reapply_acls.sql');
+    expect(postRestoreAcls).toMatch(/SET search_path = public, extensions, pg_temp;/i);
+    expect(postRestoreAcls).toMatch(/REVOKE SELECT ON TABLE public\.problem_reports FROM anon;/i);
+    expect(postRestoreAcls).toMatch(/REVOKE SELECT ON TABLE public\.venue_revisions FROM anon;/i);
+    expect(postRestoreAcls).toMatch(
+      /REVOKE INSERT, UPDATE, DELETE ON TABLE public\.venue_revisions FROM anon, authenticated;/i
+    );
+    expect(postRestoreAcls).toContain("v_rec.proname = 'rls_auto_enable'");
+    expect(postRestoreAcls).toContain("v_rec.rettype = 'event_trigger'");
+    expect(postRestoreAcls).toContain("'search_path=pg_catalog'");
+    expect(postRestoreAcls).toContain('UNCLASSIFIED_SECURITY_DEFINER');
+    expect(postRestoreAcls).toContain('POST_RESTORE_ACL_VERIFY_FAILED');
+    expect(e23Down).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
+    expect(e23Down).toContain('OUTBOX_UNSCOPED_CLAIM_DISABLED');
+    expect(e23Down).not.toMatch(/FOR UPDATE SKIP LOCKED/i);
+    expect(e23Down).not.toMatch(/DROP FUNCTION IF EXISTS public\.complete_media_deletion_job/i);
+    expect(e23Down).toMatch(/REVOKE ALL ON FUNCTION public\.claim_media_deletion_jobs\(integer,\s*integer\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(fullRollback).toMatch(/DROP FUNCTION IF EXISTS public\.claim_media_deletion_jobs\(integer,\s*integer,\s*text,\s*text\[\]\);/i);
+
+    // Gate E Media Deletion & Attach Authorization Hardening (202612040003)
+    const eAuth = readSql('supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql');
+    const eAuthDown = readSql('supabase/rollbacks/20261204_gate_e_media_deletion_auth_hardening_down.sql');
+    expect(eAuth).toMatch(/CREATE OR REPLACE FUNCTION public\.guard_entity_media_attach\(\)/i);
+    expect(eAuth).toMatch(/SET search_path = public, extensions, pg_temp/i);
+    expect(eAuth).toContain('FOR UPDATE;');
+    expect(eAuth).toContain('FORBIDDEN_MEDIA_OWNERSHIP');
+    expect(eAuth).toContain('INVALID_MEDIA_PURPOSE');
+    expect(eAuth).toContain('MEDIA_NOT_ACTIVE');
+    expect(eAuth).toContain('INVALID_MEDIA_ENTITY_BINDING');
+    expect(eAuth).toContain('IMMUTABLE_VENUE_PHOTO_MEDIA');
+    expect(eAuth).toContain('IMMUTABLE_REPORT_FIELDS');
+    expect(eAuth).toContain('EXISTS (SELECT 1 FROM public.profiles p WHERE p.avatar_media_id = v_media_id)');
+    expect(eAuth).toContain('EXISTS (SELECT 1 FROM public.venue_photos vp WHERE vp.media_id = v_media_id)');
+    expect(eAuth).toContain('EXISTS (SELECT 1 FROM public.problem_reports pr WHERE pr.media_id = v_media_id)');
+    expect(eAuth).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/GRANT SELECT ON TABLE public\.media_objects TO anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/REVOKE ALL ON FUNCTION public\.guard_entity_media_attach\(\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuth).toMatch(/GRANT EXECUTE ON FUNCTION public\.guard_entity_media_attach\(\) TO service_role;/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_profiles_guard_avatar_media/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_venue_photos_guard_media_attach/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_problem_reports_guard_media_attach/i);
+    expect(eAuth).toMatch(/CREATE TRIGGER trg_problem_reports_enqueue_media_delete/i);
+    expect(eAuth).toContain('AND (v_is_privileged OR owner_id = v_expected_owner_id)');
+    expect(eAuth).toContain('AND (NEW.uploaded_by IS NULL OR NEW.uploaded_by IS NOT DISTINCT FROM OLD.uploaded_by)');
+    expect(eAuth).toContain('AND (NEW.reporter_id IS NULL OR NEW.reporter_id IS NOT DISTINCT FROM OLD.reporter_id)');
+    expect(postRestoreAcls).toContain("'guard_entity_media_attach'");
+    expect(postRestoreAcls).toContain("has_table_privilege('anon', 'public.media_deletion_outbox', 'TRUNCATE')");
+    expect(postRestoreAcls).toContain("has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRIGGER')");
+    expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuthDown).toMatch(/DROP FUNCTION IF EXISTS public\.guard_entity_media_attach\(\);/i);
+    expect(eAuthDown).not.toMatch(/GRANT EXECUTE ON FUNCTION public\.enqueue_media_deletion_on_entity_delete\(\) TO[^;]*\b(?:anon|authenticated)\b/i);
+    expect(eAuthDown).toMatch(/REVOKE ALL ON FUNCTION public\.enqueue_media_deletion_on_entity_delete\(\) FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuthDown).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(eAuthDown).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(fullRollback).toMatch(/DROP FUNCTION IF EXISTS public\.guard_entity_media_attach\(\);/i);
+
+    // Gate E A3 Public Profile, Media & Feature-Flag Privacy Hardening (202612050001)
+    const a3Priv = readSql('supabase/migrations/202612050001_gate_e_a3_public_privacy_hardening.sql');
+    const a3PrivDown = readSql('supabase/rollbacks/20261205_gate_e_a3_public_privacy_hardening_down.sql');
+    expect(a3Priv).toMatch(/BEGIN;/i);
+    expect(a3Priv).toMatch(/COMMIT;/i);
+    expect(a3Priv).toMatch(/DROP FUNCTION IF EXISTS public\.get_public_profiles\(uuid\[\]\);/i);
+    expect(a3Priv).toMatch(/SET search_path = public, extensions, pg_temp/i);
+    expect(a3Priv).not.toMatch(/p\.bio|p\.home_country|p\.created_at/i);
+    expect(a3Priv).toMatch(/REVOKE SELECT ON TABLE public\.media_objects FROM anon;/i);
+    expect(a3Priv).toMatch(/DROP POLICY IF EXISTS media_objects_select_authorized ON public\.media_objects;/i);
+    expect(a3Priv).toMatch(/CREATE POLICY media_objects_select_owner_or_mod/i);
+    expect(a3Priv).toContain("'{video_reports_enabled}'");
+    expect(a3Priv).toContain("'false'::jsonb");
+    expect(a3Priv).toMatch(/CREATE POLICY problem_reports_insert_auth[\s\S]*?media_type IS NULL OR media_type = 'image'/i);
+    expect(a3PrivDown).toMatch(/CREATE OR REPLACE FUNCTION public\.get_public_profiles/i);
+    expect(a3PrivDown).toMatch(/CREATE POLICY problem_reports_insert_auth/i);
+    expect(a3PrivDown).not.toMatch(/GRANT SELECT ON TABLE public\.media_objects TO anon/i);
+    expect(postRestoreAcls).toMatch(/GRANT SELECT ON TABLE public\.media_objects TO authenticated;/i);
+    expect(postRestoreAcls).toContain("has_table_privilege('anon', 'public.media_objects', 'SELECT')");
   });
 });

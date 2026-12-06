@@ -85,7 +85,20 @@ describe('media upload validation', () => {
       }).success
     ).toBe(false);
 
-    // Full paired video attachment -> valid
+    // Full paired image attachment -> valid
+    expect(
+      problemReportSchema.safeParse({
+        venueId: '11111111-1111-4111-8111-111111111111',
+        category: 'hardware_issue',
+        severity: 'high',
+        title: 'Touch ring dead',
+        description: 'Right side ring unresponsive during play.',
+        mediaUrl: 'https://abc.supabase.co/storage/v1/object/public/report-media/u/a.jpg',
+        mediaType: 'image',
+      }).success
+    ).toBe(true);
+
+    // Video attachment -> rejected in image-only v1
     expect(
       problemReportSchema.safeParse({
         venueId: '11111111-1111-4111-8111-111111111111',
@@ -96,7 +109,7 @@ describe('media upload validation', () => {
         mediaUrl: 'https://abc.supabase.co/storage/v1/object/public/report-media/u/a.mp4',
         mediaType: 'video',
       }).success
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it('defines RLS, user-scoped storage policies, and media constraints in migration 0004', () => {

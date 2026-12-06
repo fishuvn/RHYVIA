@@ -10,10 +10,11 @@ export const metadata: Metadata = {
 export default async function LoginPage({
   searchParams,
 }: {
-  searchParams: Promise<{ next?: string; error?: string }>;
+  searchParams: Promise<{ next?: string; error?: string; mode?: string }>;
 }) {
   const params = await searchParams;
   const nextPath = params.next ? sanitizeNextPath(params.next, '/map') : undefined;
+  const initialMode = params.mode === 'forgot' ? 'forgot' : 'signin';
 
   return (
     <div className="mx-auto flex max-w-md flex-col justify-center px-4 py-14 sm:px-6">
@@ -24,7 +25,7 @@ export default async function LoginPage({
         </p>
       </div>
       <Card className="p-6">
-        <LoginForm nextPath={nextPath} initialError={params.error} />
+        <LoginForm nextPath={nextPath} initialError={params.error} initialMode={initialMode} />
       </Card>
     </div>
   );

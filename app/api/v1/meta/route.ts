@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { isSupabaseConfigured } from '@/lib/env';
+import {
+  MAINTENANCE_NO_STORE_CACHE_CONTROL,
+  parseMaintenanceRow,
+} from '@/lib/maintenance/status';
 
 export const dynamic = 'force-dynamic';
 
@@ -54,7 +58,7 @@ const DEFAULT_META: Omit<MobileMetaResponse, 'configured'> = {
   featureFlags: {
     notificationsEnabled: true,
     mobileModerationEnabled: true,
-    videoReportsEnabled: true,
+    videoReportsEnabled: false,
   },
   updatedAt: null,
 };
@@ -74,6 +78,10 @@ interface AppConfigRow {
 
 const CACHE_HEADERS = {
   'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=300',
+};
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': MAINTENANCE_NO_STORE_CACHE_CONTROL,
 };
 
 export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
@@ -104,10 +112,11 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
     if (error || !data) {
       return NextResponse.json(
         { ...DEFAULT_META, configured: true },
-        { status: 200, headers: CACHE_HEADERS }
+        { status: 200, headers: NO_STORE_HEADERS }
       );
     }
 
+    const maintenance = parseMaintenanceRow(data);
     const flags = data.feature_flags ?? {};
     const payload: MobileMetaResponse = {
       apiVersion: 1,
@@ -121,10 +130,7 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
         androidVersionCode: data.recommended_android_version_code,
         iosBuild: data.recommended_ios_build,
       },
-      maintenance: {
-        active: Boolean(data.maintenance_active),
-        message: data.maintenance_message ?? null,
-      },
+      maintenance,
       mapStyles: {
         light: data.map_style_light_url || DEFAULT_META.mapStyles.light,
         dark: data.map_style_dark_url || DEFAULT_META.mapStyles.dark,
@@ -146,11 +152,14 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
       updatedAt: data.updated_at ?? null,
     };
 
-    return NextResponse.json(payload, { status: 200, headers: CACHE_HEADERS });
+    return NextResponse.json(payload, {
+      status: 200,
+      headers: maintenance.active ? NO_STORE_HEADERS : CACHE_HEADERS,
+    });
   } catch {
     return NextResponse.json(
       { ...DEFAULT_META, configured: true },
-      { status: 200, headers: CACHE_HEADERS }
+      { status: 200, headers: NO_STORE_HEADERS }
     );
   }
 }
