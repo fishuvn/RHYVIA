@@ -14,8 +14,11 @@ out/
 # Next.js type generation
 next-env.d.ts
 
-# Local Impeccable workspace
-.impeccable/
+# Impeccable runtime artifacts (keep config.json, design.json, surfaces/, critique/ignore.md committed)
+.impeccable/config.local.json
+.impeccable/questions/
+.impeccable/mocks/
+.impeccable/review/
 
 # Testing & coverage
 coverage/

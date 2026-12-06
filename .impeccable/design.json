@@ -1,0 +1,32 @@
+{
+  "name": "RHYVIA",
+  "world": "Daylight Editorial Cartography",
+  "mode": "light",
+  "colors": {
+    "ground": "#F6F4EF",
+    "surface": "#FFFFFF",
+    "subtle": "#EDE9E0",
+    "border": "#D9D4C8",
+    "borderStrong": "#B8B0A0",
+    "inkPrimary": "#12151C",
+    "inkSecondary": "#464C59",
+    "inkMuted": "#636978",
+    "accentPrimary": "#D9361F",
+    "accentPrimaryHover": "#B82B17",
+    "accentMap": "#1756D6",
+    "statusWorking": "#0C7A4D",
+    "statusMinor": "#9A5B00",
+    "statusBroken": "#C12232"
+  },
+  "typography": {
+    "display": "Bricolage Grotesque",
+    "body": "Public Sans",
+    "mono": "JetBrains Mono"
+  },
+  "radii": {
+    "sm": "6px",
+    "md": "10px",
+    "lg": "14px",
+    "pill": "9999px"
+  }
+}
