@@ -42,7 +42,7 @@ describe('GET /api/v1/meta', () => {
       featureFlags: {
         notificationsEnabled: true,
         mobileModerationEnabled: true,
-        videoReportsEnabled: true,
+        videoReportsEnabled: false,
       },
     });
   });

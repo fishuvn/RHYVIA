@@ -11,7 +11,7 @@ const RATE_LIMIT_MAX_REQUESTS = 30;
 const MAX_RATE_LIMIT_CLIENTS = 5000;
 const UPSTREAM_TIMEOUT_MS = 4000;
 const PHOTON_BASE_URL = 'https://photon.komoot.io/api/';
-const RHYVIA_USER_AGENT = 'RHYVIA/1.0 (https://github.com/fishuvn/maimap)';
+const RHYVIA_USER_AGENT = 'RHYVIA/1.0 (https://github.com/fishuvn/RHYVIA)';
 
 export interface GeocodeResult {
   label: string;

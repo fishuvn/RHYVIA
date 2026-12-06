@@ -38,6 +38,24 @@ describe('Public legal routes, metadata, support config & footer links (M7.9)', 
     expect(rejected.supportUrl).toBeNull();
     expect(rejected.supportEmail).toBeNull();
 
+    // Reject loopback, RFC1918 private hosts, RFC 2606 TLDs, and mailto query injection
+    for (const badEnv of [
+      { NEXT_PUBLIC_SUPPORT_URL: 'https://localhost/support' },
+      { NEXT_PUBLIC_SUPPORT_URL: 'https://127.0.0.1/support' },
+      { NEXT_PUBLIC_SUPPORT_URL: 'https://192.168.1.5/support' },
+      { NEXT_PUBLIC_SUPPORT_URL: 'https://169.254.169.254/latest/meta-data' },
+      { NEXT_PUBLIC_SUPPORT_URL: 'https://100.64.0.1/support' },
+      { NEXT_PUBLIC_SUPPORT_URL: 'https://intranet/support' },
+      { NEXT_PUBLIC_SUPPORT_URL: 'https://help.rhyvia.test/support' },
+      { NEXT_PUBLIC_SUPPORT_EMAIL: 'ops@rhyvia.invalid' },
+      { NEXT_PUBLIC_SUPPORT_EMAIL: 'ops@rhyvia.test' },
+      { NEXT_PUBLIC_SUPPORT_EMAIL: 'ops@rhyvia.org?subject=injected' },
+      { NEXT_PUBLIC_SUPPORT_EMAIL: 'a@rhyvia.org,b@rhyvia.org' },
+    ]) {
+      const res = resolveSupportContact(badEnv);
+      expect(res.configured, `Should reject ${JSON.stringify(badEnv)}`).toBe(false);
+    }
+
     const valid = resolveSupportContact({
       NEXT_PUBLIC_SUPPORT_URL: 'https://help.rhyvia.org/support',
       NEXT_PUBLIC_SUPPORT_EMAIL: 'helpdesk@rhyvia.org',
@@ -54,6 +72,11 @@ describe('Public legal routes, metadata, support config & footer links (M7.9)', 
     expect(container.textContent).toContain('OpenFreeMap');
     expect(container.textContent).toContain('Zero third-party ad, tracking, or crash-reporting SDKs');
     expect(container.textContent).toContain('Support channel pending configuration');
+    expect(container.textContent).toContain('Discord and Google');
+    expect(container.textContent).toContain('localStorage');
+    expect(container.textContent).toContain('private, no-store');
+    expect(container.textContent).toContain('max-age=31536000, immutable');
+    expect(container.textContent).not.toContain('photos or videos');
     expect(container.textContent).not.toContain('service_role');
     expect(container.textContent).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
     expect(container.textContent).not.toContain('support@rhyvia.app');
@@ -90,7 +113,7 @@ describe('Public legal routes, metadata, support config & footer links (M7.9)', 
     );
   });
 
-  it('exposes /privacy, /terms, /account/delete, Support, and Source Code links in Footer and Delete page', () => {
+  it('exposes /privacy, /terms, /account/delete, Support, and Source Code links in Footer and Delete page, plus deleted=1 banner', async () => {
     render(<Footer />);
     expect(screen.getByRole('link', { name: 'Privacy' })).toHaveAttribute('href', '/privacy');
     expect(screen.getByRole('link', { name: 'Terms' })).toHaveAttribute('href', '/terms');
@@ -98,8 +121,12 @@ describe('Public legal routes, metadata, support config & footer links (M7.9)', 
     expect(screen.getByRole('link', { name: 'Support' })).toHaveAttribute('href', '/privacy#support');
     expect(screen.getByRole('link', { name: 'Source Code' })).toHaveAttribute('href', PUBLIC_SOURCE_REPO_URL);
 
-    render(<AccountDeleteInfoPage />);
+    render(await AccountDeleteInfoPage({ searchParams: Promise.resolve({ deleted: '1' }) }));
+    expect(screen.getByRole('status')).toHaveTextContent(/permanently deleted/i);
     expect(screen.getByRole('link', { name: 'Privacy Policy' })).toHaveAttribute('href', '/privacy');
     expect(screen.getByRole('link', { name: 'Terms of Service' })).toHaveAttribute('href', '/terms');
+    expect(screen.getByRole('link', { name: 'Open Profile Security' })).toHaveAttribute('href', '/profile?tab=security');
+    expect(screen.getByText(/What Is Queued for Asynchronous Removal/i)).toBeInTheDocument();
+    expect(screen.getByText(/max-age=31536000, immutable/i)).toBeInTheDocument();
   });
 });

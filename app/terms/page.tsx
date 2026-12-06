@@ -72,11 +72,13 @@ export default function TermsOfServicePage() {
           <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-relaxed text-ink-secondary">
             <li>
               You are solely responsible for the accuracy and lawfulness of venue edits, cabinet
-              confirmations, problem reports, photos, videos, and forum posts you submit.
+              confirmations, problem reports, uploaded photos (images only in v1), and forum posts
+              you submit.
             </li>
             <li>
-              Signed-in users may report abusive forum threads or replies. Abuse reports are kept
-              private for review and do not automatically hide reported content.
+              Signed-in users may report abusive forum threads and replies in the Web application.
+              Abuse reports are kept private for review and do not automatically hide reported
+              content.
             </li>
           </ul>
         </Card>
@@ -92,8 +94,11 @@ export default function TermsOfServicePage() {
               accounts that violate these rules.
             </li>
             <li>
-              All moderation permissions are enforced server-side. During initial release,
-              standalone forum pin, lock, and hide controls are restricted to administrators.
+              Moderation permissions are enforced server-side for authorized moderator and
+              administrator accounts. During initial release, standalone forum pin, lock, and hide
+              role assignments are operationally restricted to administrators (documented under M7.5
+              Option A; database and action guards permit both authorized moderators and
+              administrators).
             </li>
           </ul>
         </Card>

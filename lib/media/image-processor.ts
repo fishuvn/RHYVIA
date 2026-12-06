@@ -810,6 +810,79 @@ function inspectAndStripWebp(bytes: Uint8Array): {
   };
 }
 
+function containsAsciiNeedleInSlice(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  needle: string
+): boolean {
+  const nLen = needle.length;
+  if (nLen === 0 || end - start < nLen) return false;
+  const firstCode = needle.charCodeAt(0);
+  const limit = end - nLen;
+  for (let i = start; i <= limit; i += 1) {
+    if (bytes[i] !== firstCode) continue;
+    let match = true;
+    for (let j = 1; j < nLen; j += 1) {
+      if (bytes[i + j] !== needle.charCodeAt(j)) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+function fourCC(tag: string): number {
+  return (
+    ((tag.charCodeAt(0) << 24) >>> 0) +
+    ((tag.charCodeAt(1) << 16) >>> 0) +
+    ((tag.charCodeAt(2) << 8) >>> 0) +
+    (tag.charCodeAt(3) >>> 0)
+  );
+}
+
+const BOX_FTYP = fourCC('ftyp');
+const BOX_MDAT = fourCC('mdat');
+const BOX_META = fourCC('meta');
+const BOX_IPRP = fourCC('iprp');
+const BOX_IPCO = fourCC('ipco');
+const BOX_IINF = fourCC('iinf');
+const BOX_INFE = fourCC('infe');
+const BOX_IREF = fourCC('iref');
+const BOX_DINF = fourCC('dinf');
+const BOX_MOOV = fourCC('moov');
+const BOX_TRAK = fourCC('trak');
+const BOX_MDIA = fourCC('mdia');
+const BOX_MINF = fourCC('minf');
+const BOX_STBL = fourCC('stbl');
+const BOX_EDTS = fourCC('edts');
+const BOX_ISPE = fourCC('ispe');
+const BOX_EXIF = fourCC('Exif');
+const BOX_XML = fourCC('xml ');
+const BOX_BXML = fourCC('bxml');
+const BOX_UUID = fourCC('uuid');
+const BOX_UDTA = fourCC('udta');
+const BOX_COLR = fourCC('colr');
+const COLR_PROF = fourCC('prof');
+const COLR_RICC = fourCC('rICC');
+
+const AVIF_MAX_BOXES = 2048;
+const AVIF_MAX_DEPTH = 12;
+
+const AVIF_PLAIN_CONTAINERS = new Set<number>([
+  BOX_IPRP,
+  BOX_IPCO,
+  BOX_DINF,
+  BOX_MOOV,
+  BOX_TRAK,
+  BOX_MDIA,
+  BOX_MINF,
+  BOX_STBL,
+  BOX_EDTS,
+]);
+
 function inspectAvif(bytes: Uint8Array): {
   ok: true;
   width: number;
@@ -819,27 +892,149 @@ function inspectAvif(bytes: Uint8Array): {
   let width = 0;
   let height = 0;
   let hasExifOrXmp = false;
+  let sawFtyp = false;
+  let boxesVisited = 0;
+  let corruptReason: string | null = null;
 
-  // Bounded linear scan of ISO BMFF boxes for `ispe` dimensions and `Exif` metadata items
-  const limit = Math.min(bytes.length, 256 * 1024);
-  for (let i = 0; i + 8 <= limit; i += 1) {
-    const tag = asciiAt(bytes, i + 4, 4);
-    if (tag === 'ispe' && i + 20 <= bytes.length) {
-      const boxSize = readUint32BE(bytes, i);
-      if (boxSize >= 20) {
-        const w = readUint32BE(bytes, i + 12);
-        const h = readUint32BE(bytes, i + 16);
+  const walkRange = (start: number, end: number, depth: number): void => {
+    if (corruptReason) return;
+    if (depth > AVIF_MAX_DEPTH) {
+      corruptReason = 'AVIF box nesting exceeds safe limit.';
+      return;
+    }
+
+    let pos = start;
+    while (pos < end) {
+      if (end - pos < 8) {
+        corruptReason = 'Truncated ISO BMFF box header in AVIF image.';
+        return;
+      }
+
+      boxesVisited += 1;
+      if (boxesVisited > AVIF_MAX_BOXES) {
+        corruptReason = 'AVIF image exceeds maximum safe ISO BMFF box count.';
+        return;
+      }
+
+      const rawSize = readUint32BE(bytes, pos);
+      const boxType = readUint32BE(bytes, pos + 4);
+      let headerSize = 8;
+      let boxSize = rawSize;
+
+      if (rawSize === 1) {
+        if (end - pos < 16) {
+          corruptReason = 'Truncated 64-bit ISO BMFF largesize box header in AVIF image.';
+          return;
+        }
+        const hi = readUint32BE(bytes, pos + 8);
+        const lo = readUint32BE(bytes, pos + 12);
+        if (hi > 0x001fffff) {
+          corruptReason = 'AVIF 64-bit box size exceeds safe integer range.';
+          return;
+        }
+        boxSize = hi * 0x100000000 + lo;
+        headerSize = 16;
+      } else if (rawSize === 0) {
+        boxSize = end - pos;
+      }
+
+      if (boxSize < headerSize || pos + boxSize > end) {
+        corruptReason = 'Corrupt ISO BMFF box size in AVIF image.';
+        return;
+      }
+
+      const payloadStart = pos + headerSize;
+      const boxEnd = pos + boxSize;
+
+      if (depth === 0 && pos === 0 && boxType !== BOX_FTYP) {
+        corruptReason = 'AVIF image must begin with an ISO BMFF ftyp box.';
+        return;
+      }
+
+      if (boxType === BOX_FTYP) {
+        sawFtyp = true;
+      } else if (boxType === BOX_MDAT) {
+        // Never scan compressed AV1 bitstream bytes in `mdat` for metadata tags.
+      } else if (boxType === BOX_ISPE) {
+        // FullBox: 4-byte version+flags, 4-byte image_width, 4-byte image_height
+        if (boxEnd - payloadStart < 12) {
+          corruptReason = 'Truncated AVIF ispe box.';
+          return;
+        }
+        const w = readUint32BE(bytes, payloadStart + 4);
+        const h = readUint32BE(bytes, payloadStart + 8);
         if (w > 0 && h > 0) {
           width = Math.max(width, w);
           height = Math.max(height, h);
         }
+      } else if (
+        boxType === BOX_EXIF ||
+        boxType === BOX_XML ||
+        boxType === BOX_BXML ||
+        boxType === BOX_UUID ||
+        boxType === BOX_UDTA
+      ) {
+        hasExifOrXmp = true;
+      } else if (boxType === BOX_COLR) {
+        // Embedded ICC color profiles ('prof' / 'rICC') can carry unstripped metadata blobs.
+        if (boxEnd - payloadStart >= 4) {
+          const colourType = readUint32BE(bytes, payloadStart);
+          if (colourType === COLR_PROF || colourType === COLR_RICC) {
+            hasExifOrXmp = true;
+          }
+        }
+      } else if (boxType === BOX_INFE) {
+        if (
+          containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'Exif') ||
+          containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'mime') ||
+          containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'application/rdf+xml') ||
+          containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'http://ns.adobe.com/xap/1.0/') ||
+          containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'x:xmpmeta')
+        ) {
+          hasExifOrXmp = true;
+        }
+      } else if (boxType === BOX_META || boxType === BOX_IREF) {
+        // ISO BMFF `meta` and `iref` are FullBoxes (4-byte version + flags before child boxes).
+        if (boxEnd - payloadStart < 4) {
+          corruptReason =
+            boxType === BOX_META ? 'Truncated AVIF meta box.' : 'Truncated AVIF iref box.';
+          return;
+        }
+        walkRange(payloadStart + 4, boxEnd, depth + 1);
+      } else if (boxType === BOX_IINF) {
+        // ISO BMFF `iinf` is a FullBox: 4-byte version/flags + entry_count (2 bytes if v0, 4 bytes if >= v1).
+        if (boxEnd - payloadStart < 6) {
+          corruptReason = 'Truncated AVIF iinf box.';
+          return;
+        }
+        const version = bytes[payloadStart];
+        const childrenStart = payloadStart + 4 + (version === 0 ? 2 : 4);
+        if (childrenStart > boxEnd) {
+          corruptReason = 'Truncated AVIF iinf box.';
+          return;
+        }
+        walkRange(childrenStart, boxEnd, depth + 1);
+      } else if (AVIF_PLAIN_CONTAINERS.has(boxType)) {
+        walkRange(payloadStart, boxEnd, depth + 1);
+      } else if (
+        // Defensive check on unknown non-mdat metadata boxes for embedded XMP XML payloads
+        containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'application/rdf+xml') ||
+        containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'http://ns.adobe.com/xap/1.0/') ||
+        containsAsciiNeedleInSlice(bytes, payloadStart, boxEnd, 'x:xmpmeta')
+      ) {
+        hasExifOrXmp = true;
       }
-    } else if (tag === 'Exif') {
-      hasExifOrXmp = true;
-    }
-  }
 
-  if (width <= 0 || height <= 0) {
+      pos = boxEnd;
+    }
+  };
+
+  walkRange(0, bytes.length, 0);
+
+  if (corruptReason) {
+    return { ok: false, message: corruptReason };
+  }
+  if (!sawFtyp || width <= 0 || height <= 0) {
     return { ok: false, message: 'AVIF image missing valid ispe dimensions.' };
   }
   return { ok: true, width, height, hasExifOrXmp };
@@ -916,7 +1111,8 @@ export class LocalSafeImageProcessor implements MediaImageProcessor {
         return {
           ok: false,
           code: 'UNSTRIPPED_METADATA',
-          message: 'AVIF image contains embedded EXIF metadata. Strip metadata or upload JPEG/PNG/WebP.',
+          message:
+            'AVIF image contains embedded EXIF or XMP metadata. Strip metadata before uploading or upload JPEG/PNG/WebP.',
         };
       }
       width = parsed.width;

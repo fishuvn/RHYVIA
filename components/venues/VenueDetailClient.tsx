@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useTransition } from 'react';
+import { useRef, useState, useTransition } from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
@@ -34,7 +34,10 @@ import {
   submitCabinetChangeRequestAction,
   submitVenueUpdateRequestAction,
 } from '@/actions/venue-changes';
-import { uploadMediaWithM8Lifecycle } from '@/lib/media/client';
+import {
+  deleteMediaWithM8Lifecycle,
+  uploadMediaWithM8Lifecycle,
+} from '@/lib/media/client';
 import { buildCabinetDiffPayload, type DraftCabinetInput } from '@/lib/venues/cabinet-diff';
 import type { VenueDetailBundle } from '@/lib/data/venue-detail';
 import type { CabinetCondition, PaymentType } from '@/lib/types/database';
@@ -126,9 +129,12 @@ export function VenueDetailClient({
     });
   };
 
+  const reportSessionRef = useRef(0);
+
   const handleReportMediaChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    const session = reportSessionRef.current;
     setReportError(null);
     setReportMediaUploading(true);
     try {
@@ -137,22 +143,41 @@ export function VenueDetailClient({
         purpose: 'report_media',
         entityId: venue.id,
       });
+      if (session !== reportSessionRef.current) {
+        // Modal was closed/reset while upload was in flight — discard the orphaned media immediately.
+        if (res.ok) {
+          discardReportMedia(res.media.mediaId);
+        }
+        return;
+      }
       if (res.ok) {
         setReportMediaId(res.media.mediaId);
       } else {
         setReportError(res.message);
       }
     } finally {
-      setReportMediaUploading(false);
+      if (session === reportSessionRef.current) {
+        setReportMediaUploading(false);
+      }
       event.target.value = '';
     }
   };
 
-  const resetReportForm = () => {
+  const discardReportMedia = (mediaId: string | null) => {
+    if (!mediaId) return;
+    void deleteMediaWithM8Lifecycle(mediaId);
+  };
+
+  const resetReportForm = (options?: { discardMedia?: boolean }) => {
+    reportSessionRef.current += 1;
+    if (options?.discardMedia !== false && reportMediaId) {
+      discardReportMedia(reportMediaId);
+    }
     setReportTitle('');
     setReportDescription('');
     setReportCabinetId('');
     setReportMediaId(null);
+    setReportMediaUploading(false);
     setReportTurnstileToken('');
     setReportTurnstileReset((n) => n + 1);
     setReportError(null);
@@ -177,7 +202,7 @@ export function VenueDetailClient({
       });
       if (res.ok) {
         setReportModalOpen(false);
-        resetReportForm();
+        resetReportForm({ discardMedia: false });
         setActiveTab('reports');
         setFeedback({ type: 'ok', text: 'Problem report published immediately.' });
       } else {
@@ -1024,6 +1049,7 @@ export function VenueDetailClient({
       <Modal
         open={reportModalOpen}
         onClose={() => {
+          if (isPending) return;
           resetReportForm();
           setReportModalOpen(false);
         }}
@@ -1115,13 +1141,15 @@ export function VenueDetailClient({
                 <div className="flex items-center justify-between gap-2 text-xs text-ink-secondary">
                   <span className="inline-flex items-center gap-1.5">
                     <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
-                    Private photo attached (EXIF stripped, visible only to you and moderators)
+                    Private photo attached (metadata checked, visible only to you and moderators)
                   </span>
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
+                    disabled={isPending}
                     onClick={() => {
+                      discardReportMedia(reportMediaId);
                       setReportMediaId(null);
                     }}
                   >
@@ -1164,6 +1192,7 @@ export function VenueDetailClient({
           <div className="flex justify-end gap-2 pt-2">
             <Button
               variant="secondary"
+              disabled={isPending}
               onClick={() => {
                 resetReportForm();
                 setReportModalOpen(false);

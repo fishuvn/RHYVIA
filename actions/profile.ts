@@ -124,6 +124,24 @@ export async function updatePasswordAction(
 export async function signOutAllSessionsAction(): Promise<void> {
   const supabase = await createServerSupabaseClient();
   if (supabase) {
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (user) {
+        // Purge caller's registered device push tokens before global session revocation
+        // (permitted by device_push_tokens_delete_own RLS). Fail gracefully if table is absent.
+        const { error: tokenErr } = await supabase
+          .from('device_push_tokens')
+          .delete()
+          .eq('user_id', user.id);
+        if (tokenErr && tokenErr.code !== '42P01' && tokenErr.code !== 'PGRST205') {
+          console.error('[signOutAllSessionsAction] push token cleanup error:', tokenErr.message);
+        }
+      }
+    } catch {
+      // Never block global sign-out on transient push-token cleanup errors.
+    }
     await supabase.auth.signOut({ scope: 'global' });
   }
   redirect('/auth/login');

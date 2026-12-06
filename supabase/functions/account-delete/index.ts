@@ -3,11 +3,12 @@
 // enforces sole-admin protection, removes caller Storage blobs under {uid}/,
 // deletes push tokens, and deletes auth.users via server-side service_role.
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
+import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
 import {
   enqueueMediaDeletionsIdempotently,
   evaluateAccountLifecycleOriginGuard,
   executeAccountDeletion,
+  scrubVenueChangeRequestPhotoPayload,
   type OwnedMediaRowForDeletion,
 } from '../_shared/account-lifecycle.ts';
 
@@ -29,7 +30,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 async function listAllUserFiles(
-  adminClient: ReturnType<typeof createClient>,
+  adminClient: SupabaseClient,
   bucket: 'venue-media' | 'report-media',
   userId: string
 ): Promise<string[]> {
@@ -122,9 +123,19 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   let parsedBody: { confirmation?: unknown } = {};
   try {
-    parsedBody = (await req.json()) as { confirmation?: unknown };
+    const rawBody: unknown = await req.json();
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return jsonResponse(
+        { error: 'VALIDATION_ERROR', message: 'JSON object request body is required.', retryable: false },
+        400
+      );
+    }
+    parsedBody = rawBody as { confirmation?: unknown };
   } catch {
-    return jsonResponse({ error: 'VALIDATION_ERROR', message: 'Invalid JSON request body.' }, 400);
+    return jsonResponse(
+      { error: 'VALIDATION_ERROR', message: 'Invalid JSON request body.', retryable: false },
+      400
+    );
   }
 
   const adminClient = createClient(supabaseUrl, serviceRoleKey, {
@@ -167,36 +178,56 @@ Deno.serve(async (req: Request): Promise<Response> => {
           return { failedPaths };
         },
         enqueueOwnedMediaDeletions: async (userId) => {
-          const { data: ownedMedia, error: listErr } = await adminClient
-            .from('media_objects')
-            .select('id, provider, bucket, object_key')
-            .eq('owner_id', userId)
-            .neq('deletion_status', 'deleted');
-          // Gracefully skip if M8 migration 202612020003 has not been applied yet
-          if (listErr) {
-            if (listErr.code === '42P01' || listErr.code === 'PGRST205') return { queuedCount: 0 };
-            throw listErr;
-          }
-          const rows = (ownedMedia ?? []) as OwnedMediaRowForDeletion[];
-          if (rows.length === 0) return { queuedCount: 0 };
+          // Keep <= 100 UUIDs per batch so PostgREST PATCH ?id=in.(...) stays well below 8 KB URI limits.
+          const batchSize = 100;
+          let totalQueued = 0;
+          let lastId: string | null = null;
 
-          const result = await enqueueMediaDeletionsIdempotently(rows, {
-            markMediaPendingDelete: async (ids) => {
-              const { data: markedRows, error: markErr } = await adminClient
-                .from('media_objects')
-                .update({ status: 'pending_delete', deletion_status: 'queued' })
-                .in('id', [...ids])
-                .neq('deletion_status', 'deleted')
-                .select('id');
-              if (markErr) throw markErr;
-              return ((markedRows ?? []) as Array<{ id: string }>).map((row) => row.id);
-            },
-            insertOutboxRow: async (row) => {
-              const { error } = await adminClient.from('media_deletion_outbox').insert(row);
-              return { error };
-            },
-          });
-          return { queuedCount: result.queuedCount + result.alreadyQueuedCount };
+          while (true) {
+            let query = adminClient
+              .from('media_objects')
+              .select('id, provider, bucket, object_key')
+              .eq('owner_id', userId)
+              .neq('deletion_status', 'deleted')
+              .order('id', { ascending: true })
+              .limit(batchSize);
+
+            if (lastId) {
+              query = query.gt('id', lastId);
+            }
+
+            const { data: ownedMedia, error: listErr } = await query;
+            // Gracefully skip if M8 migration 202612020003 has not been applied yet
+            if (listErr) {
+              if (listErr.code === '42P01' || listErr.code === 'PGRST205') return { queuedCount: 0 };
+              throw listErr;
+            }
+            const rows = (ownedMedia ?? []) as OwnedMediaRowForDeletion[];
+            if (rows.length === 0) break;
+
+            const result = await enqueueMediaDeletionsIdempotently(rows, {
+              markMediaPendingDelete: async (ids) => {
+                const { data: markedRows, error: markErr } = await adminClient
+                  .from('media_objects')
+                  .update({ status: 'pending_delete', deletion_status: 'queued' })
+                  .in('id', [...ids])
+                  .neq('deletion_status', 'deleted')
+                  .select('id');
+                if (markErr) throw markErr;
+                return ((markedRows ?? []) as Array<{ id: string }>).map((row) => row.id);
+              },
+              insertOutboxRow: async (row) => {
+                const { error } = await adminClient.from('media_deletion_outbox').insert(row);
+                return { error };
+              },
+            });
+            totalQueued += result.queuedCount + result.alreadyQueuedCount;
+
+            if (rows.length < batchSize) break;
+            lastId = rows[rows.length - 1].id;
+          }
+
+          return { queuedCount: totalQueued };
         },
         clearDanglingMediaReferences: async (userId) => {
           const { error: photoErr } = await adminClient
@@ -220,6 +251,45 @@ Deno.serve(async (req: Request): Promise<Response> => {
             } else {
               throw reportErr;
             }
+          }
+
+          // Scrub user-uploaded photos from all pending venue_change_requests.payload rows
+          // (keyset-paginated so accounts with >1000 pending proposals never leave stale URLs).
+          const reqBatchSize = 500;
+          let lastReqId: string | null = null;
+          while (true) {
+            let pendingQuery = adminClient
+              .from('venue_change_requests')
+              .select('id, payload')
+              .eq('submitted_by', userId)
+              .eq('status', 'pending')
+              .order('id', { ascending: true })
+              .limit(reqBatchSize);
+
+            if (lastReqId) {
+              pendingQuery = pendingQuery.gt('id', lastReqId);
+            }
+
+            const { data: pendingRequests, error: pendingReqErr } = await pendingQuery;
+            if (pendingReqErr) throw pendingReqErr;
+
+            const batch = (pendingRequests ?? []) as Array<{ id: string; payload: unknown }>;
+            if (batch.length === 0) break;
+
+            for (const reqRow of batch) {
+              const scrubbed = scrubVenueChangeRequestPhotoPayload(reqRow.payload);
+              if (!scrubbed.changed) continue;
+              const { error: scrubErr } = await adminClient
+                .from('venue_change_requests')
+                .update({ payload: scrubbed.payload })
+                .eq('id', reqRow.id)
+                .eq('submitted_by', userId)
+                .eq('status', 'pending');
+              if (scrubErr) throw scrubErr;
+            }
+
+            if (batch.length < reqBatchSize) break;
+            lastReqId = batch[batch.length - 1].id;
           }
         },
         deleteUserPushTokens: async (userId) => {
@@ -254,7 +324,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     return jsonResponse(outcome.body, 200);
-  } catch {
+  } catch (err) {
+    console.error(
+      '[account-delete] failed:',
+      err instanceof Error ? err.message : 'UNKNOWN_ERROR'
+    );
     return jsonResponse(
       {
         error: 'INTERNAL_ERROR',
