@@ -59,6 +59,80 @@ paths:
                 $ref: '#/components/schemas/MobileMetaResponse'
         '429':
           $ref: '#/components/responses/ErrorResponse'
+  /api/v1/health:
+    get:
+      tags: [Meta]
+      operationId: getOperationalHealth
+      summary: Non-secret operational health and database connectivity readiness check
+      security: []
+      parameters:
+        - name: strict
+          in: query
+          required: false
+          description: When set to "1", returns 503 if Supabase configuration is missing instead of degraded 200.
+          schema:
+            type: string
+            enum: ['0', '1']
+      responses:
+        '200':
+          description: Service healthy (or degraded in unconfigured non-strict local mode)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: private, no-store, max-age=0
+            X-Request-Id:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, status, timestamp, requestId, runtimeEnv, checks]
+                properties:
+                  ok: { type: boolean }
+                  status: { type: string, enum: [healthy, degraded, unhealthy] }
+                  timestamp: { type: string, format: date-time }
+                  requestId: { type: string }
+                  runtimeEnv: { type: string }
+                  checks:
+                    type: object
+                    required: [database, maintenance, capabilities]
+                    properties:
+                      database:
+                        type: object
+                        required: [status, latencyMs]
+                        properties:
+                          status: { type: string, enum: [ok, unconfigured, error] }
+                          latencyMs: { type: integer }
+                      maintenance:
+                        type: object
+                        required: [active]
+                        properties:
+                          active: { type: boolean }
+                      capabilities:
+                        type: object
+                        required: [mediaPipelineConfigured, turnstileConfigured, workerHmacConfigured]
+                        properties:
+                          mediaPipelineConfigured: { type: boolean }
+                          turnstileConfigured: { type: boolean }
+                          workerHmacConfigured: { type: boolean }
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
+          description: Database connectivity check failed or unconfigured in strict mode
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, status, timestamp, requestId, runtimeEnv, checks]
+                properties:
+                  ok: { type: boolean }
+                  status: { type: string, enum: [unhealthy] }
+                  timestamp: { type: string, format: date-time }
+                  requestId: { type: string }
+                  runtimeEnv: { type: string }
+                  checks: { type: object }
   /api/geocode:
     get:
       tags: [Discovery]

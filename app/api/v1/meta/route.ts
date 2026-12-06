@@ -5,6 +5,12 @@ import {
   MAINTENANCE_NO_STORE_CACHE_CONTROL,
   parseMaintenanceRow,
 } from '@/lib/maintenance/status';
+import {
+  extractSafeErrorCode,
+  logOpsEvent,
+  REQUEST_ID_HEADER,
+  resolveRequestId,
+} from '@/lib/ops/observability';
 
 export const dynamic = 'force-dynamic';
 
@@ -84,11 +90,12 @@ const NO_STORE_HEADERS = {
   'Cache-Control': MAINTENANCE_NO_STORE_CACHE_CONTROL,
 };
 
-export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
+export async function GET(request?: Request): Promise<NextResponse<MobileMetaResponse>> {
+  const requestId = resolveRequestId(request);
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       { ...DEFAULT_META, configured: false },
-      { status: 200, headers: CACHE_HEADERS }
+      { status: 200, headers: { ...CACHE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
     );
   }
 
@@ -97,7 +104,7 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
     if (!supabase) {
       return NextResponse.json(
         { ...DEFAULT_META, configured: false },
-        { status: 200, headers: CACHE_HEADERS }
+        { status: 200, headers: { ...CACHE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
       );
     }
 
@@ -110,9 +117,15 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
       .maybeSingle<AppConfigRow>();
 
     if (error || !data) {
+      if (error) {
+        logOpsEvent('warn', 'api_v1_meta_fallback', {
+          requestId,
+          errorCode: extractSafeErrorCode(error, 'META_QUERY_ERROR'),
+        });
+      }
       return NextResponse.json(
         { ...DEFAULT_META, configured: true },
-        { status: 200, headers: NO_STORE_HEADERS }
+        { status: 200, headers: { ...NO_STORE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
       );
     }
 
@@ -154,12 +167,19 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
 
     return NextResponse.json(payload, {
       status: 200,
-      headers: maintenance.active ? NO_STORE_HEADERS : CACHE_HEADERS,
+      headers: {
+        ...(maintenance.active ? NO_STORE_HEADERS : CACHE_HEADERS),
+        [REQUEST_ID_HEADER]: requestId,
+      },
     });
-  } catch {
+  } catch (err) {
+    logOpsEvent('warn', 'api_v1_meta_exception', {
+      requestId,
+      errorCode: extractSafeErrorCode(err, 'META_EXCEPTION'),
+    });
     return NextResponse.json(
       { ...DEFAULT_META, configured: true },
-      { status: 200, headers: NO_STORE_HEADERS }
+      { status: 200, headers: { ...NO_STORE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
     );
   }
 }

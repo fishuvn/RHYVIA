@@ -11,24 +11,45 @@ import {
 
 export type AppConfigQueryClient = Pick<SupabaseClient, 'from'>;
 
+const MAINTENANCE_READ_TIMEOUT_MS = 2000;
+
 /**
  * Reads `public.app_config` (id = 1) using an anon/session Supabase client (never service role).
- * Fails open to inactive maintenance when Supabase is unconfigured, the row is missing,
- * or the read fails, so transient backend issues never lock out the site with a false 503.
+ * Enforces a bounded timeout and fails open to inactive maintenance when Supabase is unconfigured,
+ * stalled, the row is missing, or the read fails, so transient backend outages never hang or lock
+ * out public routes with false 503s.
  */
 export async function readMaintenanceState(
-  supabase: AppConfigQueryClient | null
+  supabase: AppConfigQueryClient | null,
+  timeoutMs = MAINTENANCE_READ_TIMEOUT_MS
 ): Promise<MaintenanceState> {
   if (!supabase) {
     return { ...INACTIVE_MAINTENANCE_STATE };
   }
 
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const controller = new AbortController();
   try {
-    const { data, error } = await supabase
+    const baseQuery = supabase
       .from('app_config')
       .select('maintenance_active, maintenance_message')
-      .eq('id', 1)
-      .maybeSingle<MaintenanceConfigRow>();
+      .eq('id', 1);
+    const abortableQuery =
+      typeof (baseQuery as { abortSignal?: unknown }).abortSignal === 'function'
+        ? (baseQuery as unknown as { abortSignal: (s: AbortSignal) => typeof baseQuery }).abortSignal(
+            controller.signal
+          )
+        : baseQuery;
+    const queryPromise = abortableQuery.maybeSingle<MaintenanceConfigRow>();
+
+    const timeoutPromise = new Promise<{ data: null; error: { code: string } }>((resolve) => {
+      timeoutHandle = setTimeout(() => {
+        controller.abort();
+        resolve({ data: null, error: { code: 'MAINTENANCE_READ_TIMEOUT' } });
+      }, timeoutMs);
+    });
+
+    const { data, error } = await Promise.race([queryPromise, timeoutPromise]);
 
     if (error || !data) {
       return { ...INACTIVE_MAINTENANCE_STATE };
@@ -37,6 +58,10 @@ export async function readMaintenanceState(
     return parseMaintenanceRow(data);
   } catch {
     return { ...INACTIVE_MAINTENANCE_STATE };
+  } finally {
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
   }
 }
 

@@ -1,7 +1,8 @@
 # RHYVIA Staging Environment Setup & Verification Runbook (`PRE-04` / `PRE-05`)
 
 > **Scope:** Cloud staging bring-up for `https://staging.rhyvia.app` and dedicated Supabase staging project `rhyvia-staging`.
-> **Strict Safety Rule:** Staging is 100% isolated from production. Never reuse production credentials, never copy production user data, and never run remote commands against an unclassified project reference (including `.env.local`'s `dfngybicrsbgbdwcefin.supabase.co` until its environment is independently confirmed).
+> **Observed Interim State (`2026-12-06`):** `staging.rhyvia.app` has no DNS records yet; interim preview host `https://rhyvia-staging.vercel.app` is still serving stale `origin/staging` commit `4b6e820` (pre-M7.9/M8/PR #11) and shares Supabase project `dfngybicrsbgbdwcefin`. See [`POST_PR11_STABILITY_BASELINE.md`](./POST_PR11_STABILITY_BASELINE.md).
+> **Strict Safety Rule:** Target staging must be 100% isolated from production. Never reuse production credentials, never copy production user data, and never run destructive/unapproved commands against `dfngybicrsbgbdwcefin`.
 
 Machine-readable placeholder template: [`config/staging.env.template.json`](../../config/staging.env.template.json)
 Target safety guard CLI: [`scripts/staging-migrate.mjs`](../../scripts/staging-migrate.mjs)
@@ -152,6 +153,13 @@ Always run through the staging target guard (`scripts/staging-migrate.mjs`) firs
    - `202612010001_mobile_readiness.sql` (M0)
    - `202612010002_notifications_v1.sql` (M0)
    - `202612020001_m3_venue_discovery.sql` (M3 + `M3.6-CONTRACT-01`)
+   - `202612020002_harden_rpc_execute_grants.sql`
+   - `202612020003_m8_media_infrastructure.sql` (M8)
+   - `202612030001_gate_e1_security_hardening.sql` (Gate E1)
+   - `202612040001_gate_e2_shield_privacy_rls.sql` (Gate E2.1 Shield)
+   - `202612040002_gate_e2_3_outbox_bucket_scoping.sql` (Gate E2.3)
+   - `202612040003_gate_e_media_deletion_auth_hardening.sql` (Gate E Media Auth)
+   - `202612050001_gate_e_a3_public_privacy_hardening.sql` (Gate E A3)
    - `supabase/seed.sql` (14 canonical games + 5 forum categories; zero venues)
 3. **Verify catalog invariants on `rhyvia-staging`:**
    - `public_tables_without_rls = 0`
@@ -166,9 +174,10 @@ Always run through the staging target guard (`scripts/staging-migrate.mjs`) firs
 
 ## 10. Post-Provisioning Smoke-Test Checklist
 
-- [ ] `GET https://staging.rhyvia.app/api/v1/meta` returns `200` with `mapStyles.light` / `mapStyles.dark`.
-- [ ] `GET https://staging.rhyvia.app/api/venues/bounds` & `GET https://staging.rhyvia.app/api/venues/nearby` return `200` with `Cache-Control: public, s-maxage=30, stale-while-revalidate=120`.
-- [ ] Omitted `status` on `/api/venues/nearby` matches `/api/venues/bounds` (`active` + `temporarily_closed`, excludes `permanently_closed`); invalid `status=invalid` returns `400` + `Cache-Control: no-store`.
+- [ ] `GET https://staging.rhyvia.app/api/v1/health?strict=1` returns `200` (`status: "healthy"`, `checks.database.status: "ok"`) with `Cache-Control: private, no-store, max-age=0` and `X-Request-Id`.
+- [ ] `GET https://staging.rhyvia.app/api/v1/meta` returns `200` with `mapStyles.light` / `mapStyles.dark` and `featureFlags.videoReportsEnabled: false`.
+- [ ] `GET https://staging.rhyvia.app/api/venues/bounds` returns `200` with `Cache-Control: public, s-maxage=30, stale-while-revalidate=120`; `GET https://staging.rhyvia.app/api/venues/nearby` returns `200` with `Cache-Control: private, no-store, max-age=0` (protects user GPS coordinates).
+- [ ] Omitted `status` on `/api/venues/nearby` matches `/api/venues/bounds` (`active` + `temporarily_closed`, excludes `permanently_closed`); invalid `status=invalid` returns `400` (`no-store` on bounds; `private, no-store, max-age=0` on nearby).
 - [ ] Antimeridian-crossing bounds (`minLng=178&maxLng=-178`) return venues on both sides of `±180°`.
 - [ ] `GET https://staging.rhyvia.app/api/venues/<slug>` returns `200` with zero `reporter_id`, `uploaded_by`, `verified_by`, or internal moderation fields.
 - [ ] Exceeding per-IP limit returns `429` with `Retry-After` and `Cache-Control: no-store`.

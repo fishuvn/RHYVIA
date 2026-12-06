@@ -80,22 +80,50 @@ Local loopback verifier: `scripts/verify-outbox-worker.mjs` (refuses non-loopbac
 | :--- | :--- | :--- |
 | **Outbox auth & replay** | `GET` -> 405, invalid sig/expired timestamp -> 401, replay -> 409, staging guard -> 403, bucket collision -> 503 (`tests/security/gate-e2-shield.test.ts`, `tests/security/gate-e2-3-shared-env.test.ts`, `scripts/verify-outbox-worker.mjs`) | Edge/WAF header preservation (`X-Rhyvia-Worker-*`), scheduler clock sync, live multi-isolate concurrency relying on DB `FOR UPDATE SKIP LOCKED` |
 | **Outbox DB & R2 drain** | Ephemeral PG 17 `claim_media_deletion_jobs` 4-arg bucket scoping, `complete_media_deletion_job` retry/dead-letter, mock R2 provider tests | Live Cloudflare R2 SigV4 `DeleteObject` against production `rhyvia` & `rhyvia-media-private` buckets, scheduled 5-min firing, dead-letter alerting |
-| **Account export / delete** | Unit & component tests (`tests/mobile/account-lifecycle.test.ts`, `tests/components/profile-workspace.test.tsx`), bounded pagination & payload-scrub tests | Deployed `account-export` / `account-delete` Edge Functions on `dfngybicrsbgbdwcefin` invoked from `https://rhyvia.app/profile?tab=security` |
+| **Account export / delete** | Unit, component & live PostgREST 14-table schema tests (`tests/mobile/account-lifecycle.test.ts`, `tests/components/profile-workspace.test.tsx`, `scripts/test-postgrest-privacy.mjs`) | Deployed `account-export` / `account-delete` Edge Functions on `dfngybicrsbgbdwcefin` invoked from `https://rhyvia.app/profile?tab=security` |
+| **Backup & restore DR** | Isolated encrypted `pg_dump` -> `age` -> tamper rejection -> `pg_restore` -> `post_restore_reapply_acls.sql` -> live PostgREST drill (`npm run test:dr-drill`, see `docs/ops/DISASTER_RECOVERY_RUNBOOK.md`) | Live hosted Tier 0/Tier 1 backup activation (`BP-1`–`BP-4`) and hosted RPO/RTO measurement |
+| **Observability & health** | `GET /api/v1/health` (maintenance-exempt), `X-Request-Id` correlation & secret-redacting JSON logs (`lib/ops/observability.ts`, `tests/ops/observability-and-health.test.ts`) + controlled 503 failure drill | External uptime monitor polling `GET https://rhyvia.app/api/v1/health?strict=1` + Vercel log drain / alert routing |
 | **Push dispatch** | Unit tests confirming fail-closed `PUSH_DRY_RUN=true` (`tests/mobile/push-dispatch.test.ts`) | Deferred (mobile-only: FCM/APNs credentials & physical devices) |
 
 ---
 
-## 5. Remaining Blockers Split: Web-Only Launch vs. Deferred Mobile-Only
+## 5. Observability, Health Checks & Log Privacy Rules (Implemented & Verified Locally)
 
-### Remaining **Web-Only Public Launch Blockers**
-1. **Legal Finalization (Deferred by Owner):** Finalize individual/entity operator notice, correspondence address, governing law/jurisdiction, minimum age & signup consent, limitation of liability, copyright/takedown/counter-notice/repeat-infringer policy, and statutory privacy rights in `/privacy` and `/terms`, then remove `(Pre-Release Draft)` banners and `[Placeholder ...]` blocks.
-2. **Domain Email, Support & Security Disclosure Activation:** Provision monitored domain email/portal (`NEXT_PUBLIC_SUPPORT_EMAIL` / `NEXT_PUBLIC_SUPPORT_URL`), enable GitHub Private Vulnerability Reporting on `fishuvn/RHYVIA`, merge `SECURITY.md` to `main`, and author a security incident response / breach notification runbook.
-3. **Production Transactional SMTP + Web Password-Reset UX:** Select & configure custom SMTP + SPF/DKIM/DMARC in Supabase Auth; wire Web "Forgot password?" UI + PKCE recovery session exchange on `/auth/reset-password`.
-4. **Production Database Backups & Recovery Floor:** Approve and activate at least Tier 0 encrypted daily `pg_dump` (or Tier 1 Supabase Pro) + execute one verified restore drill + `post_restore_reapply_acls.sql`.
-5. **Production Infrastructure Cutover (Gate E4):** Provision production DNS (`rhyvia.app`), production Cloudflare R2 public + private buckets, live Cloudflare Turnstile keys, external signed `POST` cron for `outbox-drain`, apply pending migrations (`202612030001`..`202612050001`) after `BP-3` backup, and deploy updated `account-delete` / `account-export` Edge Functions.
+- **Health Endpoint (`GET /api/v1/health`):** Maintenance-exempt, rate-limited, `Cache-Control: private, no-store, max-age=0`, `X-Request-Id` echoed. Verifies live DB connectivity with a bounded 3s timeout (`200 healthy` vs. `503 unhealthy`; `?strict=1` fails closed when unconfigured) and reports strictly boolean non-secret capability readiness (`mediaPipelineConfigured`, `turnstileConfigured`, `workerHmacConfigured`).
+- **Correlation & Redaction (`lib/ops/observability.ts`):** All core HTTP API routes (`/api/v1/health`, `/api/v1/meta`, `/api/venues/*`, `/api/songs`, `/api/geocode`) emit sanitized `X-Request-Id` response headers and structured single-line JSON error/warning logs (`ts`, `level`, `service`, `event`, `requestId`, `httpStatus`, `errorCode`); `/api/v1/media/internal/outbox-drain` emits `requestId` in structured JSON logs and error payloads.
+- **Strict Log Privacy Policy:** `sanitizeLogFields` redacts passwords, tokens, JWTs, `Bearer` strings, `sb_secret_*` keys, AWS/R2 SigV4 URL parameters, emails, client IPs, and GPS coordinates (`lat`/`lng`). Never log raw request bodies, cookies, or signed private media URLs.
+- **Recommended External Monitoring (Zero/Low Cost at Launch):** Poll `GET https://rhyvia.app/api/v1/health?strict=1` every 1–5 minutes and alert on HTTP `503` or timeout; alert on `health_check_database_failed`, `media_outbox_drain_error`, and `media_deletion_outbox` `dead_letter >= 1`.
 
-### **Deferred Mobile-Only Blockers** (Do NOT Block Public Web Launch)
-1. Live FCM / APNs push notification credentials, `dispatch-push` scheduling (`PUSH_DRY_RUN=false`), and physical device delivery testing.
-2. Replacing `REPLACE_WITH_*` placeholders in `public/.well-known/apple-app-site-association` and `public/.well-known/assetlinks.json`.
-3. Mobile custom-scheme OAuth redirects (`rhyvia://auth/callback`), store signing keys, and Apple/Google store metadata.
-4. Apple App Store Guideline 1.2 / 4.8 mobile prerequisites (`user_blocks`, non-forum UGC flagging UI, Sign in with Apple evaluation).
+---
+
+## 6. External Service Dependency & Recovery Matrix
+
+| Service | Owner | Current Status | Staging / Local Proof | Failure & Recovery Procedure |
+| :--- | :--- | :--- | :--- | :--- |
+| **Supabase (DB, Auth, Edge Functions)** | Project Owner | `Configured` (shared `dfngybicrsbgbdwcefin` on Free tier; migrations `20261203`–`20261205` pending `BP-3`) | Local ephemeral PG 17 + PostgREST `PASS`; isolated staging `BLOCKED` | [`docs/ops/DISASTER_RECOVERY_RUNBOOK.md`](./DISASTER_RECOVERY_RUNBOOK.md) + `post_restore_reapply_acls.sql` |
+| **Vercel (Web Hosting)** | Project Owner | `Configured` (`rhyvia` preview `PASS`; `rhyvia-staging.vercel.app` stale at `4b6e820`) | PR #11 preview `PASS`; updated staging deploy `BLOCKED` (awaits owner approval) | Instant deployment rollback in Vercel Dashboard; enable `maintenance_active=true` |
+| **Cloudflare R2 & CDN** | Project Owner | `Blocked` (prod buckets & staging credentials not provisioned locally) | Mock SigV4 + PostgreSQL concurrency tests `PASS`; live staging `BLOCKED` | [`docs/media/M8_OPERATIONS_RUNBOOK.md`](../media/M8_OPERATIONS_RUNBOOK.md) (token rotation, `CLOUDFLARE_IMAGES_ENABLED=false` kill-switch) |
+| **Cloudflare Turnstile** | Project Owner | `Blocked` (live keys not provisioned locally) | Server-side unit verification `PASS`; live widget/siteverify `BLOCKED` | Rotate Turnstile secret in Vercel; verify `RHYVIA_TURNSTILE_ENFORCE=true` |
+| **Transactional SMTP & DNS (`rhyvia.app`)** | Project Owner | `Blocked` (NS still parked on `apollo/athena.dns-parking.com`; no SPF/DKIM/DMARC) | Read-only `dig`/TLS probe confirmed parked state | Switch custom SMTP credentials in Supabase Auth; update SPF/DKIM/DMARC TXT records |
+| **External Cron (`outbox-drain`)** | Project Owner | `Blocked` (placeholder template `config/workers.schedule.template.json` ready; not deployed) | Loopback HMAC verifier (`scripts/verify-outbox-worker.mjs`) + route tests `PASS` | Pause external cron during DB restore; rotate `RHYVIA_MEDIA_WORKER_SECRET` atomically |
+
+---
+
+## 7. Remaining Work Classified Against the Original Roadmap
+
+The authoritative product roadmap remains [`docs/mobile/IMPLEMENTATION_ROADMAP.md`](../mobile/IMPLEMENTATION_ROADMAP.md) (`M0`–`M7`). Remaining operational work is classified below without reordering or replacing product milestones:
+
+1. **Critical Stability Blockers (Must resolve before modifying shared/live staging DB):**
+   - Separate staging from production (`rhyvia-staging` Supabase project) **OR** approve and verify `BP-1`–`BP-3` encrypted backup before applying `202612030001`–`202612050001` to `dfngybicrsbgbdwcefin`.
+   - Deploy updated `feature/m7-9-pre-release-readiness` code to staging (replacing stale `4b6e820` on `rhyvia-staging.vercel.app`) and re-verify `/api/v1/health`, `/api/v1/meta`, `/api/venues/nearby`, `/privacy`, `/terms`, and Edge Functions.
+2. **Milestone-Specific Prerequisites (Required only when reaching dependent mobile milestones):**
+   - `M1`/`M4` mobile staging integration: dedicated staging Supabase + `staging.rhyvia.app` DNS + staging OAuth/R2 buckets.
+   - `M6` mobile push: FCM service account JSON (`PRE-10`), APNs `.p8` key (`PRE-11`), `dispatch-push` scheduling (`PUSH_DRY_RUN=false`), physical iOS/Android devices (`PRE-13`, `PRE-14`).
+   - `M7` store release: Apple Developer & Play Console IDs (`PRE-08`, `PRE-09`), `.well-known` production fingerprints, Apple Guideline 1.2 / 4.8 mobile UX prerequisites.
+3. **Production Launch Blockers (Required before public Web launch on `https://rhyvia.app`):**
+   - **Legal Finalization (Deferred by Owner):** Replace `(Pre-Release Draft)` banners and `[Placeholder ...]` blocks in `/privacy` and `/terms`.
+   - **Domain Email, Support & Security Disclosure:** Provision monitored domain email/portal (`NEXT_PUBLIC_SUPPORT_EMAIL`/`NEXT_PUBLIC_SUPPORT_URL`), enable GitHub Private Vulnerability Reporting on `fishuvn/RHYVIA`, and merge `SECURITY.md` to `main`.
+   - **Production SMTP + Web Password-Reset UX:** Configure custom SMTP + SPF/DKIM/DMARC in Supabase Auth; wire Web "Forgot password?" trigger + PKCE session exchange on `/auth/reset-password`.
+   - **Production Backups & Infra Cutover (Gate E4):** Activate Tier 0/Tier 1 backups + live drill, migrate `rhyvia.app` DNS off registrar parking, provision production R2 public/private buckets + Turnstile keys + external signed `POST` cron for `outbox-drain`, apply pending migrations, and deploy updated `account-export`/`account-delete` Edge Functions.
+4. **Post-MVP Improvements (Explicitly v1.1+):**
+   - Shared Redis/KV rate-limit store for `/api/geocode` & `/api/venues/*` (`PRE-12`), mobile bulk song importer, offline vector tile packs, watched-venue proximity alerts, and Cloudflare Images paid tier evaluation.

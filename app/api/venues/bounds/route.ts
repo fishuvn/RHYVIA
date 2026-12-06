@@ -1,5 +1,11 @@
 import { NextResponse } from 'next/server';
 import { getVenuesInBounds, parseBoundsSearchParams } from '@/lib/data/venues';
+import {
+  extractSafeErrorCode,
+  logOpsEvent,
+  REQUEST_ID_HEADER,
+  resolveRequestId,
+} from '@/lib/ops/observability';
 import { checkVenueRateLimit } from '@/lib/venues/rate-limit';
 
 export const dynamic = 'force-dynamic';
@@ -7,6 +13,7 @@ export const dynamic = 'force-dynamic';
 const PUBLIC_CACHE_CONTROL = 'public, s-maxage=30, stale-while-revalidate=120';
 
 export async function GET(request: Request): Promise<NextResponse> {
+  const requestId = resolveRequestId(request);
   const rateCheck = checkVenueRateLimit(request, { bucket: 'venues-bounds' });
   if (!rateCheck.allowed) {
     return NextResponse.json(
@@ -16,6 +23,7 @@ export async function GET(request: Request): Promise<NextResponse> {
         headers: {
           'Retry-After': String(rateCheck.retryAfterSec),
           'Cache-Control': 'no-store',
+          [REQUEST_ID_HEADER]: requestId,
         },
       }
     );
@@ -27,17 +35,21 @@ export async function GET(request: Request): Promise<NextResponse> {
   if (!parsed.ok) {
     return NextResponse.json(
       { error: parsed.error },
-      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      { status: 400, headers: { 'Cache-Control': 'no-store', [REQUEST_ID_HEADER]: requestId } }
     );
   }
 
   const result = await getVenuesInBounds(parsed.data);
 
   if (result.error) {
-    console.error('[api/venues/bounds] RPC error:', result.error);
+    logOpsEvent('error', 'api_venues_bounds_rpc_error', {
+      requestId,
+      httpStatus: 500,
+      errorCode: extractSafeErrorCode(result.error, 'BOUNDS_RPC_ERROR'),
+    });
     return NextResponse.json(
       { error: 'Failed to load venues.', venues: [], configured: result.configured },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      { status: 500, headers: { 'Cache-Control': 'no-store', [REQUEST_ID_HEADER]: requestId } }
     );
   }
 
@@ -56,6 +68,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       status: 200,
       headers: {
         'Cache-Control': result.configured ? PUBLIC_CACHE_CONTROL : 'no-store',
+        [REQUEST_ID_HEADER]: requestId,
       },
     }
   );
