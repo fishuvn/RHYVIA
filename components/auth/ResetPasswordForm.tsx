@@ -2,18 +2,47 @@
 
 import { useState, type FormEvent } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { createBrowserSupabaseClient } from '@/lib/supabase/client';
-import { Button } from '@/components/ui/Button';
+import { mapPasswordUpdateError, type RecoveryLinkError } from '@/lib/auth/recovery';
+import { Button, buttonLinkClasses } from '@/components/ui/Button';
+import { FieldLabel, Input } from '@/components/ui/Input';
 
-export function ResetPasswordForm({ configured }: { configured: boolean }) {
+export interface ResetPasswordFormProps {
+  configured: boolean;
+  hasSession?: boolean;
+  initialLinkError?: RecoveryLinkError | null;
+}
+
+const LINK_ERROR_MESSAGES: Record<RecoveryLinkError, string> = {
+  expired:
+    'This password reset link has expired. Request a new reset link and open it in the same browser.',
+  invalid:
+    'This password reset link is invalid, has already been used, or was opened in a different browser. Request a new reset link and try again.',
+  missing:
+    'Open this page from your password-reset email link to choose a new password. If your link expired or was already used, request a new one.',
+};
+
+export function ResetPasswordForm({
+  configured,
+  hasSession = false,
+  initialLinkError = null,
+}: ResetPasswordFormProps) {
+  const router = useRouter();
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [status, setStatus] = useState<'idle' | 'submitting' | 'success' | 'error'>('idle');
   const [message, setMessage] = useState<string | null>(null);
+  const [requiresNewLink, setRequiresNewLink] = useState(false);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (status === 'submitting') {
+      return;
+    }
+
     setMessage(null);
+    setRequiresNewLink(false);
 
     if (newPassword.length < 8 || newPassword.length > 128) {
       setStatus('error');
@@ -35,25 +64,55 @@ export function ResetPasswordForm({ configured }: { configured: boolean }) {
     }
 
     setStatus('submitting');
-    const { error } = await supabase.auth.updateUser({ password: newPassword });
 
-    if (error) {
+    let updateError: { code?: string | null; message?: string | null } | null = null;
+    try {
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      updateError = error;
+    } catch {
+      updateError = { message: 'network_error' };
+    }
+
+    if (updateError) {
+      const mapped = mapPasswordUpdateError(updateError);
       setStatus('error');
-      setMessage(
-        'Could not update password. Your recovery link may have expired — request a new reset email and try again.'
-      );
+      setMessage(mapped.message);
+      setRequiresNewLink(mapped.requiresNewLink);
       return;
+    }
+
+    // Revoke active sessions (including the temporary recovery session) so the user signs in
+    // cleanly with their new password. Fall back to local sign-out if global logout fails offline.
+    let signedOutGlobally = false;
+    try {
+      const { error: signOutError } = await supabase.auth.signOut({ scope: 'global' });
+      if (!signOutError) {
+        signedOutGlobally = true;
+      } else {
+        await supabase.auth.signOut({ scope: 'local' });
+      }
+    } catch {
+      try {
+        await supabase.auth.signOut({ scope: 'local' });
+      } catch {
+        // Password was already updated; still show success and prompt a fresh sign-in.
+      }
     }
 
     setStatus('success');
     setNewPassword('');
     setConfirmPassword('');
-    setMessage('Your password has been updated. You can now sign in with your new password.');
+    setMessage(
+      signedOutGlobally
+        ? 'Your password has been updated and active sessions have been signed out. Sign in with your new password.'
+        : 'Your password has been updated. Sign in with your new password.'
+    );
+    router.refresh();
   }
 
   if (!configured) {
     return (
-      <div className="rounded-lg border border-border bg-surface-subtle p-4 text-sm text-ink-secondary">
+      <div className="rounded-lg border border-line bg-subtle p-4 text-sm text-ink-secondary">
         Supabase authentication is not configured in this local environment.
       </div>
     );
@@ -64,36 +123,66 @@ export function ResetPasswordForm({ configured }: { configured: boolean }) {
       <div className="space-y-4">
         <div
           role="status"
-          className="rounded-lg border border-emerald-600/30 bg-emerald-500/10 p-4 text-sm text-ink"
+          className="rounded-lg border border-working/30 bg-working-bg px-3.5 py-3 text-sm text-working"
         >
           {message}
         </div>
-        <Link
-          href="/auth/login"
-          className="inline-flex items-center justify-center rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover"
-        >
+        <Link href="/auth/login" className={buttonLinkClasses('primary', 'lg', 'w-full')}>
           Continue to Sign In
         </Link>
       </div>
     );
   }
 
+  const effectiveLinkError: RecoveryLinkError | null =
+    initialLinkError ?? (!hasSession ? 'missing' : null);
+
+  if (effectiveLinkError) {
+    return (
+      <div className="space-y-4">
+        <div
+          role="alert"
+          className="rounded-lg border border-broken/30 bg-broken-bg px-3.5 py-3 text-sm text-broken"
+        >
+          {LINK_ERROR_MESSAGES[effectiveLinkError]}
+        </div>
+        <Link
+          href="/auth/login?mode=forgot"
+          className={buttonLinkClasses('primary', 'lg', 'w-full')}
+        >
+          Request a New Reset Link
+        </Link>
+      </div>
+    );
+  }
+
+  const errorAlertId = message ? 'reset-password-error' : undefined;
+
   return (
     <form onSubmit={handleSubmit} className="space-y-4" noValidate>
       {message ? (
         <div
+          id="reset-password-error"
           role="alert"
-          className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-ink"
+          className="space-y-2 rounded-lg border border-broken/30 bg-broken-bg px-3.5 py-2.5 text-sm text-broken"
         >
-          {message}
+          <p>{message}</p>
+          {requiresNewLink ? (
+            <p>
+              <Link
+                href="/auth/login?mode=forgot"
+                className="font-semibold text-cobalt hover:underline"
+              >
+                Request a new reset link
+              </Link>
+            </p>
+          ) : null}
         </div>
       ) : null}
 
       <div>
-        <label htmlFor="reset-new-password" className="block text-sm font-medium text-ink">
-          New password
-        </label>
-        <input
+        <FieldLabel htmlFor="reset-new-password">New password</FieldLabel>
+        <Input
           id="reset-new-password"
           name="newPassword"
           type="password"
@@ -101,17 +190,18 @@ export function ResetPasswordForm({ configured }: { configured: boolean }) {
           required
           minLength={8}
           maxLength={128}
+          placeholder="At least 8 characters"
           value={newPassword}
           onChange={(e) => setNewPassword(e.target.value)}
-          className="mt-1.5 w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+          disabled={status === 'submitting'}
+          aria-invalid={status === 'error' && Boolean(message)}
+          aria-describedby={errorAlertId}
         />
       </div>
 
       <div>
-        <label htmlFor="reset-confirm-password" className="block text-sm font-medium text-ink">
-          Confirm new password
-        </label>
-        <input
+        <FieldLabel htmlFor="reset-confirm-password">Confirm new password</FieldLabel>
+        <Input
           id="reset-confirm-password"
           name="confirmPassword"
           type="password"
@@ -119,14 +209,17 @@ export function ResetPasswordForm({ configured }: { configured: boolean }) {
           required
           minLength={8}
           maxLength={128}
+          placeholder="Re-enter your new password"
           value={confirmPassword}
           onChange={(e) => setConfirmPassword(e.target.value)}
-          className="mt-1.5 w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+          disabled={status === 'submitting'}
+          aria-invalid={status === 'error' && Boolean(message)}
+          aria-describedby={errorAlertId}
         />
       </div>
 
-      <Button type="submit" disabled={status === 'submitting'} className="w-full">
-        {status === 'submitting' ? 'Updating password…' : 'Set New Password'}
+      <Button type="submit" disabled={status === 'submitting'} className="w-full" size="lg">
+        {status === 'submitting' ? 'Updating password...' : 'Set New Password'}
       </Button>
     </form>
   );

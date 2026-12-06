@@ -7,6 +7,7 @@ import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { readMaintenanceState } from '@/lib/maintenance/server';
 import { DEFAULT_MAINTENANCE_MESSAGE } from '@/lib/maintenance/status';
 import { resolveRequestOrigin } from '@/lib/auth/origin';
+import { buildPasswordRecoveryRedirectUrl } from '@/lib/auth/recovery';
 import { sanitizeNextPath } from '@/lib/auth/safe-next';
 import { fail, ok, type ActionResult } from '@/lib/errors';
 import { extractTrustedClientIp, verifyTurnstileToken } from '@/lib/security/turnstile';
@@ -193,12 +194,23 @@ export async function requestPasswordResetAction(
   }
 
   const origin = await resolveRequestOrigin();
-  const { error } = await supabase.auth.resetPasswordForEmail(parsed.data.email, {
-    redirectTo: `${origin}/auth/reset-password`,
-  });
+  try {
+    const { error } = await supabase.auth.resetPasswordForEmail(parsed.data.email, {
+      redirectTo: buildPasswordRecoveryRedirectUrl(origin),
+    });
 
-  if (error) {
-    console.error('[requestPasswordResetAction] reset error:', error.message);
+    if (error) {
+      console.error('[requestPasswordResetAction] reset error:', error.message);
+    }
+  } catch (err) {
+    console.error(
+      '[requestPasswordResetAction] unexpected reset error:',
+      err instanceof Error ? err.message : 'unknown error'
+    );
+    return fail(
+      'INTERNAL_ERROR',
+      'Unable to process your password reset request right now. Please try again later.'
+    );
   }
 
   // Always return a generic message to prevent account email enumeration

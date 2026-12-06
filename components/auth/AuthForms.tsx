@@ -7,10 +7,12 @@ import { FieldLabel, Input } from '@/components/ui/Input';
 import { DiscordLogo, GoogleLogo } from '@/components/ui/ProviderLogos';
 import { TurnstileWidget } from '@/components/security/TurnstileWidget';
 import {
+  requestPasswordResetAction,
   signInWithEmailAction,
   signUpWithEmailAction,
   startOAuthSignInAction,
 } from '@/actions/auth';
+import type { ActionResult } from '@/lib/errors';
 
 function OAuthButtons({ nextPath }: { nextPath?: string }) {
   const [pending, startTransition] = useTransition();
@@ -57,8 +59,138 @@ function OAuthButtons({ nextPath }: { nextPath?: string }) {
   );
 }
 
-export function LoginForm({ nextPath, initialError }: { nextPath?: string; initialError?: string }) {
+interface ResetRequestActionState {
+  attempt: number;
+  result: ActionResult<{ message: string }> | null;
+}
+
+function ForgotPasswordForm({
+  email,
+  onEmailChange,
+  onBackToSignIn,
+}: {
+  email: string;
+  onEmailChange: (value: string) => void;
+  onBackToSignIn: () => void;
+}) {
+  const [resetState, resetFormAction, isResetPending] = useActionState<
+    ResetRequestActionState,
+    FormData
+  >(
+    async (prev, formData) => {
+      const result = await requestPasswordResetAction(prev.result, formData);
+      return { attempt: prev.attempt + 1, result };
+    },
+    { attempt: 0, result: null }
+  );
+
+  const result = resetState.result;
+  const emailFieldError = result && !result.ok ? result.fieldErrors?.email?.[0] : undefined;
+
+  return (
+    <div className="space-y-4">
+      <div className="space-y-1">
+        <h2 className="font-display text-lg font-semibold tracking-tight text-ink">
+          Reset your password
+        </h2>
+        <p className="text-sm text-ink-secondary">
+          Enter the email address for your account. If an account exists, we will send a password
+          reset link to open in this browser.
+        </p>
+      </div>
+
+      {result && !result.ok ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-broken/30 bg-broken-bg px-3.5 py-2.5 text-sm text-broken"
+        >
+          {result.message}
+        </div>
+      ) : null}
+
+      {result && result.ok ? (
+        <div
+          role="status"
+          className="rounded-lg border border-working/30 bg-working-bg px-3.5 py-2.5 text-sm text-working"
+        >
+          {result.data.message}
+        </div>
+      ) : null}
+
+      <form action={resetFormAction} className="space-y-4" noValidate>
+        <div>
+          <FieldLabel htmlFor="forgot-email">Email</FieldLabel>
+          <Input
+            id="forgot-email"
+            name="email"
+            type="email"
+            autoComplete="email"
+            required
+            placeholder="player@example.com"
+            value={email}
+            onChange={(e) => onEmailChange(e.target.value)}
+            aria-invalid={Boolean(emailFieldError)}
+            aria-describedby={emailFieldError ? 'forgot-email-error' : undefined}
+          />
+          {emailFieldError ? (
+            <p id="forgot-email-error" className="mt-1 text-xs text-broken">
+              {emailFieldError}
+            </p>
+          ) : null}
+        </div>
+        <TurnstileWidget action="reset_password" resetNonce={resetState.attempt} />
+        <Button type="submit" disabled={isResetPending} className="w-full" size="lg">
+          {isResetPending ? 'Sending reset link...' : 'Send Reset Link'}
+        </Button>
+      </form>
+
+      <div className="text-center">
+        <button
+          type="button"
+          onClick={onBackToSignIn}
+          className="cursor-pointer rounded-xs text-sm font-semibold text-cobalt hover:underline"
+        >
+          Back to sign in
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function LoginForm({
+  nextPath,
+  initialError,
+  initialMode = 'signin',
+}: {
+  nextPath?: string;
+  initialError?: string;
+  initialMode?: 'signin' | 'forgot';
+}) {
   const [state, formAction, isPending] = useActionState(signInWithEmailAction, null);
+  const [mode, setMode] = useState<'signin' | 'forgot'>(initialMode);
+  const [emailDraft, setEmailDraft] = useState('');
+
+  if (mode === 'forgot') {
+    return (
+      <div className="space-y-6">
+        <ForgotPasswordForm
+          email={emailDraft}
+          onEmailChange={setEmailDraft}
+          onBackToSignIn={() => setMode('signin')}
+        />
+
+        <p className="text-center text-sm text-ink-secondary">
+          New to RHYVIA?{' '}
+          <Link
+            href={nextPath ? `/auth/register?next=${encodeURIComponent(nextPath)}` : '/auth/register'}
+            className="font-semibold text-cobalt hover:underline"
+          >
+            Create an account
+          </Link>
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -93,10 +225,23 @@ export function LoginForm({ nextPath, initialError }: { nextPath?: string; initi
             autoComplete="email"
             required
             placeholder="player@example.com"
+            value={emailDraft}
+            onChange={(e) => setEmailDraft(e.target.value)}
           />
         </div>
         <div>
-          <FieldLabel htmlFor="login-password">Password</FieldLabel>
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <FieldLabel htmlFor="login-password" className="mb-0">
+              Password
+            </FieldLabel>
+            <button
+              type="button"
+              onClick={() => setMode('forgot')}
+              className="cursor-pointer rounded-xs text-xs font-semibold text-cobalt hover:underline"
+            >
+              Forgot password?
+            </button>
+          </div>
           <Input
             id="login-password"
             name="password"
