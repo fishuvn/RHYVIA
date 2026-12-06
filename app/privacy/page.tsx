@@ -20,10 +20,13 @@ export default function PrivacyPolicyPage() {
           Privacy Policy
         </h1>
         <p className="mt-3 text-sm leading-relaxed text-ink-secondary">
-          This notice describes how the RHYVIA Web, Android, and Apple applications handle your
-          data based on the current platform implementation. Formal legal-entity details and
-          jurisdiction-specific statutory disclosures remain pending legal review prior to general
-          production launch.
+          This pre-release draft notice describes how the RHYVIA Web application (and future mobile
+          clients when released) currently handles your data based on the actual codebase
+          implementation. RHYVIA is currently operated as an individual pre-release project
+          (attribution per <code className="font-mono text-xs">NOTICE</code>: Pham Minh Duc /{' '}
+          <code className="font-mono text-xs">fishuvn</code>). Formal legal-controller
+          identification, correspondence address, governing jurisdiction, and statutory privacy
+          disclosures remain pending legal review prior to general production launch.
         </p>
       </div>
 
@@ -37,7 +40,7 @@ export default function PrivacyPolicyPage() {
               <dt className="font-semibold text-ink">Account &amp; Authentication Data</dt>
               <dd>
                 Email address, authentication credentials (hashed and managed by Supabase Auth), and
-                optional linked OAuth provider identifiers (such as Discord when enabled) used to
+                optional linked OAuth provider identifiers (Discord and Google when enabled) used to
                 authenticate your session and protect your account.
               </dd>
             </div>
@@ -54,8 +57,8 @@ export default function PrivacyPolicyPage() {
               <dt className="font-semibold text-ink">Venue Contributions &amp; Problem Reports</dt>
               <dd>
                 Submitted venue proposals, cabinet working confirmations, problem reports,
-                associated uploaded photos or videos, and review notes used to keep arcade and
-                cabinet availability accurate.
+                associated uploaded photos (images only in v1), and review notes used to keep arcade
+                and cabinet availability accurate.
               </dd>
             </div>
             <div>
@@ -84,9 +87,26 @@ export default function PrivacyPolicyPage() {
             <div>
               <dt className="font-semibold text-ink">Transient Location Queries</dt>
               <dd>
-                When you explicitly request nearby arcades, your coordinates are sent transiently to
-                compute nearby results and are never stored in the RHYVIA database. Background
-                location is never requested.
+                When you explicitly request nearby arcades, your browser requests one-shot
+                foreground geolocation and sends coordinates transiently to{' '}
+                <code className="font-mono text-xs">/api/venues/nearby</code> (which responds with{' '}
+                <code className="font-mono text-xs">private, no-store</code> cache headers so
+                coordinates are not stored in shared CDN caches). Coordinates are never stored in
+                the RHYVIA database, and background location is never requested, though standard
+                hosting HTTP request telemetry may transiently process request metadata.
+              </dd>
+            </div>
+            <div>
+              <dt className="font-semibold text-ink">Essential Cookies, Browser Storage &amp; Network Security Telemetry</dt>
+              <dd>
+                The Web application uses strictly necessary Supabase Auth session cookies to keep
+                you signed in and browser <code className="font-mono text-xs">localStorage</code>{' '}
+                (<code className="font-mono text-xs">rhyvia-theme</code>) to remember your daylight
+                or night theme preference. For abuse prevention and rate limiting, server routes
+                hold client IP addresses transiently in ephemeral memory windows, forward the client
+                IP (<code className="font-mono text-xs">remoteip</code>) to Cloudflare Turnstile
+                Siteverify on protected forms when Turnstile is enabled, and load map tiles directly
+                from OpenFreeMap in your browser.
               </dd>
             </div>
           </dl>
@@ -98,11 +118,17 @@ export default function PrivacyPolicyPage() {
           </h2>
           <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-relaxed text-ink-secondary">
             <li>
-              <strong>Public by design:</strong> Profile handles and display names (retrieved via
-              minimal public projections without account roles or ban flags), published arcade
-              listings and non-PII revision summaries, cabinet working counts, and visible forum
-              threads and replies. Public venue and problem-report endpoints omit internal reporter,
-              uploader, moderator, and media-object identifiers.
+              <strong>Public by design:</strong> Minimal public profile projections (
+              <code className="font-mono text-xs">username</code>,{' '}
+              <code className="font-mono text-xs">display_name</code>, and{' '}
+              <code className="font-mono text-xs">avatar_url</code> via{' '}
+              <code className="font-mono text-xs">get_public_profiles</code>, omitting account
+              roles, suspension flags, bio, home country, and account-creation dates), published
+              arcade listings and non-PII revision summaries, cabinet working counts, and visible
+              forum threads and replies. Public HTTP venue/report endpoints and public
+              problem-report/revision RPCs omit internal reporter, uploader, moderator, and
+              media-object identifiers, and <code className="font-mono text-xs">media_objects</code>{' '}
+              metadata is restricted to owners and authorized moderators/administrators.
             </li>
             <li>
               <strong>Private to you (and authorized non-banned moderators/administrators where needed):</strong>{' '}
@@ -112,10 +138,12 @@ export default function PrivacyPolicyPage() {
               and abuse reports (<code className="font-mono text-xs">content_flags</code>).
             </li>
             <li>
-              <strong>Moderation visibility:</strong> Abuse reports are private and never
-              automatically hide content. During initial release, moderation privileges for forum
-              pin, lock, and hide actions are restricted to administrators (documented under M7.5
-              Option A).
+              <strong>Moderation visibility:</strong> Abuse reports on Web forum threads and replies
+              are private and never automatically hide content. Moderation permissions are enforced
+              server-side for authorized moderator and administrator accounts; during initial
+              release, assigning forum pin, lock, and hide responsibilities exclusively to
+              administrators is an operational role-assignment policy (documented under M7.5 Option
+              A) rather than a separate server-side admin-only lock.
             </li>
           </ul>
         </Card>
@@ -127,8 +155,9 @@ export default function PrivacyPolicyPage() {
           <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-relaxed text-ink-secondary">
             <li>
               Push notification tokens are stored strictly server-side with row-level security,
-              omitted from account data exports, and purged automatically when you sign out, delete
-              your account, or if an account is suspended.
+              omitted from account data exports, and purged automatically on mobile sign-out, Web{' '}
+              <strong>Sign out all devices</strong>, permanent account deletion, or account
+              suspension.
             </li>
             <li>
               Live push provider delivery (FCM/APNs) is currently in dry-run / pre-release status
@@ -148,34 +177,48 @@ export default function PrivacyPolicyPage() {
           </h2>
           <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-relaxed text-ink-secondary">
             <li>
-              <strong>Self-service data export:</strong> Signed-in users can request a structured
-              JSON export of account-owned records via{' '}
-              <code className="font-mono text-xs">GET /functions/v1/account-export</code> (raw push
-              tokens redacted).
+              <strong>Self-service data export:</strong> Signed-in users can download a structured
+              JSON export of account-owned records from <strong>Profile &rarr; Security</strong> (via{' '}
+              <code className="font-mono text-xs">GET /functions/v1/account-export</code>, with raw
+              push tokens redacted). Exports include profile, linked identity providers (provider
+              and timestamp only), venue proposals, revisions, photos, media metadata, forum
+              activity, confirmations, flags, notifications, preferences, and redacted device
+              records, bounded to up to 5,000 rows per table for reliability (any truncated tables
+              are explicitly listed in <code className="font-mono text-xs">truncatedTables</code>).
             </li>
             <li>
-              <strong>Immediate deletion &amp; queued object removal:</strong> Permanent deletion via{' '}
+              <strong>Immediate deletion vs. asynchronous object removal &amp; cache expiration:</strong>{' '}
+              Permanent deletion via <strong>Profile &rarr; Security</strong> (documented at{' '}
               <Link href="/account/delete" className="font-medium text-cobalt underline underline-offset-2">
                 /account/delete
-              </Link>{' '}
-              or in-app Profile settings removes your authentication account, profile, push tokens,
-              notification inbox, preferences, forum votes, cabinet confirmations, and legacy
-              Supabase Storage files, and enqueues permanent deletion of your avatars, venue photos,
-              and private report media in the durable media deletion outbox.{' '}
+              </Link>
+              ) immediately removes your authentication account, profile, push tokens, notification
+              inbox, preferences, forum votes, cabinet confirmations, pending venue-proposal photo
+              references, and legacy Supabase Storage files, and detaches your Cloudflare R2 media
+              references while queueing R2 object deletion asynchronously in the durable{' '}
+              <code className="font-mono text-xs">media_deletion_outbox</code>. Public avatars and
+              venue photos are served with long-lived immutable cache headers (
+              <code className="font-mono text-xs">max-age=31536000, immutable</code>), so previously
+              cached CDN or browser copies are <strong>not</strong> instantly purged when an object
+              is deleted.{' '}
               <em>
                 [Pending Production Operations Setup: automated scheduled outbox-drain cron and
-                exact CDN/edge cache-invalidation lag disclosures require final production
-                verification before launch.]
+                CDN/edge cache-invalidation behavior require final production verification before
+                launch.]
               </em>
             </li>
             <li>
-              <strong>Media privacy &amp; EXIF stripping:</strong> Uploaded venue photos, profile
-              avatars, and problem-report images are validated server-side and stripped of EXIF/GPS
-              metadata. In the intended production media architecture (staged for verification, not
-              yet live in production), public venue photos and avatars are stored in a public
-              Cloudflare R2 bucket, while problem-report attachments are isolated in a separate
-              private Cloudflare R2 bucket with public access disabled and accessed only via
-              short-lived server-authorized signed URLs.
+              <strong>Media privacy &amp; metadata handling (image-only v1):</strong> Problem-report
+              video uploads are disabled for v1. JPEG, PNG, and WebP images uploaded through the M8
+              media pipeline are validated server-side and stripped of EXIF/GPS metadata (retaining
+              only a minimal synthesized orientation tag for rotated JPEGs so photos display
+              upright). AVIF images containing detected EXIF or XMP metadata are rejected rather
+              than stripped. Legacy Supabase Storage buckets retained only for pre-M8 backward
+              compatibility do not perform server-side EXIF stripping. In the intended production
+              media architecture (staged for verification, not yet live in production), public venue
+              photos and avatars are stored in a public Cloudflare R2 bucket, while problem-report
+              attachments are isolated in a separate private Cloudflare R2 bucket with public access
+              disabled and accessed only via short-lived server-authorized signed URLs.
             </li>
             <li>
               <strong>Anonymized community history:</strong> Public forum posts, threads, venue
@@ -221,9 +264,15 @@ export default function PrivacyPolicyPage() {
               </em>
             </li>
             <li>
+              <strong>Discord &amp; Google (Optional OAuth Sign-In):</strong> If you choose to sign
+              in or link an external identity via Discord or Google OAuth (when enabled), those
+              providers authenticate your sign-in and share basic account identifiers with Supabase
+              Auth.
+            </li>
+            <li>
               <strong>Transactional Email Provider [Placeholder — Pending Selection]:</strong>{' '}
-              Intended production SMTP provider (such as AWS SES or Resend) for account
-              confirmation and password-recovery emails; not yet provisioned for production.
+              Production custom SMTP provider for account confirmation and password-recovery emails
+              has not yet been selected or provisioned.
             </li>
             <li>
               <strong>OpenFreeMap &amp; OpenStreetMap:</strong> Serves vector map tiles rendered on

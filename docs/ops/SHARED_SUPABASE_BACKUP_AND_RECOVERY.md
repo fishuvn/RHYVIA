@@ -185,9 +185,10 @@ Never declare a restored database healthy until **every** check below passes:
 3. **Effective Table Privileges (never check `PUBLIC` alone):**
    - `has_table_privilege('anon', 'public.problem_reports', 'SELECT') = false`
    - `has_table_privilege('anon', 'public.venue_revisions', 'SELECT') = false`
+   - `has_table_privilege('anon', 'public.media_objects', 'SELECT') = false`
    - `INSERT`, `UPDATE`, and `DELETE` on `public.venue_revisions` return `false` for both `anon` and `authenticated` (`M0-SEC-L1`).
 4. **Effective Function ACLs & `search_path`:**
-   - All `42/42` RHYVIA-owned `SECURITY DEFINER` RPCs retain pinned `search_path = public, extensions, pg_temp`, `has_function_privilege('public', p.oid, 'EXECUTE') = false`, `service_role` `EXECUTE = true`, `anon`/`authenticated` `EXECUTE = false` on all 17 service-only RPCs, and `anon` `EXECUTE = false` on all 18 auth/mod-only RPCs.
+   - All `43/43` RHYVIA-owned `SECURITY DEFINER` RPCs retain pinned `search_path = public, extensions, pg_temp`, `has_function_privilege('public', p.oid, 'EXECUTE') = false`, `service_role` `EXECUTE = true`, `anon`/`authenticated` `EXECUTE = false` on all 18 service-only RPCs, and `anon` `EXECUTE = false` on all 18 auth/mod-only RPCs.
    - Supabase's platform-managed event-trigger function `public.rls_auto_enable()` (`RETURNS event_trigger`, `SET search_path = pg_catalog`) remains untouched (`M0-DR-B1`), and `0` unclassified `SECURITY DEFINER` functions exist.
 5. **PostgREST Role Matrix:** Verify `anon`, `user_a`, `user_b`, `moderator`, `admin`, `banned_user`, and `banned_mod` privacy/authorization boundaries before reopening traffic.
 6. **Cleanup:** Securely delete decrypted `"rhyvia_${BACKUP_ID}.dump"` / `"rhyvia_${BACKUP_ID}.restore.list"` scratch files and destroy any ephemeral containers (`docker rm -f`).
@@ -226,12 +227,14 @@ Never declare a restored database healthy until **every** check below passes:
 
 ## 7. Incident Recovery Runbook
 
-### Scenario A — Bad Migration (Gate E1, E2.1, or E2.3)
+### Scenario A — Bad Migration (Gate E1, E2.1, E2.3, E-Auth, or A3)
 1. **Pause writes / freeze workers** (pause `outbox-drain`, keep `PUSH_DRY_RUN=true`).
 2. **Apply ONLY the paired non-destructive down-migrations in strict reverse order:**
-   1. `supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql` (drops 4-arg scoped RPC, installs fail-closed 2-arg stub raising `OUTBOX_UNSCOPED_CLAIM_DISABLED`, preserves repaired `complete_media_deletion_job` and all rows)
-   2. `supabase/rollbacks/20261204_gate_e2_shield_privacy_rls_down.sql`
-   3. `supabase/rollbacks/20261203_gate_e1_security_hardening_down.sql` *(only if rolling back all three; requires 2-arg `claim_media_deletion_jobs` from step 1)*
+   1. `supabase/rollbacks/20261205_gate_e_a3_public_privacy_hardening_down.sql`
+   2. `supabase/rollbacks/20261204_gate_e_media_deletion_auth_hardening_down.sql`
+   3. `supabase/rollbacks/20261204_gate_e2_3_outbox_bucket_scoping_down.sql` (drops 4-arg scoped RPC, installs fail-closed 2-arg stub raising `OUTBOX_UNSCOPED_CLAIM_DISABLED`, preserves repaired `complete_media_deletion_job` and all rows)
+   4. `supabase/rollbacks/20261204_gate_e2_shield_privacy_rls_down.sql`
+   5. `supabase/rollbacks/20261203_gate_e1_security_hardening_down.sql` *(only if rolling back all five; requires 2-arg `claim_media_deletion_jobs` from step 3)*
 3. Roll back the Vercel deployment to the prior known-good commit and reconcile `supabase_migrations.schema_migrations`.
 4. **Never** run `supabase/rollback.sql` or `supabase db reset`.
 
@@ -250,5 +253,5 @@ Never declare a restored database healthy until **every** check below passes:
 |---|---|---|---|
 | **BP-1** | Approve creating private backup R2 bucket (`rhyvia-db-backups-private`) + write-only R2 token + offline `age` keypair | No (isolated backup storage) | **Pending owner approval** |
 | **BP-2** | Approve adding automated daily encrypted `pg_dump` GitHub Actions workflow targeting `dfngybicrsbgbdwcefin` (read-only) | `[PRODUCTION-IMPACTING]` (read load on shared DB) | **Pending owner approval** |
-| **BP-3** | Mandatory pre-migration on-demand logical backup + disposable PG 17 restore verification before applying `202612030001`, `202612040001`, `202612040002` | `[PRODUCTION-IMPACTING]` (gate before shared DB migration) | **Pending owner approval** |
+| **BP-3** | Mandatory pre-migration on-demand logical backup + disposable PG 17 restore verification before applying `202612030001`, `202612040001`, `202612040002`, `202612040003`, `202612050001` | `[PRODUCTION-IMPACTING]` (gate before shared DB migration) | **Pending owner approval** |
 | **BP-4** | Optional future upgrade of `dfngybicrsbgbdwcefin` to Supabase Pro ($25/mo) for managed daily physical backups | `[PRODUCTION-IMPACTING]` (billing + DB plan change) | **Deferred (budget-controlled)** |

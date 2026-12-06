@@ -58,7 +58,7 @@ const DEFAULT_META: Omit<MobileMetaResponse, 'configured'> = {
   featureFlags: {
     notificationsEnabled: true,
     mobileModerationEnabled: true,
-    videoReportsEnabled: true,
+    videoReportsEnabled: false,
   },
   updatedAt: null,
 };

@@ -1,5 +1,72 @@
 export const ACCOUNT_DELETE_CONFIRMATION = 'DELETE';
 export const ACCOUNT_EXPORT_SCHEMA_VERSION = '2026-12-01.v1';
+// Must stay strictly below PostgREST's default db_max_rows (1000) so pageSize + 1 lookahead works.
+export const EXPORT_PAGE_SIZE = 500;
+export const EXPORT_MAX_ROWS_PER_TABLE = 5000;
+
+/**
+ * Removes user-uploaded `photos` entries from a pending `venue_change_requests.payload`
+ * JSON object during account deletion so approving an old request later cannot insert
+ * dangling references to deleted media URLs.
+ */
+export function scrubVenueChangeRequestPhotoPayload(
+  payload: unknown
+): { changed: boolean; payload: Record<string, unknown> } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { changed: false, payload: {} };
+  }
+  const record = payload as Record<string, unknown>;
+  if (!Array.isArray(record.photos) || record.photos.length === 0) {
+    return { changed: false, payload: record };
+  }
+  return {
+    changed: true,
+    payload: {
+      ...record,
+      photos: [],
+    },
+  };
+}
+
+/**
+ * Safely collects up to `maxRows` records across bounded pages (`pageSize` rows per page).
+ * Uses `pageSize + 1` lookahead on the final page (or boundary) so an exact-boundary table
+ * is NOT falsely flagged as truncated, while enforcing a strict memory/latency ceiling.
+ */
+export async function collectPaginatedRows<T>(
+  fetchPage: (offset: number, limit: number) => Promise<T[]>,
+  options: { pageSize?: number; maxRows?: number } = {}
+): Promise<{ rows: T[]; truncated: boolean }> {
+  const pageSize = Math.max(1, Math.floor(options.pageSize ?? EXPORT_PAGE_SIZE));
+  const maxRows = Math.max(pageSize, Math.floor(options.maxRows ?? EXPORT_MAX_ROWS_PER_TABLE));
+
+  const collected: T[] = [];
+  let offset = 0;
+
+  while (collected.length < maxRows) {
+    const remaining = maxRows - collected.length;
+    const requestLimit = Math.min(pageSize, remaining) + 1;
+    const page = await fetchPage(offset, requestLimit);
+
+    if (page.length === 0) {
+      return { rows: collected, truncated: false };
+    }
+
+    const takeCount = Math.min(page.length, Math.min(pageSize, remaining));
+    collected.push(...page.slice(0, takeCount));
+    offset += takeCount;
+
+    const hasMore = page.length > takeCount;
+    if (!hasMore) {
+      return { rows: collected, truncated: false };
+    }
+    if (collected.length >= maxRows) {
+      return { rows: collected, truncated: true };
+    }
+  }
+
+  return { rows: collected, truncated: false };
+}
 
 export interface AccountLifecycleOriginGuardResult {
   allowed: boolean;
@@ -342,10 +409,17 @@ export interface ExportedDeviceRecord {
   // Raw push token is intentionally omitted from export for credential hygiene
 }
 
+export interface ExportedLinkedIdentityRecord {
+  provider: string;
+  created_at: string | null;
+}
+
 export interface AccountExportData {
   profile: Record<string, unknown> | null;
+  linkedIdentities?: ExportedLinkedIdentityRecord[];
   problemReports: Record<string, unknown>[];
   venueChangeRequests: Record<string, unknown>[];
+  venueRevisions?: Record<string, unknown>[];
   venuePhotos: Record<string, unknown>[];
   mediaObjects?: Record<string, unknown>[];
   cabinetConfirmations?: Record<string, unknown>[];
@@ -357,6 +431,10 @@ export interface AccountExportData {
   notificationPreferences: Record<string, unknown> | null;
   registeredDevices: ExportedDeviceRecord[];
   truncatedTables?: string[];
+  exportLimits?: {
+    pageSize: number;
+    maxRowsPerTable: number;
+  };
 }
 
 export interface AccountExportDeps {

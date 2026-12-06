@@ -169,3 +169,26 @@ export async function uploadMediaWithM8Lifecycle(input: {
   input.onPhaseChange?.('done', 100);
   return { ok: true, media: completeJson };
 }
+
+/**
+ * Best-effort cleanup for an uploaded media object that the user removed or canceled
+ * before attaching it to a submitted report or venue proposal.
+ */
+export async function deleteMediaWithM8Lifecycle(
+  mediaId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: boolean }> {
+  const trimmed = mediaId.trim();
+  if (!trimmed) {
+    return { ok: false };
+  }
+  try {
+    const res = await fetchImpl(`/api/v1/media/${encodeURIComponent(trimmed)}`, {
+      method: 'DELETE',
+      headers: { Accept: 'application/json' },
+    });
+    return { ok: res.ok || res.status === 404 };
+  } catch {
+    return { ok: false };
+  }
+}

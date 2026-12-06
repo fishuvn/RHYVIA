@@ -56,6 +56,13 @@ export async function submitProblemReportAction(input: {
     return fail('VALIDATION_ERROR', 'Invalid media ID.');
   }
 
+  if (input.mediaType === 'video') {
+    return fail(
+      'VALIDATION_ERROR',
+      'Video problem-report attachments are disabled for v1. Upload a JPG, PNG, WebP, or AVIF image instead.'
+    );
+  }
+
   const parsed = problemReportSchema.safeParse({
     venueId: input.venueId,
     cabinetId: input.cabinetId || null,

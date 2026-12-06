@@ -8,7 +8,10 @@ import { Card } from '@/components/ui/Card';
 import { FieldLabel, Input, Select, Textarea } from '@/components/ui/Input';
 import { PinPicker } from '@/components/map/PinPicker';
 import { submitNewVenueRequestAction } from '@/actions/venue-changes';
-import { uploadMediaWithM8Lifecycle } from '@/lib/media/client';
+import {
+  deleteMediaWithM8Lifecycle,
+  uploadMediaWithM8Lifecycle,
+} from '@/lib/media/client';
 import type { PaymentType, VenuePhotoType } from '@/lib/types/database';
 
 interface GameOption {
@@ -26,6 +29,7 @@ interface NewCabinetRow {
 }
 
 interface NewVenuePhotoRow {
+  mediaId?: string;
   mediaUrl: string;
   photoType: VenuePhotoType;
   caption: string;
@@ -99,8 +103,16 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
           purpose: 'venue_photo',
         });
         if (res.ok && res.media.canonicalUrl) {
-          added.push({ mediaUrl: res.media.canonicalUrl, photoType: 'cabinet', caption: '' });
+          added.push({
+            mediaId: res.media.mediaId,
+            mediaUrl: res.media.canonicalUrl,
+            photoType: 'cabinet',
+            caption: '',
+          });
         } else {
+          if (res.ok && res.media.mediaId) {
+            void deleteMediaWithM8Lifecycle(res.media.mediaId);
+          }
           setErrorMessage(res.ok ? 'Uploaded media did not return a public URL.' : res.message);
           break;
         }
@@ -614,8 +626,14 @@ export function NewVenueForm({ games }: { games: GameOption[] }) {
                   <button
                     type="button"
                     aria-label={`Remove photo ${idx + 1}`}
-                    onClick={() => setPhotos((prev) => prev.filter((_, i) => i !== idx))}
-                    className="rounded-lg p-2 text-ink-muted hover:bg-broken-bg hover:text-broken cursor-pointer shrink-0"
+                    disabled={isPending}
+                    onClick={() => {
+                      if (photo.mediaId) {
+                        void deleteMediaWithM8Lifecycle(photo.mediaId);
+                      }
+                      setPhotos((prev) => prev.filter((_, i) => i !== idx));
+                    }}
+                    className="rounded-lg p-2 text-ink-muted hover:bg-broken-bg hover:text-broken disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
                   >
                     <Trash2 className="h-4 w-4" aria-hidden="true" />
                   </button>

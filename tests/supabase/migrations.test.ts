@@ -248,6 +248,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612040001_gate_e2_shield_privacy_rls.sql',
       '202612040002_gate_e2_3_outbox_bucket_scoping.sql',
       '202612040003_gate_e_media_deletion_auth_hardening.sql',
+      '202612050001_gate_e_a3_public_privacy_hardening.sql',
     ]);
   });
 
@@ -734,5 +735,25 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(eAuthDown).toMatch(/REVOKE ALL ON TABLE public\.media_deletion_outbox FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(eAuthDown).toMatch(/REVOKE ALL ON TABLE public\.media_objects FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(fullRollback).toMatch(/DROP FUNCTION IF EXISTS public\.guard_entity_media_attach\(\);/i);
+
+    // Gate E A3 Public Profile, Media & Feature-Flag Privacy Hardening (202612050001)
+    const a3Priv = readSql('supabase/migrations/202612050001_gate_e_a3_public_privacy_hardening.sql');
+    const a3PrivDown = readSql('supabase/rollbacks/20261205_gate_e_a3_public_privacy_hardening_down.sql');
+    expect(a3Priv).toMatch(/BEGIN;/i);
+    expect(a3Priv).toMatch(/COMMIT;/i);
+    expect(a3Priv).toMatch(/DROP FUNCTION IF EXISTS public\.get_public_profiles\(uuid\[\]\);/i);
+    expect(a3Priv).toMatch(/SET search_path = public, extensions, pg_temp/i);
+    expect(a3Priv).not.toMatch(/p\.bio|p\.home_country|p\.created_at/i);
+    expect(a3Priv).toMatch(/REVOKE SELECT ON TABLE public\.media_objects FROM anon;/i);
+    expect(a3Priv).toMatch(/DROP POLICY IF EXISTS media_objects_select_authorized ON public\.media_objects;/i);
+    expect(a3Priv).toMatch(/CREATE POLICY media_objects_select_owner_or_mod/i);
+    expect(a3Priv).toContain("'{video_reports_enabled}'");
+    expect(a3Priv).toContain("'false'::jsonb");
+    expect(a3Priv).toMatch(/CREATE POLICY problem_reports_insert_auth[\s\S]*?media_type IS NULL OR media_type = 'image'/i);
+    expect(a3PrivDown).toMatch(/CREATE OR REPLACE FUNCTION public\.get_public_profiles/i);
+    expect(a3PrivDown).toMatch(/CREATE POLICY problem_reports_insert_auth/i);
+    expect(a3PrivDown).not.toMatch(/GRANT SELECT ON TABLE public\.media_objects TO anon/i);
+    expect(postRestoreAcls).toMatch(/GRANT SELECT ON TABLE public\.media_objects TO authenticated;/i);
+    expect(postRestoreAcls).toContain("has_table_privilege('anon', 'public.media_objects', 'SELECT')");
   });
 });

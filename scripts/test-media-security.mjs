@@ -290,6 +290,8 @@ try {
     PG_CONTAINER,
     '--network',
     NET,
+    '--tmpfs',
+    '/var/lib/postgresql/data:rw,size=256m',
     '-e',
     'POSTGRES_PASSWORD=postgres',
     PG_IMAGE,

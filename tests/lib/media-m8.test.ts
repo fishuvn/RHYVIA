@@ -4257,4 +4257,148 @@ describe('F-B14 Media Deletion Reference Integrity & Explicit Repository Error P
       else process.env.CLOUDFLARE_R2_PRIVATE_BUCKET = origR2PrivBucket;
     }
   });
+
+  it('Gate E A3.1 AVIF ISO BMFF box walker: accepts clean AVIF (even when mdat contains literal Exif bytes), enforces 64-bit ispe bomb protection, and rejects Exif/xml/uuid/udta/ICC/infe metadata', async () => {
+    const processor = new LocalSafeImageProcessor();
+    const u32 = (n: number) => [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    const ascii = (s: string) => Array.from(s).map((c) => c.charCodeAt(0));
+    const concat = (chunks: Uint8Array[]) => {
+      const total = chunks.reduce((sum, c) => sum + c.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return out;
+    };
+    const box = (type: string, payload: Uint8Array) =>
+      concat([new Uint8Array([...u32(8 + payload.length), ...ascii(type)]), payload]);
+    const fullBox = (type: string, version: number, payload: Uint8Array) =>
+      box(type, concat([new Uint8Array([version, 0, 0, 0]), payload]));
+
+    const ftyp = box('ftyp', new Uint8Array([...ascii('avif'), ...u32(0), ...ascii('mif1'), ...ascii('avif')]));
+    const ispe = (w: number, h: number) => fullBox('ispe', 0, new Uint8Array([...u32(w), ...u32(h)]));
+    const wrapMeta = (children: Uint8Array[]) => fullBox('meta', 0, concat(children));
+    const validMeta = wrapMeta([box('iprp', box('ipco', ispe(800, 600)))]);
+
+    // 1) Clean AVIF with compressed mdat payload containing literal "Exif" & "xml " bytes MUST succeed (no false positive!)
+    const mdatWithTrickyPixels = box('mdat', new TextEncoder().encode('compressed-av1-Exif-xml -application/rdf+xml-pixels'));
+    const clean = await processor.processImage({
+      bytes: concat([ftyp, validMeta, mdatWithTrickyPixels]),
+      claimedMimeType: 'image/avif',
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(clean.ok).toBe(true);
+    if (clean.ok) {
+      expect(clean.data.width).toBe(800);
+      expect(clean.data.height).toBe(600);
+    }
+
+    // 2) Exif box placed past 256 KB (> 262,144 bytes after mdat) MUST be rejected
+    const bigMdat = box('mdat', new Uint8Array(270_000));
+    const lateExif = await processor.processImage({
+      bytes: concat([ftyp, validMeta, bigMdat, box('Exif', new Uint8Array([0, 0, 0, 0]))]),
+      claimedMimeType: 'image/avif',
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(lateExif.ok).toBe(false);
+    if (!lateExif.ok) expect(lateExif.code).toBe('UNSTRIPPED_METADATA');
+
+    // 3) Nested metadata containers: xml , uuid (XMP), udta, colr (ICC prof), iinf->infe(Exif/mime) MUST all be rejected
+    const metadataCases: Array<[string, Uint8Array]> = [
+      ['xml ', concat([ftyp, wrapMeta([box('iprp', box('ipco', ispe(400, 400))), box('xml ', new TextEncoder().encode('<x:xmpmeta/>'))])])],
+      ['uuid', concat([ftyp, validMeta, box('uuid', new Uint8Array(24))])],
+      ['udta', concat([ftyp, validMeta, box('udta', new Uint8Array(8))])],
+      ['colr prof', concat([ftyp, wrapMeta([box('iprp', box('ipco', concat([ispe(400, 400), box('colr', new Uint8Array([...ascii('prof'), 0, 0, 0, 0]))])))])])],
+      ['iinf->infe Exif', concat([ftyp, wrapMeta([box('iprp', box('ipco', ispe(400, 400))), fullBox('iinf', 0, concat([new Uint8Array([0, 1]), fullBox('infe', 2, new TextEncoder().encode('\x00\x01\x00\x00Exif\x00'))]))])])],
+    ];
+    for (const [label, payload] of metadataCases) {
+      const res = await processor.processImage({
+        bytes: payload,
+        claimedMimeType: 'image/avif',
+        maxBytes: 8 * 1024 * 1024,
+      });
+      expect(res.ok, `AVIF case "${label}" must fail closed`).toBe(false);
+      if (!res.ok) expect(res.code, `AVIF case "${label}" code`).toBe('UNSTRIPPED_METADATA');
+    }
+
+    // 4) 64-bit largesize `ispe` decompression bomb (9000x9000) MUST NOT bypass dimension checks
+    const largeIspeHeader = new Uint8Array([
+      ...u32(1), // size === 1 -> 64-bit largesize
+      ...ascii('ispe'),
+      ...u32(0), ...u32(28), // largesize = 16 header + 12 payload = 28
+      ...u32(0), ...u32(9000), ...u32(9000),
+    ]);
+    const bombAvif = concat([ftyp, wrapMeta([box('iprp', box('ipco', largeIspeHeader))])]);
+    const bombRes = await processor.processImage({
+      bytes: bombAvif,
+      claimedMimeType: 'image/avif',
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(bombRes.ok).toBe(false);
+    if (!bombRes.ok) expect(['DIMENSIONS_EXCEEDED', 'DECOMPRESSION_BOMB']).toContain(bombRes.code);
+
+    // 5) ISO BMFF FullBox `iref` (v0, v1, empty) must accept valid AVIFs and reject smuggled Exif inside `iref`
+    const validIrefV0 = concat([
+      ftyp,
+      wrapMeta([
+        box('iprp', box('ipco', ispe(640, 480))),
+        fullBox('iref', 0, box('dimg', new Uint8Array([0, 1, 0, 1, 0, 2]))),
+      ]),
+    ]);
+    expect(
+      (await processor.processImage({ bytes: validIrefV0, claimedMimeType: 'image/avif', maxBytes: 8 * 1024 * 1024 })).ok
+    ).toBe(true);
+
+    const validIrefV1 = concat([
+      ftyp,
+      wrapMeta([
+        box('iprp', box('ipco', ispe(640, 480))),
+        fullBox('iref', 1, box('auxl', new Uint8Array([...u32(1), 0, 1, ...u32(2)]))),
+      ]),
+    ]);
+    expect(
+      (await processor.processImage({ bytes: validIrefV1, claimedMimeType: 'image/avif', maxBytes: 8 * 1024 * 1024 })).ok
+    ).toBe(true);
+
+    const emptyIref = concat([
+      ftyp,
+      wrapMeta([box('iprp', box('ipco', ispe(640, 480))), fullBox('iref', 0, new Uint8Array([]))]),
+    ]);
+    expect(
+      (await processor.processImage({ bytes: emptyIref, claimedMimeType: 'image/avif', maxBytes: 8 * 1024 * 1024 })).ok
+    ).toBe(true);
+
+    const smuggledIrefExif = concat([
+      ftyp,
+      wrapMeta([
+        box('iprp', box('ipco', ispe(640, 480))),
+        fullBox('iref', 0, box('Exif', new Uint8Array([0, 0, 0, 0]))),
+      ]),
+    ]);
+    const smuggledRes = await processor.processImage({
+      bytes: smuggledIrefExif,
+      claimedMimeType: 'image/avif',
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(smuggledRes.ok).toBe(false);
+    if (!smuggledRes.ok) expect(smuggledRes.code).toBe('UNSTRIPPED_METADATA');
+
+    // 6) Truncated `iinf` v1 (6-byte payload < 8 bytes required for v1 entry_count) must fail closed
+    const truncatedIinfV1 = concat([
+      ftyp,
+      wrapMeta([
+        box('iprp', box('ipco', ispe(640, 480))),
+        fullBox('iinf', 1, new Uint8Array([0, 1])),
+      ]),
+    ]);
+    const truncRes = await processor.processImage({
+      bytes: truncatedIinfV1,
+      claimedMimeType: 'image/avif',
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(truncRes.ok).toBe(false);
+    if (!truncRes.ok) expect(truncRes.code).toBe('CORRUPT_IMAGE');
+  });
 });

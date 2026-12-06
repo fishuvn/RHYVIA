@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "templateVersion": "1.0.0",
+  "environment": "workers-schedule-template-placeholder-only",
+  "allowProduction": false,
+  "_warning": "PLACEHOLDER TEMPLATE ONLY. Never commit real secrets. Do NOT point Vercel Cron GET jobs at outbox-drain (outbox-drain requires POST + HMAC).",
+  "workers": {
+    "mediaOutboxDrain": {
+      "scope": "web-and-shared-backend",
+      "enabledForWebFirstLaunch": true,
+      "deployed": false,
+      "scheduleCron": "*/5 * * * *",
+      "method": "POST",
+      "path": "/api/v1/media/internal/outbox-drain",
+      "query": {
+        "sweepLimit": 50,
+        "drainLimit": 25,
+        "leaseSeconds": 60,
+        "maxDurationMs": 20000
+      },
+      "auth": {
+        "mode": "worker_hmac",
+        "requireHmacEnv": "RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=true",
+        "secretEnv": "RHYVIA_MEDIA_WORKER_SECRET",
+        "secretValue": "REPLACE_WITH_32_BYTE_RANDOM_HEX_SECRET",
+        "requiredHeaders": [
+          "X-Rhyvia-Worker-Timestamp",
+          "X-Rhyvia-Worker-Signature",
+          "X-Rhyvia-Worker-Idempotency-Key"
+        ],
+        "vercelCronCompatible": false,
+        "incompatibilityNote": "Vercel Cron sends GET with Bearer CRON_SECRET, whereas outbox-drain rejects GET (405) and disables Bearer auth when RHYVIA_MEDIA_WORKER_REQUIRE_HMAC=true. Use an external scheduler (Cloudflare Cron Trigger or GitHub Actions schedule) sending signed POST HMAC requests."
+      },
+      "stagingGuard": {
+        "stagingEnv": "RHYVIA_MEDIA_WORKER_ALLOW_STAGING=false",
+        "productionBucketsEnv": "RHYVIA_MEDIA_PRODUCTION_BUCKETS=rhyvia,rhyvia-media-private"
+      }
+    },
+    "pushDispatch": {
+      "scope": "mobile-only-deferred",
+      "enabledForWebFirstLaunch": false,
+      "deployed": false,
+      "scheduleCron": "*/2 * * * *",
+      "method": "POST",
+      "path": "/functions/v1/dispatch-push",
+      "auth": {
+        "mode": "webhook_secret",
+        "header": "X-Rhyvia-Webhook-Secret",
+        "secretEnv": "RHYVIA_PUSH_WEBHOOK_SECRET",
+        "secretValue": "REPLACE_WITH_32_BYTE_RANDOM_WEBHOOK_SECRET"
+      },
+      "safetyDefaults": {
+        "PUSH_DRY_RUN": "true",
+        "RHYVIA_PUSH_ALLOWED_ENVIRONMENTS": "sandbox"
+      }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import { buttonLinkClasses } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { SupportContactBlock } from '@/components/legal/SupportContactBlock';
 
@@ -9,7 +10,14 @@ export const metadata: Metadata = {
     'How to permanently delete your RHYVIA account, export your personal data, and understand what is deleted vs. anonymized.',
 };
 
-export default function AccountDeleteInfoPage() {
+export default async function AccountDeleteInfoPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ deleted?: string }>;
+} = {}) {
+  const params = searchParams ? await searchParams : undefined;
+  const isAccountDeleted = params?.deleted === '1';
+
   return (
     <main className="mx-auto max-w-3xl px-4 py-10 sm:px-6 lg:px-8">
       <div className="mb-6">
@@ -20,10 +28,21 @@ export default function AccountDeleteInfoPage() {
           Delete Your RHYVIA Account
         </h1>
         <p className="mt-3 text-sm leading-relaxed text-ink-secondary">
-          You can export your personal data or permanently delete your RHYVIA account at any time
-          directly inside the RHYVIA Android, Apple, or Web apps without contacting support.
+          You can export your personal data or permanently delete your RHYVIA account directly
+          inside the RHYVIA Web application (and companion mobile apps when released) without
+          contacting support.
         </p>
       </div>
+
+      {isAccountDeleted ? (
+        <div
+          role="status"
+          className="mb-6 rounded-xl border border-working/30 bg-working-bg px-4 py-3.5 text-sm text-working"
+        >
+          Your RHYVIA account has been permanently deleted and your local session has been cleared.
+          Cloudflare R2 media cleanup has been queued asynchronously as described below.
+        </div>
+      ) : null}
 
       <div className="space-y-6">
         <Card className="p-6">
@@ -31,17 +50,18 @@ export default function AccountDeleteInfoPage() {
             How to Delete Your Account
           </h2>
           <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm leading-relaxed text-ink-secondary">
-            <li>Sign in to RHYVIA on Android, iPhone/iPad, or Web.</li>
+            <li>Sign in to RHYVIA on Web (or mobile apps when released).</li>
             <li>
               Open <strong>Profile &rarr; Security</strong>.
             </li>
             <li>
-              (Optional) Select <strong>Export My Data</strong> to download a JSON copy of your
-              account records before deleting.
+              (Optional) Select <strong>Export My Data</strong> to download a structured JSON copy
+              of your account records before deleting (bounded per table for reliability; any
+              truncated tables are flagged in the export).
             </li>
             <li>
               Select <strong>Delete Account</strong>, review the summary, and type{' '}
-              <code className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-xs text-ink">
+              <code className="rounded bg-subtle px-1.5 py-0.5 font-mono text-xs text-ink">
                 DELETE
               </code>{' '}
               to confirm permanent removal.
@@ -50,13 +70,13 @@ export default function AccountDeleteInfoPage() {
           <div className="mt-5 flex flex-wrap gap-3">
             <Link
               href="/profile?tab=security"
-              className="inline-flex items-center justify-center rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover"
+              className={buttonLinkClasses('primary', 'md')}
             >
               Open Profile Security
             </Link>
             <Link
-              href="/auth/login?next=/profile?tab=security"
-              className="inline-flex items-center justify-center rounded-lg border border-border px-4 py-2 text-sm font-medium text-ink transition-colors hover:bg-surface-subtle"
+              href="/auth/login?next=%2Fprofile%3Ftab%3Dsecurity"
+              className={buttonLinkClasses('secondary', 'md')}
             >
               Sign In
             </Link>
@@ -73,10 +93,32 @@ export default function AccountDeleteInfoPage() {
             <li>All registered mobile push notification tokens and notification preferences.</li>
             <li>Your notification inbox, forum votes, and cabinet working confirmations.</li>
             <li>
-              Your uploaded profile avatars, venue photos, and private problem-report attachments
-              (legacy Supabase Storage folders removed directly; Cloudflare R2 media objects
-              detached and queued in the durable media deletion outbox — automated production
-              outbox-drain scheduling is pending production launch provisioning).
+              Database references to your uploaded profile avatars, venue photos, pending
+              venue-proposal photo drafts, and private problem-report attachments, plus any legacy
+              Supabase Storage files under your account folder.
+            </li>
+          </ul>
+        </Card>
+
+        <Card className="p-6">
+          <h2 className="font-display text-lg font-semibold text-ink">
+            What Is Queued for Asynchronous Removal &amp; Cache Expiration
+          </h2>
+          <ul className="mt-3 list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-ink-secondary">
+            <li>
+              <strong>Cloudflare R2 media objects:</strong> Underlying R2 objects for your avatars,
+              venue photos, and private problem-report images are marked for deletion and queued in
+              the durable <code className="font-mono text-xs">media_deletion_outbox</code> for
+              asynchronous background removal (automated production outbox-drain scheduling is
+              pending production launch provisioning).
+            </li>
+            <li>
+              <strong>Public CDN &amp; browser caches:</strong> Public avatars and venue photos are
+              served with long-lived immutable cache headers (
+              <code className="font-mono text-xs">max-age=31536000, immutable</code>). Previously
+              cached copies at CDN edges or in user browsers are <strong>not</strong> instantly
+              purged when the origin object is deleted and persist until cache expiration or
+              eviction.
             </li>
           </ul>
         </Card>

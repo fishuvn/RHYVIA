@@ -142,7 +142,7 @@ describe('Public venue HTTP API routes', () => {
   });
 
   describe('GET /api/venues/nearby', () => {
-    it('passes p_status: null when omitted (matching bounds default) and returns pagination metadata with cache headers', async () => {
+    it('passes p_status: null when omitted (matching bounds default) and enforces private no-store cache headers to protect user GPS coordinates', async () => {
       const rpcMock = vi.fn().mockResolvedValue({ data: [], error: null });
       mockCreateServerSupabaseClient.mockResolvedValue({ rpc: rpcMock });
 
@@ -153,9 +153,9 @@ describe('Public venue HTTP API routes', () => {
       );
 
       expect(res.status).toBe(200);
-      expect(res.headers.get('Cache-Control')).toBe(
-        'public, s-maxage=30, stale-while-revalidate=120'
-      );
+      expect(res.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+      expect(res.headers.get('Cache-Control')).not.toContain('public');
+      expect(res.headers.get('Cache-Control')).not.toContain('s-maxage');
       expect(rpcMock).toHaveBeenCalledWith('search_nearby_venues', {
         p_lat: 35.66,
         p_lng: 139.7,
@@ -226,7 +226,7 @@ describe('Public venue HTTP API routes', () => {
           )
         );
         expect(badNearby.status, `Expected 400 for nearby status="${invalidStatus}"`).toBe(400);
-        expect(badNearby.headers.get('Cache-Control')).toBe('no-store');
+        expect(badNearby.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
       }
       expect(rpcMock).not.toHaveBeenCalled();
     });
@@ -245,9 +245,26 @@ describe('Public venue HTTP API routes', () => {
       errSpy.mockRestore();
 
       expect(res.status).toBe(500);
+      expect(res.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
       const body = await res.json();
       expect(body.error).toBe('Failed to load venues.');
       expect(JSON.stringify(body)).not.toContain('secret internal');
+    });
+
+    it('enforces private no-store on unconfigured 200 and 429 rate-limited responses for nearby', async () => {
+      mockIsSupabaseConfigured.mockReturnValue(false);
+      const url = 'https://rhyvia.app/api/venues/nearby?lat=35.66&lng=139.70';
+
+      for (let i = 0; i < VENUE_RATE_LIMIT_MAX_REQUESTS; i += 1) {
+        const okRes = await getNearby(makeRequest(url, '198.51.100.88'));
+        expect(okRes.status).toBe(200);
+        expect(okRes.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+      }
+
+      const limited = await getNearby(makeRequest(url, '198.51.100.88'));
+      expect(limited.status).toBe(429);
+      expect(Number(limited.headers.get('Retry-After'))).toBeGreaterThanOrEqual(1);
+      expect(limited.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
     });
   });
 

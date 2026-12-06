@@ -52,7 +52,7 @@ REVOKE ALL ON TABLE public.media_deletion_outbox FROM PUBLIC, anon, authenticate
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.media_deletion_outbox TO service_role;
 
 REVOKE ALL ON TABLE public.media_objects FROM PUBLIC, anon, authenticated;
-GRANT SELECT ON TABLE public.media_objects TO anon, authenticated;
+GRANT SELECT ON TABLE public.media_objects TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.media_objects TO service_role;
 
 -- 2. Re-apply least-privilege EXECUTE ACLs and safe `pg_temp`-final search_path
@@ -195,6 +195,7 @@ BEGIN
      OR has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRUNCATE')
      OR has_table_privilege('authenticated', 'public.media_deletion_outbox', 'REFERENCES')
      OR has_table_privilege('authenticated', 'public.media_deletion_outbox', 'TRIGGER')
+     OR has_table_privilege('anon', 'public.media_objects', 'SELECT')
      OR has_table_privilege('anon', 'public.media_objects', 'INSERT')
      OR has_table_privilege('anon', 'public.media_objects', 'UPDATE')
      OR has_table_privilege('anon', 'public.media_objects', 'DELETE')

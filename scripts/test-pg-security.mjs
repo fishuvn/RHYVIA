@@ -185,6 +185,8 @@ try {
     '--rm',
     '--name',
     CONTAINER,
+    '--tmpfs',
+    '/var/lib/postgresql/data:rw,size=512m',
     '-e',
     'POSTGRES_PASSWORD=postgres',
     IMAGE,
@@ -598,13 +600,17 @@ try {
   const adminProfiles = psql(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${ADMIN_U}'; SELECT count(*) FROM public.profiles; ROLLBACK;`);
   assert.ok(Number(adminProfiles) >= 6, `Non-banned admin should read all profiles, got ${adminProfiles}`);
 
-  // 5) Bounded public-read RPCs omit sensitive columns (role, is_banned, reporter_id, media_id, resolved_by)
+  // 5) Bounded public-read RPCs omit sensitive & unnecessary columns
+  //    (role, is_banned, bio, home_country, created_at, reporter_id, media_id, resolved_by)
   const pubProfileJson = psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_profiles(ARRAY['${USER_A}'::uuid, '${MOD_U}'::uuid]) t; ROLLBACK;`);
   const pubProfiles = JSON.parse(pubProfileJson);
   assert.equal(pubProfiles.length, 2, 'get_public_profiles must return requested public profiles');
   for (const row of pubProfiles) {
     assert.equal('role' in row, false, 'get_public_profiles must NOT expose role');
     assert.equal('is_banned' in row, false, 'get_public_profiles must NOT expose is_banned');
+    assert.equal('bio' in row, false, 'get_public_profiles must NOT expose bio');
+    assert.equal('home_country' in row, false, 'get_public_profiles must NOT expose home_country');
+    assert.equal('created_at' in row, false, 'get_public_profiles must NOT expose created_at');
   }
   const pubReportJson = psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_venue_problem_reports((SELECT id FROM public.venues WHERE slug = 'test-arcade'), 40) t; ROLLBACK;`);
   const pubReports = JSON.parse(pubReportJson);
@@ -616,14 +622,97 @@ try {
     assert.equal('resolved_by' in row, false, 'get_public_venue_problem_reports must NOT expose resolved_by');
   }
 
-  // 6) Paired Gate E2.1 down-migration + forward re-apply test
+  // 6) Paired Gate E2.1 & Gate E A3 down-migration + forward re-apply test
   psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261204_gate_e2_shield_privacy_rls_down.sql'), 'utf8'));
   const anonAfterDown = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
   assert.ok(Number(anonAfterDown) >= 6, 'Paired down-migration must cleanly revert profiles policy');
   psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612040001_gate_e2_shield_privacy_rls.sql'), 'utf8'));
   const anonAfterReapply = psql(`BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.profiles; ROLLBACK;`);
   assert.equal(Number(anonAfterReapply), 0, 'Forward re-apply of 202612040001 must restore anon=0 on profiles');
-  console.log('[pg-security] PASS: Gate E2.1 Shield role-based privacy RLS, public RPCs, and paired down/re-apply verified.');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612050001_gate_e_a3_public_privacy_hardening.sql'), 'utf8'));
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261205_gate_e_a3_public_privacy_hardening_down.sql'), 'utf8'));
+  const downPubProfile = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_profiles(ARRAY['${USER_A}'::uuid]) t; ROLLBACK;`)
+  );
+  assert.equal('bio' in downPubProfile[0], true, 'Paired 20261205 down-migration must restore prior get_public_profiles columns');
+  assert.equal(
+    psql(`SELECT has_table_privilege('anon', 'public.media_objects', 'SELECT');`),
+    'f',
+    'Security-preserving 20261205 down-migration must keep anon SELECT on media_objects revoked'
+  );
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612050001_gate_e_a3_public_privacy_hardening.sql'), 'utf8'));
+  const reappliedPubProfile = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE anon; SELECT json_agg(t) FROM public.get_public_profiles(ARRAY['${USER_A}'::uuid]) t; ROLLBACK;`)
+  );
+  assert.equal('bio' in reappliedPubProfile[0], false, 'Forward re-apply of 202612050001 must omit bio');
+  assert.equal(
+    psql(`SELECT (feature_flags->>'video_reports_enabled') FROM public.app_config WHERE id = 1;`),
+    'false',
+    '202612050001 must align app_config video_reports_enabled=false'
+  );
+
+  // 7) Live PostgreSQL media_objects RLS & problem_reports video-insert block (202612050001)
+  const BANNED_ADMIN = '11111111-1111-4111-8111-111111111107';
+  const A3_PUB_MEDIA = '99999999-9999-4999-8999-999999999901';
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data)
+    VALUES ('${BANNED_ADMIN}', 'bannedadmin@example.com', '{"preferred_username":"bannedadmin"}');
+    UPDATE public.profiles SET role = 'admin', is_banned = true WHERE id = '${BANNED_ADMIN}';
+    INSERT INTO public.media_objects (
+      id, owner_id, provider, bucket, object_key, purpose, visibility,
+      mime_type, expected_byte_size, byte_size, width, height, orientation,
+      sha256_checksum, exif_stripped, status, deletion_status, upload_expires_at, finalized_at
+    ) VALUES (
+      '${A3_PUB_MEDIA}', '${USER_A}', 'cloudflare_r2', 'rhyvia-media-staging',
+      'm/vp/2026/12/${A3_PUB_MEDIA}/src.webp', 'venue_photo', 'public',
+      'image/webp', 1024, 1024, 800, 600, 1,
+      repeat('b', 64), true, 'ready', 'active', now() + interval '1 hour', now()
+    );
+  `);
+
+  const anonMediaErr = psql(
+    `BEGIN; SET LOCAL ROLE anon; SELECT count(*) FROM public.media_objects; ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(anonMediaErr, /permission denied/i, 'anon must be denied SELECT on public.media_objects');
+
+  for (const [label, uid] of [
+    ['USER_B', USER_B],
+    ['BANNED_USER', BANNED_USER],
+    ['BANNED_MOD', BANNED_MOD],
+    ['BANNED_ADMIN', BANNED_ADMIN],
+  ]) {
+    const cnt = psql(
+      `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${uid}'; SELECT count(*) FROM public.media_objects WHERE id = '${A3_PUB_MEDIA}'; ROLLBACK;`
+    );
+    assert.equal(Number(cnt), 0, `${label} must see 0 rows of USER_A media_objects`);
+  }
+
+  for (const [label, uid] of [
+    ['USER_A', USER_A],
+    ['MOD_U', MOD_U],
+    ['ADMIN_U', ADMIN_U],
+  ]) {
+    const cnt = psql(
+      `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${uid}'; SELECT count(*) FROM public.media_objects WHERE id = '${A3_PUB_MEDIA}'; ROLLBACK;`
+    );
+    assert.equal(Number(cnt), 1, `${label} must see authorized media_objects row`);
+  }
+
+  const videoReportErr = psql(
+    `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_A}';
+     INSERT INTO public.problem_reports (venue_id, reporter_id, category, severity, title, description, media_type)
+     SELECT id, '${USER_A}', 'hardware_issue', 'low', 'Video attempt', 'Blocked by v1 RLS.', 'video'
+     FROM public.venues WHERE slug = 'test-arcade';
+     ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(
+    videoReportErr,
+    /row-level security policy/i,
+    '202612050001 must block media_type=video INSERT into problem_reports at RLS layer'
+  );
+  console.log('[pg-security] PASS: Gate E2.1 Shield & Gate E A3 role-based privacy RLS, public RPCs, and paired down/re-apply verified.');
 
   // -------------------------------------------------------------------------
   // 4d. Gate E2.3 / E2.3.1: Fail-closed bucket-scoped outbox claiming & rollback
@@ -989,7 +1078,7 @@ try {
       auth_ob_trn: false,
       auth_ob_ref: false,
       auth_ob_trg: false,
-      anon_mo_sel: true,
+      anon_mo_sel: false,
       anon_mo_ins: false,
       anon_mo_upd: false,
       anon_mo_del: false,
