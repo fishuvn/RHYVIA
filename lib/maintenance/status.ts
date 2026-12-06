@@ -41,6 +41,7 @@ const MAINTENANCE_EXEMPT_EXACT_PATHS = new Set<string>([
   '/auth/login',
   '/auth/callback',
   '/api/v1/meta',
+  '/api/v1/health',
   '/api/v1/media/internal/outbox-drain',
 ]);
 

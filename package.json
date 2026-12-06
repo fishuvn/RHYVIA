@@ -16,6 +16,7 @@
     "test:pg-security": "node scripts/test-pg-security.mjs",
     "test:postgrest-privacy": "node scripts/test-postgrest-privacy.mjs",
     "test:media-security": "node scripts/test-media-security.mjs",
+    "test:dr-drill": "node scripts/test-backup-restore-drill.mjs",
     "test:db-security": "npm run test:pg-security && npm run test:postgrest-privacy && npm run test:media-security"
   },
   "dependencies": {
