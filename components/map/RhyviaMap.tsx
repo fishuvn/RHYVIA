@@ -5,7 +5,12 @@ import type maplibregl from 'maplibre-gl';
 import type { GeoJSONSource, Map as MapLibreMap, Marker } from 'maplibre-gl';
 import { AlertTriangle, MapPinOff, X } from 'lucide-react';
 import { getMapStyleUrlForTheme } from '@/lib/env';
-import { wrapLongitude, type ViewportBounds } from '@/lib/geo/bounds';
+import {
+  haversineDistanceKm,
+  wrapLongitude,
+  type LatLng,
+  type ViewportBounds,
+} from '@/lib/geo/bounds';
 import type { ClusterBounds, ClusterMarker } from '@/lib/venues/cluster-engine';
 import { buildMarkersGeoJson } from '@/lib/venues/map-discovery';
 import { useTheme } from '@/components/theme/ThemeProvider';
@@ -21,6 +26,7 @@ export interface MapFlyToTarget {
   lat: number;
   lng: number;
   zoom?: number;
+  minZoom?: number;
   bounds?: ClusterBounds;
   nonce: number;
 }
@@ -43,7 +49,125 @@ export interface RhyviaMapProps {
 
 const DEFAULT_CENTER: [number, number] = [15, 24];
 const DEFAULT_ZOOM = 2.1;
+export const DEFAULT_VENUE_MIN_ZOOM = 14.5;
 const MOVEEND_DEBOUNCE_MS = 200;
+
+export interface CameraFlightInput {
+  fromCenter: LatLng;
+  fromZoom: number;
+  toCenter: LatLng;
+  toZoom: number;
+}
+
+export interface CameraFlightOptions {
+  duration: number;
+  curve: number;
+  easing: (t: number) => number;
+}
+
+export interface FitBoundsOptionsInput {
+  fromZoom: number;
+  targetMaxZoom: number;
+  reducedMotion: boolean;
+}
+
+export type ComputedFitBoundsOptions =
+  | {
+      padding: number;
+      maxZoom: number;
+      animate: false;
+    }
+  | {
+      padding: number;
+      maxZoom: number;
+      duration: number;
+      easing: (t: number) => number;
+    };
+
+export function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+export function easeOutCamera(t: number): number {
+  const clamped = Math.min(Math.max(t, 0), 1);
+  return 1 - Math.pow(1 - clamped, 3);
+}
+
+export function resolveTargetZoom(
+  currentZoom: number,
+  target: Pick<MapFlyToTarget, 'zoom' | 'minZoom'>
+): number {
+  if (typeof target.zoom === 'number' && Number.isFinite(target.zoom)) {
+    return target.zoom;
+  }
+  const safeCurrent = Number.isFinite(currentZoom) ? currentZoom : DEFAULT_ZOOM;
+  const minZoom =
+    typeof target.minZoom === 'number' && Number.isFinite(target.minZoom)
+      ? target.minZoom
+      : DEFAULT_VENUE_MIN_ZOOM;
+  return Math.max(safeCurrent, minZoom);
+}
+
+export function computeCameraFlightOptions({
+  fromCenter,
+  fromZoom,
+  toCenter,
+  toZoom,
+}: CameraFlightInput): CameraFlightOptions {
+  const zoomDelta =
+    Number.isFinite(fromZoom) && Number.isFinite(toZoom)
+      ? Math.abs(toZoom - fromZoom)
+      : 0;
+  const distanceKm =
+    Number.isFinite(fromCenter.lat) &&
+    Number.isFinite(fromCenter.lng) &&
+    Number.isFinite(toCenter.lat) &&
+    Number.isFinite(toCenter.lng)
+      ? haversineDistanceKm(fromCenter, toCenter)
+      : 0;
+
+  const rawDuration = 700 + zoomDelta * 28 + Math.log10(1 + distanceKm) * 75;
+  const duration = Math.round(Math.min(Math.max(rawDuration, 700), 1350));
+
+  return {
+    duration,
+    curve: 1.35,
+    easing: easeOutCamera,
+  };
+}
+
+export function computeFitBoundsOptions({
+  fromZoom,
+  targetMaxZoom,
+  reducedMotion,
+}: FitBoundsOptionsInput): ComputedFitBoundsOptions {
+  const maxZoom = Math.max(targetMaxZoom, 14);
+  if (reducedMotion) {
+    return {
+      padding: 72,
+      maxZoom,
+      animate: false,
+    };
+  }
+
+  const zoomDelta =
+    Number.isFinite(fromZoom) && Number.isFinite(maxZoom)
+      ? Math.abs(maxZoom - fromZoom)
+      : 0;
+  const duration = Math.round(Math.min(Math.max(650 + zoomDelta * 45, 650), 1100));
+
+  return {
+    padding: 72,
+    maxZoom,
+    duration,
+    easing: easeOutCamera,
+  };
+}
+
 const FALLBACK_WORLD_BOUNDS: ViewportBounds = {
   minLat: -85,
   minLng: -180,
@@ -197,7 +321,6 @@ export function RhyviaMap({
   const selectedMarkerIdRef = useRef<string | null>(selectedMarkerId);
   const onSelectMarkerRef = useRef(onSelectMarker);
   const onViewportChangeRef = useRef(onViewportChange);
-  const programmaticMoveRef = useRef(false);
 
   const [mapReady, setMapReady] = useState(false);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
@@ -531,20 +654,27 @@ export function RhyviaMap({
           if (cancelled || !mapInstance) return;
           ensureSourcesAndLayers();
 
-          const handleMarkerLayerClick = (
-            e: maplibregl.MapLayerMouseEvent
-          ) => {
-            const feature = e.features?.[0];
-            const id = typeof feature?.properties?.id === 'string' ? feature.properties.id : null;
+          mapInstance.on('click', (e: maplibregl.MapMouseEvent) => {
+            if (!mapInstance) return;
+            const activeLayers = [
+              LAYER_VENUE_LABEL,
+              LAYER_VENUE_CIRCLE,
+              LAYER_CLUSTER_LABEL,
+              LAYER_CLUSTER_CIRCLE,
+            ].filter((id) => Boolean(mapInstance?.getLayer(id)));
+            if (activeLayers.length === 0) return;
+
+            const features = mapInstance.queryRenderedFeatures(e.point, {
+              layers: activeLayers,
+            });
+            const topFeature =
+              features.find((feature) => feature.properties?.kind === 'venue') ?? features[0];
+            const id =
+              typeof topFeature?.properties?.id === 'string' ? topFeature.properties.id : null;
             if (!id) return;
             const marker = markersByIdRef.current.get(id) ?? null;
             onSelectMarkerRef.current(marker);
-          };
-
-          mapInstance.on('click', LAYER_CLUSTER_CIRCLE, handleMarkerLayerClick);
-          mapInstance.on('click', LAYER_CLUSTER_LABEL, handleMarkerLayerClick);
-          mapInstance.on('click', LAYER_VENUE_CIRCLE, handleMarkerLayerClick);
-          mapInstance.on('click', LAYER_VENUE_LABEL, handleMarkerLayerClick);
+          });
 
           for (const interactiveLayer of [
             LAYER_CLUSTER_CIRCLE,
@@ -565,10 +695,17 @@ export function RhyviaMap({
           emitViewport(normalizeMapBounds(mapInstance), mapInstance.getZoom(), false);
         });
 
-        mapInstance.on('moveend', () => {
+        mapInstance.on('movestart', () => {
+          if (debounceTimer) {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+          }
+        });
+
+        mapInstance.on('moveend', (event?: { rhyviaProgrammatic?: boolean }) => {
           if (cancelled || !mapInstance) return;
-          const wasProgrammatic = programmaticMoveRef.current;
-          programmaticMoveRef.current = false;
+          if (typeof mapInstance.isEasing === 'function' && mapInstance.isEasing()) return;
+          const wasProgrammatic = Boolean(event?.rhyviaProgrammatic);
           if (debounceTimer) clearTimeout(debounceTimer);
           debounceTimer = setTimeout(() => {
             if (!cancelled && mapInstance) {
@@ -660,7 +797,10 @@ export function RhyviaMap({
     if (!map || !mapReady || !flyToTarget) return;
     if (!Number.isFinite(flyToTarget.lat) || !Number.isFinite(flyToTarget.lng)) return;
 
-    programmaticMoveRef.current = true;
+    const reducedMotion = prefersReducedMotion();
+    const currentZoom = map.getZoom();
+    const programmaticEventData = { rhyviaProgrammatic: true };
+
     if (
       flyToTarget.bounds &&
       flyToTarget.bounds.minLng <= flyToTarget.bounds.maxLng
@@ -670,21 +810,42 @@ export function RhyviaMap({
           [flyToTarget.bounds.minLng, flyToTarget.bounds.minLat],
           [flyToTarget.bounds.maxLng, flyToTarget.bounds.maxLat],
         ],
-        {
-          padding: 72,
-          maxZoom: Math.max(flyToTarget.zoom ?? 15, 14),
-          duration: 550,
-        }
+        computeFitBoundsOptions({
+          fromZoom: currentZoom,
+          targetMaxZoom: flyToTarget.zoom ?? 15,
+          reducedMotion,
+        }),
+        programmaticEventData
       );
       return;
     }
 
-    map.flyTo({
-      center: [flyToTarget.lng, flyToTarget.lat],
-      zoom: flyToTarget.zoom ?? Math.max(map.getZoom(), 14),
-      duration: 550,
-      essential: true,
-    });
+    const targetZoom = resolveTargetZoom(currentZoom, flyToTarget);
+    if (reducedMotion) {
+      map.jumpTo(
+        {
+          center: [flyToTarget.lng, flyToTarget.lat],
+          zoom: targetZoom,
+        },
+        programmaticEventData
+      );
+      return;
+    }
+
+    const center = map.getCenter();
+    map.flyTo(
+      {
+        center: [flyToTarget.lng, flyToTarget.lat],
+        zoom: targetZoom,
+        ...computeCameraFlightOptions({
+          fromCenter: { lat: center.lat, lng: center.lng },
+          fromZoom: currentZoom,
+          toCenter: { lat: flyToTarget.lat, lng: flyToTarget.lng },
+          toZoom: targetZoom,
+        }),
+      },
+      programmaticEventData
+    );
   }, [flyToTarget, mapReady]);
 
   if (webglUnavailable) {

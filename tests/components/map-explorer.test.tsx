@@ -9,92 +9,109 @@ import type { ClusterMarker } from '@/lib/venues/cluster-engine';
 
 let latestMapProps: RhyviaMapProps | null = null;
 
-vi.mock('@/components/map/RhyviaMap', () => ({
-  RhyviaMap: (props: RhyviaMapProps) => {
-    latestMapProps = props;
-    return (
-      <div data-testid="mock-rhyvia-map" data-selected-marker={props.selectedMarkerId ?? ''}>
-        {props.markers.map((marker: ClusterMarker) => (
+vi.mock('@/components/map/RhyviaMap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/map/RhyviaMap')>();
+  return {
+    ...actual,
+    RhyviaMap: (props: RhyviaMapProps) => {
+      latestMapProps = props;
+      return (
+        <div data-testid="mock-rhyvia-map" data-selected-marker={props.selectedMarkerId ?? ''}>
+          {props.markers.map((marker: ClusterMarker) => (
+            <button
+              key={marker.id}
+              type="button"
+              data-testid={`marker-${marker.id}`}
+              data-marker-kind={marker.kind}
+              data-badge={marker.badgeLabel}
+              onClick={() => props.onSelectMarker(marker)}
+            >
+              {marker.kind}:{marker.badgeLabel}
+            </button>
+          ))}
           <button
-            key={marker.id}
             type="button"
-            data-testid={`marker-${marker.id}`}
-            data-marker-kind={marker.kind}
-            data-badge={marker.badgeLabel}
-            onClick={() => props.onSelectMarker(marker)}
+            data-testid="emit-initial-z2"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: -85, minLng: -180, maxLat: 85, maxLng: 180 },
+                zoom: 2.1,
+                userInitiated: false,
+              })
+            }
           >
-            {marker.kind}:{marker.badgeLabel}
+            Init z2
           </button>
-        ))}
-        <button
-          type="button"
-          data-testid="emit-initial-z8"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 35.4, minLng: 139.4, maxLat: 35.9, maxLng: 140.0 },
-              zoom: 8,
-              userInitiated: false,
-            })
-          }
-        >
-          Init z8
-        </button>
-        <button
-          type="button"
-          data-testid="emit-initial-z14"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 35.65, minLng: 139.69, maxLat: 35.71, maxLng: 139.78 },
-              zoom: 14,
-              userInitiated: false,
-            })
-          }
-        >
-          Init z14
-        </button>
-        <button
-          type="button"
-          data-testid="emit-initial-z15"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 10.79, minLng: 106.6, maxLat: 10.81, maxLng: 106.63 },
-              zoom: 15,
-              userInitiated: false,
-            })
-          }
-        >
-          Init z15
-        </button>
-        <button
-          type="button"
-          data-testid="emit-tiny-pan"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 35.405, minLng: 139.405, maxLat: 35.905, maxLng: 140.005 },
-              zoom: 8.1,
-              userInitiated: true,
-            })
-          }
-        >
-          Tiny Pan
-        </button>
-        <button
-          type="button"
-          data-testid="emit-big-pan"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 34.4, minLng: 135.2, maxLat: 34.9, maxLng: 135.8 },
-              zoom: 8,
-              userInitiated: true,
-            })
-          }
-        >
-          Big Pan
-        </button>
-      </div>
-    );
-  },
-}));
+          <button
+            type="button"
+            data-testid="emit-initial-z8"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.4, minLng: 139.4, maxLat: 35.9, maxLng: 140.0 },
+                zoom: 8,
+                userInitiated: false,
+              })
+            }
+          >
+            Init z8
+          </button>
+          <button
+            type="button"
+            data-testid="emit-initial-z14"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.65, minLng: 139.69, maxLat: 35.71, maxLng: 139.78 },
+                zoom: 14,
+                userInitiated: false,
+              })
+            }
+          >
+            Init z14
+          </button>
+          <button
+            type="button"
+            data-testid="emit-initial-z15"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 10.79, minLng: 106.6, maxLat: 10.81, maxLng: 106.63 },
+                zoom: 15,
+                userInitiated: false,
+              })
+            }
+          >
+            Init z15
+          </button>
+          <button
+            type="button"
+            data-testid="emit-tiny-pan"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.405, minLng: 139.405, maxLat: 35.905, maxLng: 140.005 },
+                zoom: 8.1,
+                userInitiated: true,
+              })
+            }
+          >
+            Tiny Pan
+          </button>
+          <button
+            type="button"
+            data-testid="emit-big-pan"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 34.4, minLng: 135.2, maxLat: 34.9, maxLng: 135.8 },
+                zoom: 8,
+                userInitiated: true,
+              })
+            }
+          >
+            Big Pan
+          </button>
+        </div>
+      );
+    },
+  };
+});
 
 import { MapExplorer } from '@/components/map/MapExplorer';
 
@@ -600,5 +617,130 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
     );
     expect(screen.getByText(/database connection not configured yet/i)).toBeTruthy();
     expect(unconfFetch).not.toHaveBeenCalled();
+  });
+
+  it('flies smoothly to solo venue marker from world zoom (z2.1), syncs sidebar aria-pressed & scrollIntoView, and renders VenuePreviewCard', async () => {
+    const soloVenue = TOKYO_VENUES[0];
+    const scrollIntoViewSpy = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    try {
+      global.fetch = vi.fn().mockResolvedValue(
+        makeJsonResponse({
+          venues: [soloVenue],
+          configured: true,
+          meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+        })
+      );
+
+      render(
+        <MapExplorer
+          games={GAMES}
+          supabaseConfigured={true}
+          initialFilters={DEFAULT_INITIAL_FILTERS}
+        />
+      );
+
+      fireEvent.click(screen.getByTestId('emit-initial-z2'));
+
+      const venueMarker = await screen.findByTestId(`marker-venue:${soloVenue.id}`);
+      expect(latestMapProps?.flyToTarget).toBeNull();
+
+      fireEvent.click(venueMarker);
+
+      expect(latestMapProps?.selectedMarkerId).toBe(`venue:${soloVenue.id}`);
+      expect(latestMapProps?.flyToTarget).toMatchObject({
+        lat: soloVenue.lat,
+        lng: soloVenue.lng,
+        minZoom: 14.5,
+      });
+      expect(latestMapProps?.flyToTarget?.zoom).toBeUndefined();
+
+      expect(
+        screen.getByRole('region', { name: /venue preview: round1 shibuya/i })
+      ).toBeTruthy();
+
+      const list = screen.getByRole('list', { name: /matching arcades/i });
+      const selectedItem = list.querySelector('li[data-selected="true"]');
+      expect(selectedItem).not.toBeNull();
+      expect(
+        within(selectedItem as HTMLElement)
+          .getByRole('button', { name: /select round1 shibuya/i })
+          .getAttribute('aria-pressed')
+      ).toBe('true');
+      expect(
+        within(selectedItem as HTMLElement)
+          .getByRole('button', { name: /focus on map/i })
+          .getAttribute('aria-pressed')
+      ).toBe('true');
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+        block: 'nearest',
+        behavior: 'smooth',
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('keeps cluster click free of premature zoom, zooms into cluster bounds on action, flies to member venues with minZoom 15, and closes cards on Escape', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+
+    const clusterBtn = await screen.findByText('cluster:48');
+    fireEvent.click(clusterBtn);
+
+    // Selecting cluster opens ClusterPreviewCard without premature flyToTarget
+    expect(latestMapProps?.flyToTarget).toBeNull();
+    expect(screen.getByRole('region', { name: /cluster preview/i })).toBeTruthy();
+
+    // Escape closes ClusterPreviewCard
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('region', { name: /cluster preview/i })).toBeNull();
+
+    // Re-open cluster and click "Zoom into cluster" -> triggers flyToTarget with bounds + zoom
+    fireEvent.click(clusterBtn);
+    const reopenedClusterPreview = screen.getByRole('region', { name: /cluster preview/i });
+    fireEvent.click(within(reopenedClusterPreview).getByRole('button', { name: /zoom into cluster/i }));
+
+    expect(latestMapProps?.flyToTarget?.bounds).toBeDefined();
+    expect(typeof latestMapProps?.flyToTarget?.zoom).toBe('number');
+    expect(screen.queryByRole('region', { name: /cluster preview/i })).toBeNull();
+
+    // Re-open cluster and pick a member venue -> flies to exact member [lat, lng] with minZoom 15
+    fireEvent.click(clusterBtn);
+    const memberClusterPreview = screen.getByRole('region', { name: /cluster preview/i });
+    fireEvent.click(within(memberClusterPreview).getByRole('button', { name: /taito hey akihabara/i }));
+
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[2].id}`);
+    expect(latestMapProps?.flyToTarget).toMatchObject({
+      lat: TOKYO_VENUES[2].lat,
+      lng: TOKYO_VENUES[2].lng,
+      minZoom: 15,
+    });
+    expect(latestMapProps?.flyToTarget?.zoom).toBeUndefined();
+    expect(
+      screen.getByRole('region', { name: /venue preview: taito hey akihabara/i })
+    ).toBeTruthy();
+
+    // Escape closes VenuePreviewCard
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('region', { name: /venue preview: taito hey akihabara/i })).toBeNull();
+    expect(latestMapProps?.selectedMarkerId).toBeNull();
   });
 });

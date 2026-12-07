@@ -8,8 +8,10 @@ import { Navbar } from '@/components/layout/Navbar';
 import { ThemeProvider } from '@/components/theme/ThemeProvider';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
 
+let mockPathname = '/';
+
 vi.mock('next/navigation', () => ({
-  usePathname: () => '/',
+  usePathname: () => mockPathname,
 }));
 
 vi.mock('@/actions/auth', () => ({
@@ -48,6 +50,7 @@ function createMemoryStorage(): Storage {
 
 describe('Mobile stability & compositor motion contracts', () => {
   beforeEach(() => {
+    mockPathname = '/';
     Object.defineProperty(window, 'localStorage', {
       value: createMemoryStorage(),
       configurable: true,
@@ -81,6 +84,29 @@ describe('Mobile stability & compositor motion contracts', () => {
     expect(GLOBALS_CSS).toContain('@media (prefers-reduced-motion: reduce)');
     expect(GLOBALS_CSS).not.toMatch(/transition:\s*all\b/);
     expect(BUTTON_TSX).not.toContain('transition-all');
+  });
+
+  it('defines compositor-only route transitions with reduced-motion fade overrides and persistent layout shell', () => {
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-forward');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-backward');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-up');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-neutral');
+    expect(GLOBALS_CSS).toContain('.rhyvia-route-enter-forward');
+    expect(GLOBALS_CSS).toContain('.rhyvia-route-enter-backward');
+    expect(GLOBALS_CSS).toContain('.rhyvia-route-enter-up');
+    expect(GLOBALS_CSS).toContain('.rhyvia-route-enter-neutral');
+    expect(GLOBALS_CSS).toContain('.rhyvia-route-enter-reduced');
+    expect(GLOBALS_CSS).toMatch(
+      /\.rhyvia-route-enter-forward\s*\{[^}]*backwards;[^}]*\}/
+    );
+    expect(GLOBALS_CSS).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.rhyvia-route-enter-forward,[\s\S]*\.rhyvia-route-enter-neutral\s*\{\s*animation:\s*rhyvia-backdrop-in 120ms ease backwards;/
+    );
+
+    expect(LAYOUT_TSX).toContain("import { RouteTransition } from '@/components/layout/RouteTransition'");
+    expect(LAYOUT_TSX).toMatch(
+      /<Navbar profile=\{profile\} \/>[\s\S]*<main id="main-content" tabIndex=\{-1\} className="flex-1 focus:outline-none">[\s\S]*<RouteTransition>\{children\}<\/RouteTransition>[\s\S]*<\/main>/
+    );
   });
 
   it('configures safe-area viewport and dual themeColor without disabling user zoom', () => {
@@ -140,6 +166,45 @@ describe('Mobile stability & compositor motion contracts', () => {
     expect(mapLink).toBeDefined();
     fireEvent.click(mapLink!);
     expect(document.getElementById('mobile-nav-menu')).toBeNull();
+  });
+
+  it('auto-closes the mobile navigation drawer whenever pathname changes', () => {
+    mockPathname = '/map';
+    const { rerender } = render(
+      <ThemeProvider>
+        <Navbar profile={null} />
+      </ThemeProvider>
+    );
+
+    const menuButton = screen.getByRole('button', { name: /open navigation menu/i });
+    fireEvent.click(menuButton);
+    expect(document.getElementById('mobile-nav-menu')).not.toBeNull();
+    expect(menuButton.getAttribute('aria-expanded')).toBe('true');
+
+    mockPathname = '/songs';
+    rerender(
+      <ThemeProvider>
+        <Navbar profile={null} />
+      </ThemeProvider>
+    );
+
+    expect(document.getElementById('mobile-nav-menu')).toBeNull();
+    expect(
+      screen.getByRole('button', { name: /open navigation menu/i }).getAttribute('aria-expanded')
+    ).toBe('false');
+
+    // Navigating back to the original route must NOT spontaneously re-open the drawer
+    mockPathname = '/map';
+    rerender(
+      <ThemeProvider>
+        <Navbar profile={null} />
+      </ThemeProvider>
+    );
+
+    expect(document.getElementById('mobile-nav-menu')).toBeNull();
+    expect(
+      screen.getByRole('button', { name: /open navigation menu/i }).getAttribute('aria-expanded')
+    ).toBe('false');
   });
 
   it('syncs mobile browser theme-color meta tag when cycling themes', () => {

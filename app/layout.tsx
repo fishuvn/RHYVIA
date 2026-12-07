@@ -13,6 +13,7 @@ import { THEME_INIT_SCRIPT } from '@/lib/theme';
 import { ThemeProvider } from '@/components/theme/ThemeProvider';
 import { Navbar } from '@/components/layout/Navbar';
 import { Footer } from '@/components/layout/Footer';
+import { RouteTransition } from '@/components/layout/RouteTransition';
 import { SystemBanners } from '@/components/layout/SystemBanners';
 
 const bricolage = localFont({
@@ -97,8 +98,8 @@ export default async function RootLayout({
             maintenance={suppressMaintenanceBanner ? INACTIVE_MAINTENANCE_STATE : maintenance}
           />
           <Navbar profile={profile} />
-          <main id="main-content" className="flex-1">
-            {children}
+          <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">
+            <RouteTransition>{children}</RouteTransition>
           </main>
           <Footer />
         </ThemeProvider>

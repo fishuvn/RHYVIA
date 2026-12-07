@@ -34,7 +34,11 @@ const PRIMARY_LINKS = [
 
 export function Navbar({ profile }: NavbarProps) {
   const pathname = usePathname();
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const [openPathname, setOpenPathname] = useState<string | null>(null);
+  if (openPathname !== null && openPathname !== pathname) {
+    setOpenPathname(null);
+  }
+  const mobileOpen = openPathname === pathname;
 
   const isMod =
     profile && !profile.is_banned && (profile.role === 'moderator' || profile.role === 'admin');
@@ -48,6 +52,7 @@ export function Navbar({ profile }: NavbarProps) {
         <div className="flex items-center gap-8">
           <Link
             href="/"
+            onClick={() => setOpenPathname(null)}
             className="flex items-center gap-2.5 text-ink hover:opacity-90 transition-opacity"
             aria-label="RHYVIA Home"
           >
@@ -65,7 +70,7 @@ export function Navbar({ profile }: NavbarProps) {
                   href={item.href}
                   aria-current={active ? 'page' : undefined}
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                    'inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out-quart)] active:scale-[0.98]',
                     active
                       ? 'bg-surface text-ink shadow-2xs border border-line'
                       : 'text-ink-secondary hover:bg-subtle hover:text-ink'
@@ -81,7 +86,7 @@ export function Navbar({ profile }: NavbarProps) {
                 href="/mod"
                 aria-current={isActive('/mod') ? 'page' : undefined}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out-quart)] active:scale-[0.98]',
                   isActive('/mod')
                     ? 'bg-cobalt-soft text-cobalt border border-cobalt/25'
                     : 'text-cobalt hover:bg-cobalt-soft/70'
@@ -100,8 +105,9 @@ export function Navbar({ profile }: NavbarProps) {
             <>
               <Link
                 href="/profile"
+                aria-current={isActive('/profile') ? 'page' : undefined}
                 className={cn(
-                  'inline-flex items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-sm font-medium text-ink hover:border-line-strong transition-colors',
+                  'inline-flex items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-sm font-medium text-ink hover:border-line-strong transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out-quart)] active:scale-[0.98]',
                   isActive('/profile') && 'border-cobalt text-cobalt'
                 )}
               >
@@ -139,7 +145,7 @@ export function Navbar({ profile }: NavbarProps) {
             aria-expanded={mobileOpen}
             aria-controls="mobile-nav-menu"
             aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            onClick={() => setMobileOpen((prev) => !prev)}
+            onClick={() => setOpenPathname((prev) => (prev === pathname ? null : pathname))}
           >
             {mobileOpen ? (
               <X className="h-5 w-5" aria-hidden="true" />
@@ -163,7 +169,7 @@ export function Navbar({ profile }: NavbarProps) {
                 <Link
                   key={item.href}
                   href={item.href}
-                  onClick={() => setMobileOpen(false)}
+                  onClick={() => setOpenPathname(null)}
                   aria-current={active ? 'page' : undefined}
                   className={cn(
                     'flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium',
@@ -178,7 +184,8 @@ export function Navbar({ profile }: NavbarProps) {
             {isMod ? (
               <Link
                 href="/mod"
-                onClick={() => setMobileOpen(false)}
+                onClick={() => setOpenPathname(null)}
+                aria-current={isActive('/mod') ? 'page' : undefined}
                 className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium text-cobalt hover:bg-cobalt-soft"
               >
                 <ShieldCheck className="h-4 w-4" aria-hidden="true" />
@@ -192,7 +199,8 @@ export function Navbar({ profile }: NavbarProps) {
               <>
                 <Link
                   href="/profile"
-                  onClick={() => setMobileOpen(false)}
+                  onClick={() => setOpenPathname(null)}
+                  aria-current={isActive('/profile') ? 'page' : undefined}
                   className={buttonLinkClasses('secondary', 'md', 'w-full justify-start')}
                 >
                   <User className="h-4 w-4" aria-hidden="true" />
@@ -212,14 +220,14 @@ export function Navbar({ profile }: NavbarProps) {
               <div className="grid grid-cols-2 gap-2">
                 <Link
                   href="/auth/login"
-                  onClick={() => setMobileOpen(false)}
+                  onClick={() => setOpenPathname(null)}
                   className={buttonLinkClasses('secondary', 'md')}
                 >
                   Sign In
                 </Link>
                 <Link
                   href="/auth/register"
-                  onClick={() => setMobileOpen(false)}
+                  onClick={() => setOpenPathname(null)}
                   className={buttonLinkClasses('primary', 'md')}
                 >
                   Join RHYVIA

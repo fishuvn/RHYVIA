@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   RhyviaMap,
+  prefersReducedMotion,
   type MapFlyToTarget,
   type MapViewportSnapshot,
   type UserGpsLocation,
@@ -91,6 +92,8 @@ interface VenueFetchErrorState {
 
 const RADIUS_OPTIONS = [5, 15, 50, 100] as const;
 const MIN_CABINET_OPTIONS = [0, 2, 5, 10] as const;
+const VENUE_DETAIL_MIN_ZOOM = 14.5;
+const CLUSTER_MEMBER_MIN_ZOOM = 15;
 const STATUS_FILTER_OPTIONS: ReadonlyArray<{
   value: VenueStatus | 'all' | null;
   label: string;
@@ -181,6 +184,18 @@ export function MapExplorer({
   const searchedViewportRef = useRef<{ bounds: ViewportBounds; zoom: number } | null>(null);
   const searchModeRef = useRef<'bounds' | 'nearby'>(searchMode);
   const venuesRef = useRef<MapVenueItem[]>(venues);
+  const venueListItemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
+
+  useEffect(() => {
+    if (!selectedVenueId) return;
+    const el = venueListItemRefs.current.get(selectedVenueId);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({
+        block: 'nearest',
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      });
+    }
+  }, [selectedVenueId]);
 
   useEffect(() => {
     searchedViewportRef.current = searchedViewport;
@@ -210,12 +225,17 @@ export function MapExplorer({
   );
 
   const triggerFlyTo = useCallback(
-    (lat: number, lng: number, zoom?: number, bounds?: MapFlyToTarget['bounds']) => {
+    (
+      lat: number,
+      lng: number,
+      options?: { zoom?: number; minZoom?: number; bounds?: MapFlyToTarget['bounds'] }
+    ) => {
       setFlyToTarget({
         lat,
         lng,
-        zoom,
-        bounds,
+        zoom: options?.zoom,
+        minZoom: options?.minZoom,
+        bounds: options?.bounds,
         nonce: Date.now() + Math.random(),
       });
     },
@@ -311,7 +331,7 @@ export function MapExplorer({
 
         const zoomForRadius =
           radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
-        triggerFlyTo(lat, lng, zoomForRadius);
+        triggerFlyTo(lat, lng, { zoom: zoomForRadius });
       },
       (error) => {
         setLocationStatus('error');
@@ -334,7 +354,7 @@ export function MapExplorer({
     setAreaDirty(false);
     const zoomForRadius =
       radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
-    triggerFlyTo(userLocation.lat, userLocation.lng, zoomForRadius);
+    triggerFlyTo(userLocation.lat, userLocation.lng, { zoom: zoomForRadius });
   }, [userLocation, locateMeOnce, radiusKm, triggerFlyTo]);
 
   const handleClearNearbyMode = useCallback(() => {
@@ -706,26 +726,30 @@ export function MapExplorer({
     return null;
   }, [selectedVenueId, selectedCluster]);
 
-  const handleSelectMarker = useCallback((marker: ClusterMarker | null) => {
-    if (!marker) {
-      setSelectedVenueId(null);
-      setSelectedClusterId(null);
-      return;
-    }
-    if (marker.kind === 'cluster') {
-      setSelectedVenueId(null);
-      setSelectedClusterId(marker.id);
-    } else {
-      setSelectedClusterId(null);
-      setSelectedVenueId(marker.venueId);
-    }
-  }, []);
+  const handleSelectMarker = useCallback(
+    (marker: ClusterMarker | null) => {
+      if (!marker) {
+        setSelectedVenueId(null);
+        setSelectedClusterId(null);
+        return;
+      }
+      if (marker.kind === 'cluster') {
+        setSelectedVenueId(null);
+        setSelectedClusterId(marker.id);
+      } else {
+        setSelectedClusterId(null);
+        setSelectedVenueId(marker.venueId);
+        triggerFlyTo(marker.lat, marker.lng, { minZoom: VENUE_DETAIL_MIN_ZOOM });
+      }
+    },
+    [triggerFlyTo]
+  );
 
   const handleZoomIntoCluster = useCallback(
     (cluster: GroupClusterMarker) => {
       const plan = computeClusterZoomPlan(cluster, liveViewport?.zoom ?? 10);
       setSelectedClusterId(null);
-      triggerFlyTo(plan.lat, plan.lng, plan.zoom, plan.bounds);
+      triggerFlyTo(plan.lat, plan.lng, { zoom: plan.zoom, bounds: plan.bounds });
     },
     [liveViewport?.zoom, triggerFlyTo]
   );
@@ -743,7 +767,7 @@ export function MapExplorer({
     setKeywordFilter('');
     setSuggestionsOpen(false);
     setSelectedClusterId(null);
-    triggerFlyTo(place.lat, place.lng, 12);
+    triggerFlyTo(place.lat, place.lng, { zoom: 12 });
   };
 
   const handleApplyKeywordFilter = () => {
@@ -773,7 +797,7 @@ export function MapExplorer({
   const handleSelectVenueFromList = (venue: MapVenueItem) => {
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
-    triggerFlyTo(venue.lat, venue.lng, Math.max(liveViewport?.zoom ?? 14, 14));
+    triggerFlyTo(venue.lat, venue.lng, { minZoom: VENUE_DETAIL_MIN_ZOOM });
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setMobilePanelOpen(false);
     }
@@ -782,7 +806,7 @@ export function MapExplorer({
   const handleSelectVenueFromCluster = (venue: MapVenueItem) => {
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
-    triggerFlyTo(venue.lat, venue.lng, Math.max(liveViewport?.zoom ?? 15, 15));
+    triggerFlyTo(venue.lat, venue.lng, { minZoom: CLUSTER_MEMBER_MIN_ZOOM });
   };
 
   const hasActiveFilters =
@@ -1451,6 +1475,13 @@ export function MapExplorer({
                 return (
                   <li
                     key={venue.id}
+                    ref={(node) => {
+                      if (node) {
+                        venueListItemRefs.current.set(venue.id, node);
+                      } else {
+                        venueListItemRefs.current.delete(venue.id);
+                      }
+                    }}
                     data-selected={isSelected ? 'true' : 'false'}
                     className={cn(
                       'p-4 transition-colors',
@@ -1462,6 +1493,7 @@ export function MapExplorer({
                       <button
                         type="button"
                         onClick={() => handleSelectVenueFromList(venue)}
+                        aria-pressed={isSelected}
                         aria-label={`Select ${venue.name}, ${invDesc.label}`}
                         className={cn(
                           'flex h-10 min-w-10 shrink-0 flex-col items-center justify-center rounded-lg border px-1.5 font-mono tabular-nums cursor-pointer',
@@ -1586,6 +1618,7 @@ export function MapExplorer({
                       <button
                         type="button"
                         onClick={() => handleSelectVenueFromList(venue)}
+                        aria-pressed={isSelected}
                         className="inline-flex items-center gap-1 text-xs font-semibold text-ink-secondary hover:text-cobalt cursor-pointer"
                       >
                         <MapPin className="h-3.5 w-3.5" aria-hidden="true" />

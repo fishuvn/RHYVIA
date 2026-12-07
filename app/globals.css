@@ -367,6 +367,48 @@ h4 {
   }
 }
 
+@keyframes rhyvia-route-in-forward {
+  from {
+    opacity: 0;
+    transform: translate3d(8px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rhyvia-route-in-backward {
+  from {
+    opacity: 0;
+    transform: translate3d(-8px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rhyvia-route-in-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rhyvia-route-in-neutral {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .rhyvia-gps-ring {
   animation: gps-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
@@ -403,6 +445,26 @@ h4 {
   animation-delay: 150ms;
 }
 
+.rhyvia-route-enter-forward {
+  animation: rhyvia-route-in-forward 190ms var(--ease-out-quart) backwards;
+}
+
+.rhyvia-route-enter-backward {
+  animation: rhyvia-route-in-backward 190ms var(--ease-out-quart) backwards;
+}
+
+.rhyvia-route-enter-up {
+  animation: rhyvia-route-in-up 190ms var(--ease-out-quart) backwards;
+}
+
+.rhyvia-route-enter-neutral {
+  animation: rhyvia-route-in-neutral 170ms var(--ease-out-quart) backwards;
+}
+
+.rhyvia-route-enter-reduced {
+  animation: rhyvia-backdrop-in 120ms ease backwards;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .rhyvia-hover-lift {
     transition: transform 180ms var(--ease-out-quart), border-color 180ms var(--ease-out-quart);
@@ -424,6 +486,12 @@ h4 {
   .rhyvia-rise {
     animation: rhyvia-backdrop-in 140ms ease both;
     animation-delay: 0ms;
+  }
+  .rhyvia-route-enter-forward,
+  .rhyvia-route-enter-backward,
+  .rhyvia-route-enter-up,
+  .rhyvia-route-enter-neutral {
+    animation: rhyvia-backdrop-in 120ms ease backwards;
   }
   *,
   *::before,
