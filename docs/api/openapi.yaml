@@ -19,9 +19,9 @@ info:
     distributed enforcement via Redis/Upstash or Cloudflare Rate Limiting is the
     documented production upgrade path.
 servers:
-  - url: https://rhyvia.app
+  - url: https://rhyvia.fishu.io.vn
     description: Production canonical origin
-  - url: https://staging.rhyvia.app
+  - url: https://rhyvia-staging.vercel.app
     description: Staging validation origin
   - url: http://localhost:3000
     description: Local development origin
@@ -915,7 +915,7 @@ components:
         - updatedAt
       properties:
         apiVersion: { type: integer, const: 1 }
-        canonicalDomain: { type: string, const: 'https://rhyvia.app' }
+        canonicalDomain: { type: string, const: 'https://rhyvia.fishu.io.vn' }
         configured: { type: boolean }
         minVersion:
           type: object
