@@ -91,11 +91,11 @@ describe('proxy.ts matcher safety for .well-known exclusions', () => {
 });
 
 describe('OpenAPI 3.1, error-codes registry & DB error mapping', () => {
-  it('maintains valid OpenAPI 3.1 endpoints, canonical rhyvia.app server, and error registry', () => {
+  it('maintains valid OpenAPI 3.1 endpoints, canonical rhyvia.fishu.io.vn server, and error registry', () => {
     const openapiText = fs.readFileSync(path.join(ROOT, 'docs/api/openapi.yaml'), 'utf8');
     expect(openapiText).toContain('openapi: 3.1.0');
-    expect(openapiText).toContain('https://rhyvia.app');
-    expect(openapiText).toContain('https://staging.rhyvia.app');
+    expect(openapiText).toContain('https://rhyvia.fishu.io.vn');
+    expect(openapiText).toContain('https://rhyvia-staging.vercel.app');
     for (const p of [
       '/api/v1/meta:',
       '/api/geocode:',

@@ -10,7 +10,7 @@ export const dynamic = 'force-dynamic';
 
 export interface MobileMetaResponse {
   apiVersion: 1;
-  canonicalDomain: 'https://rhyvia.app';
+  canonicalDomain: 'https://rhyvia.fishu.io.vn';
   configured: boolean;
   minVersion: {
     androidVersionCode: number;
@@ -38,7 +38,7 @@ export interface MobileMetaResponse {
 
 const DEFAULT_META: Omit<MobileMetaResponse, 'configured'> = {
   apiVersion: 1,
-  canonicalDomain: 'https://rhyvia.app',
+  canonicalDomain: 'https://rhyvia.fishu.io.vn',
   minVersion: {
     androidVersionCode: 1,
     iosBuild: 1,
@@ -120,7 +120,7 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
     const flags = data.feature_flags ?? {};
     const payload: MobileMetaResponse = {
       apiVersion: 1,
-      canonicalDomain: 'https://rhyvia.app',
+      canonicalDomain: 'https://rhyvia.fishu.io.vn',
       configured: true,
       minVersion: {
         androidVersionCode: data.min_android_version_code,
