@@ -256,6 +256,216 @@ describe('Phase 5 — GET /api/v1/health & controlled failure detection', () => 
     }
   });
 
+  it('enforces 120 req/min/IP rate limiting with HTTP 429, Retry-After, private no-store, X-Request-Id, and zero DB probing', async () => {
+    mockCreatePublicSupabaseClient.mockReturnValue({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: { maintenance_active: false, maintenance_message: null },
+              error: null,
+            }),
+          }),
+        }),
+      }),
+    });
+
+    for (let i = 0; i < 120; i += 1) {
+      const res = await getHealth(
+        new Request('https://rhyvia.fishu.io.vn/api/v1/health', {
+          headers: {
+            'cf-connecting-ip': '203.0.113.77',
+            'x-request-id': `health-rl-${i}`,
+          },
+        })
+      );
+      expect(res.status).toBe(200);
+    }
+
+    expect(mockCreatePublicSupabaseClient).toHaveBeenCalledTimes(120);
+
+    const limitedRes = await getHealth(
+      new Request('https://rhyvia.fishu.io.vn/api/v1/health', {
+        headers: {
+          'cf-connecting-ip': '203.0.113.77',
+          'x-request-id': 'health-rl-blocked-121',
+        },
+      })
+    );
+    expect(limitedRes.status).toBe(429);
+    const retryAfter = Number(limitedRes.headers.get('Retry-After'));
+    expect(Number.isInteger(retryAfter)).toBe(true);
+    expect(retryAfter).toBeGreaterThanOrEqual(1);
+    expect(retryAfter).toBeLessThanOrEqual(60);
+    expect(limitedRes.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+    expect(limitedRes.headers.get(REQUEST_ID_HEADER)).toBe('health-rl-blocked-121');
+
+    const limitedBody = await limitedRes.json();
+    expect(limitedBody).toEqual({
+      error: 'Rate limit exceeded. Please retry shortly.',
+      requestId: 'health-rl-blocked-121',
+    });
+
+    // Database probe must not run after rate limiting
+    expect(mockCreatePublicSupabaseClient).toHaveBeenCalledTimes(120);
+  });
+
+  it('aborts a stalled health database probe after 3s, returns 503 unhealthy, and emits a safe structured error log', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let aborted = false;
+      mockCreatePublicSupabaseClient.mockReturnValue({
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              abortSignal: (signal: AbortSignal) => {
+                signal.addEventListener('abort', () => {
+                  aborted = true;
+                });
+                return { maybeSingle: () => new Promise(() => {}) };
+              },
+              maybeSingle: () => new Promise(() => {}),
+            }),
+          }),
+        }),
+      });
+
+      const req = new Request('https://rhyvia.fishu.io.vn/api/v1/health', {
+        headers: {
+          'x-request-id': 'health-timeout-001',
+          'cf-connecting-ip': '203.0.113.78',
+        },
+      });
+      const resPromise = getHealth(req);
+      await vi.advanceTimersByTimeAsync(3000);
+      const res = await resPromise;
+
+      expect(aborted).toBe(true);
+      expect(res.status).toBe(503);
+      expect(res.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+      expect(res.headers.get(REQUEST_ID_HEADER)).toBe('health-timeout-001');
+
+      const body = await res.json();
+      expect(body).toMatchObject({
+        ok: false,
+        status: 'unhealthy',
+        requestId: 'health-timeout-001',
+        checks: {
+          database: { status: 'error' },
+          maintenance: { active: false },
+        },
+      });
+      expect(body.checks.database.latencyMs).toBeGreaterThanOrEqual(3000);
+      expect(JSON.stringify(body)).not.toContain('postgres://');
+      expect(JSON.stringify(body)).not.toContain('Database probe timed out');
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const logged = JSON.parse(String(errorSpy.mock.calls[0][0])) as Record<string, unknown>;
+      expect(logged).toMatchObject({
+        level: 'error',
+        service: 'rhyvia-web',
+        event: 'health_check_database_failed',
+        requestId: 'health-timeout-001',
+        httpStatus: 503,
+        errorCode: 'DB_PROBE_TIMEOUT',
+      });
+      expect(JSON.stringify(logged)).not.toContain('postgres://');
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles late deferred query rejection after timeout abort cleanly in both health probe and readMaintenanceState', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // 1. Health endpoint deferred query rejecting after Promise.race settles on timeout
+      let healthAborted = false;
+      let rejectHealthQuery: ((reason?: unknown) => void) | undefined;
+      mockCreatePublicSupabaseClient.mockReturnValue({
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              abortSignal: (signal: AbortSignal) => {
+                signal.addEventListener('abort', () => {
+                  healthAborted = true;
+                });
+                return {
+                  maybeSingle: () =>
+                    new Promise((_, reject) => {
+                      rejectHealthQuery = reject;
+                    }),
+                };
+              },
+              maybeSingle: () =>
+                new Promise((_, reject) => {
+                  rejectHealthQuery = reject;
+                }),
+            }),
+          }),
+        }),
+      });
+
+      const healthResPromise = getHealth(
+        new Request('https://rhyvia.fishu.io.vn/api/v1/health', {
+          headers: {
+            'x-request-id': 'health-late-reject-001',
+            'cf-connecting-ip': '203.0.113.79',
+          },
+        })
+      );
+      await vi.advanceTimersByTimeAsync(3000);
+      const healthRes = await healthResPromise;
+      expect(healthAborted).toBe(true);
+      expect(healthRes.status).toBe(503);
+
+      // Trigger late rejection on the losing deferred promise after Promise.race settled
+      rejectHealthQuery?.(new DOMException('The operation was aborted.', 'AbortError'));
+      await Promise.resolve();
+
+      // 2. readMaintenanceState deferred query rejecting after Promise.race resolves timeout
+      let maintAborted = false;
+      let rejectMaintQuery: ((reason?: unknown) => void) | undefined;
+      const deferredMaintClient = {
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              abortSignal: (signal: AbortSignal) => {
+                signal.addEventListener('abort', () => {
+                  maintAborted = true;
+                });
+                return {
+                  maybeSingle: () =>
+                    new Promise((_, reject) => {
+                      rejectMaintQuery = reject;
+                    }),
+                };
+              },
+              maybeSingle: () =>
+                new Promise((_, reject) => {
+                  rejectMaintQuery = reject;
+                }),
+            }),
+          }),
+        }),
+      } as unknown as AppConfigQueryClient;
+
+      const maintPromise = readMaintenanceState(deferredMaintClient, 2000);
+      await vi.advanceTimersByTimeAsync(2000);
+      const maintState = await maintPromise;
+      expect(maintAborted).toBe(true);
+      expect(maintState).toEqual({ active: false, message: null });
+
+      rejectMaintQuery?.(new DOMException('The operation was aborted.', 'AbortError'));
+      await Promise.resolve();
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('bounds readMaintenanceState with a timeout and aborts the underlying query signal cleanly', async () => {
     let aborted = false;
     const stalledClient = {

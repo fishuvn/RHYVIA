@@ -53,6 +53,9 @@ paths:
               schema:
                 type: string
                 example: public, s-maxage=60, stale-while-revalidate=300
+            X-Request-Id:
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -91,36 +94,44 @@ paths:
                 required: [ok, status, timestamp, requestId, runtimeEnv, checks]
                 properties:
                   ok: { type: boolean }
-                  status: { type: string, enum: [healthy, degraded, unhealthy] }
+                  status: { type: string, enum: [healthy, degraded] }
                   timestamp: { type: string, format: date-time }
                   requestId: { type: string }
                   runtimeEnv: { type: string }
                   checks:
-                    type: object
-                    required: [database, maintenance, capabilities]
-                    properties:
-                      database:
-                        type: object
-                        required: [status, latencyMs]
-                        properties:
-                          status: { type: string, enum: [ok, unconfigured, error] }
-                          latencyMs: { type: integer }
-                      maintenance:
-                        type: object
-                        required: [active]
-                        properties:
-                          active: { type: boolean }
-                      capabilities:
-                        type: object
-                        required: [mediaPipelineConfigured, turnstileConfigured, workerHmacConfigured]
-                        properties:
-                          mediaPipelineConfigured: { type: boolean }
-                          turnstileConfigured: { type: boolean }
-                          workerHmacConfigured: { type: boolean }
+                    $ref: '#/components/schemas/HealthCheckChecks'
         '429':
-          $ref: '#/components/responses/ErrorResponse'
+          description: Process-local per-IP rate limit exceeded for health probes (120 req/min/IP)
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                example: '60'
+            Cache-Control:
+              schema:
+                type: string
+                example: private, no-store, max-age=0
+            X-Request-Id:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, requestId]
+                properties:
+                  error: { type: string }
+                  requestId: { type: string }
         '503':
           description: Database connectivity check failed or unconfigured in strict mode
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: private, no-store, max-age=0
+            X-Request-Id:
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -132,7 +143,8 @@ paths:
                   timestamp: { type: string, format: date-time }
                   requestId: { type: string }
                   runtimeEnv: { type: string }
-                  checks: { type: object }
+                  checks:
+                    $ref: '#/components/schemas/HealthCheckChecks'
   /api/geocode:
     get:
       tags: [Discovery]
@@ -901,6 +913,28 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PublicVenuePhoto'
+    HealthCheckChecks:
+      type: object
+      required: [database, maintenance, capabilities]
+      properties:
+        database:
+          type: object
+          required: [status, latencyMs]
+          properties:
+            status: { type: string, enum: [ok, unconfigured, error] }
+            latencyMs: { type: integer }
+        maintenance:
+          type: object
+          required: [active]
+          properties:
+            active: { type: boolean }
+        capabilities:
+          type: object
+          required: [mediaPipelineConfigured, turnstileConfigured, workerHmacConfigured]
+          properties:
+            mediaPipelineConfigured: { type: boolean }
+            turnstileConfigured: { type: boolean }
+            workerHmacConfigured: { type: boolean }
     MobileMetaResponse:
       type: object
       required:

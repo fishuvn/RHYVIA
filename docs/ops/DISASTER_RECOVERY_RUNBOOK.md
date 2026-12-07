@@ -1,8 +1,8 @@
 # RHYVIA — Disaster Recovery Runbook (Phase 4)
 
-- **Last Updated (UTC):** `2026-12-06`
-- **Status:** Isolated DR drill `PASS` (reproducible via `npm run test:dr-drill`) · Hosted backup provisioning `BLOCKED` (awaiting owner approval of checkpoints `BP-1`–`BP-4`)
-- **Companion Reference:** Detailed shared-Supabase backup architecture, SQL object rules, and approval checkpoints live in [`docs/ops/SHARED_SUPABASE_BACKUP_AND_RECOVERY.md`](./SHARED_SUPABASE_BACKUP_AND_RECOVERY.md). This runbook records the authoritative step-by-step recovery procedure, executed isolated drill evidence, RPO/RTO observations, and incident rollback instructions.
+- **Last Updated (UTC):** `2026-12-07`
+- **Status:** Isolated DR drill `PASS` (reproducible via `npm run test:dr-drill`) · Pre-migration Tier 0 encrypted snapshot `20261206T085119Z` (USB SHA-256 verified + offline key vault + isolated PG 17 restore) `PASS` · Automated recurring off-host backup schedule (`BP-1`/`BP-2`) & hosted Supabase managed backups `BLOCKED`
+- **Companion Reference:** Detailed shared-Supabase backup architecture, SQL object rules, and approval checkpoints live in [`docs/ops/SHARED_SUPABASE_BACKUP_AND_RECOVERY.md`](./SHARED_SUPABASE_BACKUP_AND_RECOVERY.md). This runbook records the authoritative step-by-step recovery procedure, executed isolated drill evidence, RPO/RTO observations, and incident rollback instructions for RHYVIA's single shared Supabase project (`dfngybicrsbgbdwcefin`).
 
 ---
 
@@ -10,9 +10,10 @@
 
 | Control | Current State | Label | Notes |
 | :--- | :--- | :---: | :--- |
-| **Hosted Supabase Managed Backups (`dfngybicrsbgbdwcefin`)** | `backups: []`, `pitr_enabled: false` (Free tier) | `BLOCKED` | No live hosted backup exists yet; checkpoints `BP-1`–`BP-4` await owner approval |
-| **Automated Off-Host Tier 0 Backup Workflow** | Designed & documented (`pg_dump` -> `age` public-key encryption -> write-only private R2 bucket `rhyvia-db-backups-private`) | `BLOCKED` | Requires owner approval (`BP-1`, `BP-2`) before creating bucket or workflow |
-| **Isolated End-to-End Restore Drill** | Reproducible script [`scripts/test-backup-restore-drill.mjs`](../../scripts/test-backup-restore-drill.mjs) (`npm run test:dr-drill`) | `PASS` | Executed on `2026-12-06` against ephemeral PostGIS 17.11 + PostgREST v12.2.3 |
+| **Hosted Supabase Managed Backups (`dfngybicrsbgbdwcefin`)** | `backups: []`, `pitr_enabled: false` (single Free-tier project shared across Web, Android, and Apple) | `BLOCKED` | No managed Supabase snapshot exists on Free tier; `BP-4` deferred |
+| **On-Demand Tier 0 Pre-Migration Snapshot (`20261206T085119Z`)** | Encrypted `.dump.age` + migration lineage archive verified via SHA-256 on physically separate external USB drive, offline `age` key vaulted, isolated PG 17 restore + ACL repair verified (`2026-12-06`) | `PASS` | Point-in-time pre-migration floor only; does not replace automated recurring daily dumps |
+| **Automated Off-Host Tier 0 Backup Schedule** | Designed & documented (`pg_dump` -> `age` public-key encryption -> write-only private R2 bucket `rhyvia-db-backups-private`) | `BLOCKED` | Requires owner approval (`BP-1`, `BP-2`) before creating bucket or recurring schedule |
+| **Isolated End-to-End Restore Drill** | Reproducible script [`scripts/test-backup-restore-drill.mjs`](../../scripts/test-backup-restore-drill.mjs) (`npm run test:dr-drill`) | `PASS` | Historical snapshot executed `2026-12-06` against ephemeral PostGIS 17.11 + PostgREST v12.2.3 |
 | **Mandatory Post-Restore ACL Repair** | [`supabase/ops/post_restore_reapply_acls.sql`](../../supabase/ops/post_restore_reapply_acls.sql) | `PASS` | Atomic `BEGIN; ... COMMIT;`; repairs table revocations + all 43 RHYVIA `SECURITY DEFINER` RPCs while preserving platform `rls_auto_enable()` |
 | **Cloudflare R2 Media Object Recovery** | **Not covered by Postgres dumps** | `BLOCKED` | Postgres stores metadata keys only; R2 bucket versioning/snapshot & pausing `outbox-drain` during restore are required |
 
@@ -24,10 +25,10 @@
 
 | Metric | Isolated Local Drill (Measured `2026-12-06`) | Hosted Production Target (Unmeasured) |
 | :--- | :--- | :--- |
-| **RPO (Data-Loss Window)** | `0` rows lost against synthetic snapshot | **Current:** Infinite (`backups: []`). **Tier 0 target:** Up to 24h (daily dump) + near-zero for planned migrations (`BP-3` pre-migration dump). **Tier 1 (Supabase Pro):** Up to 24h (7-day rolling). **Tier 2 (Pro + PITR):** Continuous WAL. |
-| **Dump + Encrypt Time** | `346 ms` (`pg_dump`: `334 ms`, `age` encrypt: `12 ms` on `330,658 B` custom dump) | Unmeasured (scales with DB size & WAN throughput to `ap-northeast-1`) |
-| **Decrypt + SHA-256 Verify** | `6 ms` (1-byte tamper negative test verified fail-closed) | Unmeasured (seconds for < 500 MB) |
-| **Restore + ACL Repair + API Connectivity** | **`2,202 ms`** (`pg_restore`: `1,242 ms`, `post_restore_reapply_acls.sql`: `99 ms`, PostgREST boot + 7 HTTP checks: `855 ms`) | Unmeasured; requires coordinated maintenance window affecting both staging and production while they share `dfngybicrsbgbdwcefin` |
+| **RPO (Data-Loss Window)** | `0` rows lost against synthetic snapshot | **Current:** Unbounded for writes since the `20261206T085119Z` manual snapshot (`backups: []`, no automated schedule yet). **Tier 0 recurring target:** Up to 24h (daily dump) + near-zero for planned migrations (fresh pre-migration dump). **Tier 1 (Supabase Pro):** Up to 24h (7-day rolling). **Tier 2 (Pro + PITR):** Continuous WAL. |
+| **Dump + Encrypt Time** | `346 ms` (`pg_dump`: `334 ms`, `age` encrypt: `12 ms` on `330,658 B` custom dump) | Live `20261206T085119Z` dump + manifest measured `31,744 ms` (`614,610 B` plaintext -> `616,413 B` `age`); scales with DB size & WAN throughput to `ap-northeast-1` |
+| **Decrypt + SHA-256 Verify** | `6 ms` (1-byte tamper negative test verified fail-closed) | Live `20261206T085119Z` decrypt measured `11 ms` (seconds for < 500 MB) |
+| **Restore + ACL Repair + API Connectivity** | **`2,202 ms`** (`pg_restore`: `1,242 ms`, `post_restore_reapply_acls.sql`: `99 ms`, PostgREST boot + 7 HTTP checks: `855 ms`) | Hosted target restore unmeasured (`NOT TESTED`); requires coordinated maintenance window affecting both `https://rhyvia-staging.vercel.app` and `https://rhyvia.fishu.io.vn` while they share `dfngybicrsbgbdwcefin` |
 
 ---
 
@@ -80,6 +81,9 @@ sha256sum -c "rhyvia_${BACKUP_ID}.sha256"
 
 ### Phase C — Dry-Run in Isolated Container First
 Always validate the archive in a local disposable `postgis/postgis:17-3.5-alpine` container BEFORE touching any hosted database (matching `scripts/test-backup-restore-drill.mjs`).
+
+> **Supabase PG 17.12 `pg_attver` Restore Compatibility Note (Observed `2026-12-06` Live Drill):**
+> Hosted Supabase PostgreSQL `17.12` (`dfngybicrsbgbdwcefin`) emits Supabase-internal `ALTER TABLE ONLY ... ALTER COLUMN ... SET (pg_attver=<id>);` statements into `pg_dump` archives. Vanilla PostgreSQL 17 containers (`postgis/postgis:17-3.5-alpine`) reject those statements with `ERROR: unrecognized parameter "pg_attver"`. Always keep the original encrypted `.dump.age` unmodified (for Supabase restore targets). For **local vanilla PG 17 verification drills only**, render SQL via `pg_restore --no-owner -L "rhyvia_${BACKUP_ID}.restore.list" "rhyvia_${BACKUP_ID}.dump"`, strip only exact `^ALTER TABLE ONLY .+ ALTER COLUMN .+ SET \(pg_attver=[0-9]+\);$` lines, and pipe into `psql -v ON_ERROR_STOP=1 "$TARGET_DB_URL"` before running `post_restore_reapply_acls.sql`.
 
 ### Phase D — Restore & Mandatory Atomic ACL Repair
 ```bash
