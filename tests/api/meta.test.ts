@@ -30,7 +30,7 @@ describe('GET /api/v1/meta', () => {
     expect(res.headers.get('Cache-Control')).toContain('s-maxage=60');
     expect(json).toMatchObject({
       apiVersion: 1,
-      canonicalDomain: 'https://rhyvia.app',
+      canonicalDomain: 'https://rhyvia.fishu.io.vn',
       configured: false,
       minVersion: { androidVersionCode: 1, iosBuild: 1 },
       recommendedVersion: { androidVersionCode: 1, iosBuild: 1 },
@@ -81,6 +81,7 @@ describe('GET /api/v1/meta', () => {
     const json = await res.json();
 
     expect(res.status).toBe(200);
+    expect(json.canonicalDomain).toBe('https://rhyvia.fishu.io.vn');
     expect(json.configured).toBe(true);
     expect(json.minVersion).toEqual({ androidVersionCode: 10200, iosBuild: 12 });
     expect(json.recommendedVersion).toEqual({ androidVersionCode: 10300, iosBuild: 15 });
@@ -92,6 +93,7 @@ describe('GET /api/v1/meta', () => {
 
     const fixturePath = path.resolve(__dirname, '../../docs/api/fixtures/meta.v1.json');
     const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    expect(fixture.canonicalDomain).toBe('https://rhyvia.fishu.io.vn');
     expect(Object.keys(json).sort()).toEqual(Object.keys(fixture).sort());
   });
 
