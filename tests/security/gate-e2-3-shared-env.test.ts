@@ -1606,7 +1606,7 @@ describe('Gate E2.3.5 — E2.3.4 Independent Review Remediation Regression Tests
         }),
         markAccountDeletionInFlight: vi.fn().mockResolvedValue({ updated: true, status: 'deleting_auth', generation: 1 }),
         releaseAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
-        finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
+        finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(true),
         listUserStoragePaths: vi.fn().mockResolvedValue([]),
         removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
         enqueueOwnedMediaDeletions: async () => {
@@ -2098,7 +2098,7 @@ describe('Gate E2.4.2 — M0-SEC-L2 & M0-SEC-L4 Remediation Regression Tests', (
         }),
         markAccountDeletionInFlight: vi.fn().mockResolvedValue({ updated: true, status: 'deleting_auth', generation: 1 }),
         releaseAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
-        finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
+        finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(true),
         listUserStoragePaths: vi.fn().mockResolvedValue([]),
         removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
         enqueueOwnedMediaDeletions: async () => {

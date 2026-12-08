@@ -1363,7 +1363,7 @@ describe('M8 MediaService Lifecycle & Shared Golden Contract Parity', () => {
         }),
         markAccountDeletionInFlight: async () => ({ updated: true, status: 'deleting_auth', generation: 1 }),
         releaseAccountDeletionReservation: async () => {},
-        finalizeAccountDeletionReservation: async () => {},
+        finalizeAccountDeletionReservation: async () => true,
         listUserStoragePaths: async () => [],
         removeStoragePaths: async () => ({ failedPaths: [] }),
         enqueueOwnedMediaDeletions: enqueueSpy,
