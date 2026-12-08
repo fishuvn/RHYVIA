@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { CACHE_TAGS, invalidatePublicTagsInRouteHandler } from '@/lib/cache/public-cache';
 import {
   MAX_MEDIA_REQUEST_BODY_BYTES,
   readBoundedTextBody,
@@ -111,6 +112,10 @@ export async function POST(
         status: result.httpStatus,
         headers: ERROR_HEADERS,
       });
+    }
+
+    if (result.data.purpose === 'venue_photo' || result.data.purpose === 'report_media') {
+      invalidatePublicTagsInRouteHandler([CACHE_TAGS.VENUES]);
     }
 
     return NextResponse.json(result.data, {

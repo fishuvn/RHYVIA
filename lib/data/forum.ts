@@ -1,3 +1,7 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { CACHE_TAGS, cachedPublic, forumThreadTag } from '@/lib/cache/public-cache';
+import { isSupabaseConfigured } from '@/lib/env';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
 import { createServerSupabaseClient, type ProfileSummary } from '@/lib/supabase/server';
 import { CANONICAL_RHYTHM_GAMES } from '@/lib/data/games-catalog';
 import { makeDeletedAuthorSummary } from '@/lib/auth/deleted-user';
@@ -6,9 +10,47 @@ import type { ForumCategory, UserRole } from '@/lib/types/database';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const FORUM_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MAX_FORUM_SLUG_LENGTH = 64;
+
+function isValidForumSlug(slug: string): boolean {
+  return slug.length >= 1 && slug.length <= MAX_FORUM_SLUG_LENGTH && FORUM_SLUG_RE.test(slug);
+}
+
+class ForumTransientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ForumTransientError';
+  }
+}
+
+class ForumUnconfiguredError extends Error {
+  constructor() {
+    super('FORUM_UNCONFIGURED');
+    this.name = 'ForumUnconfiguredError';
+  }
+}
+
+class ForumThreadNotFoundError extends Error {
+  constructor() {
+    super('FORUM_THREAD_NOT_FOUND');
+    this.name = 'ForumThreadNotFoundError';
+  }
+}
+
+class ForumFilterNotFoundError extends Error {
+  readonly activeVenue: ForumVenueSummary | null;
+
+  constructor(activeVenue: ForumVenueSummary | null = null) {
+    super('FORUM_FILTER_NOT_FOUND');
+    this.name = 'ForumFilterNotFoundError';
+    this.activeVenue = activeVenue;
+  }
+}
 
 export const MAX_FORUM_SEARCH_LENGTH = 100;
 export const MAX_FORUM_PAGE = 500;
+const MAX_CACHED_FORUM_PAGE = 20;
 const HELPFUL_SORT_WINDOW = 200;
 
 /**
@@ -119,6 +161,8 @@ export interface ListForumThreadsParams {
   sort?: ForumSortOption;
   page?: number;
   limit?: number;
+  viewerRole?: UserRole | null;
+  isModOrAdmin?: boolean;
 }
 
 export interface ForumThreadListResult {
@@ -208,87 +252,165 @@ function buildExcerpt(body: string, maxLength = 180): string {
   return `${flat.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
-export async function getForumCategories(): Promise<ForumCategory[]> {
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
-    return [...CANONICAL_FORUM_CATEGORIES];
-  }
+const cachedForumCategories = cachedPublic(
+  async (): Promise<ForumCategory[]> => {
+    const supabase = createPublicSupabaseClient();
+    if (!supabase) {
+      throw new ForumUnconfiguredError();
+    }
 
-  const { data, error } = await supabase
-    .from('forum_categories')
-    .select('id, slug, name, description, sort_order, created_at')
-    .order('sort_order', { ascending: true })
-    .order('name', { ascending: true });
-
-  if (error || !data || data.length === 0) {
-    return [...CANONICAL_FORUM_CATEGORIES];
-  }
-
-  return data as ForumCategory[];
-}
-
-export async function getForumComposerOptions(): Promise<ForumComposerOptions> {
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
-    return {
-      categories: [...CANONICAL_FORUM_CATEGORIES],
-      games: CANONICAL_RHYTHM_GAMES.map((g, index) => ({
-        id: `00000000-0000-4000-8100-${String(index + 1).padStart(12, '0')}`,
-        slug: g.slug,
-        name: g.name,
-        short_name: g.short_name,
-        accent_color: null,
-      })),
-      venues: [],
-      supabaseConfigured: false,
-    };
-  }
-
-  const [categoriesRes, gamesRes, venuesRes] = await Promise.all([
-    supabase
+    const { data, error } = await supabase
       .from('forum_categories')
       .select('id, slug, name, description, sort_order, created_at')
-      .order('sort_order', { ascending: true }),
-    supabase
-      .from('games')
-      .select('id, slug, name, short_name, accent_color')
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true }),
-    supabase
-      .from('venues')
-      .select('id, slug, name, city, country_code')
-      .neq('status', 'permanently_closed')
-      .order('name', { ascending: true })
-      .limit(100),
-  ]);
+      .order('sort_order', { ascending: true })
+      .order('name', { ascending: true });
 
-  const categories =
-    categoriesRes.data && categoriesRes.data.length > 0
-      ? (categoriesRes.data as ForumCategory[])
-      : [...CANONICAL_FORUM_CATEGORIES];
+    if (error) {
+      throw new ForumTransientError(error.message);
+    }
 
-  const games = (gamesRes.data ?? []) as ForumGameSummary[];
-  const venues = (venuesRes.data ?? []) as ForumVenueSummary[];
+    if (!data || data.length === 0) {
+      return [...CANONICAL_FORUM_CATEGORIES];
+    }
 
+    return data as ForumCategory[];
+  },
+  ['public:forum-categories'],
+  { revalidate: 3600, tags: [CACHE_TAGS.FORUM_CATEGORIES] }
+);
+
+export async function getForumCategories(): Promise<ForumCategory[]> {
+  if (!isSupabaseConfigured()) {
+    return [...CANONICAL_FORUM_CATEGORIES];
+  }
+  try {
+    return await cachedForumCategories();
+  } catch {
+    return [...CANONICAL_FORUM_CATEGORIES];
+  }
+}
+
+function unconfiguredComposerOptions(): ForumComposerOptions {
   return {
-    categories,
-    games,
-    venues,
-    supabaseConfigured: true,
+    categories: [...CANONICAL_FORUM_CATEGORIES],
+    games: CANONICAL_RHYTHM_GAMES.map((g, index) => ({
+      id: `00000000-0000-4000-8100-${String(index + 1).padStart(12, '0')}`,
+      slug: g.slug,
+      name: g.name,
+      short_name: g.short_name,
+      accent_color: null,
+    })),
+    venues: [],
+    supabaseConfigured: false,
   };
 }
 
-export async function listForumThreads(
-  params: ListForumThreadsParams = {}
-): Promise<ForumThreadListResult> {
-  const page = Math.min(MAX_FORUM_PAGE, Math.max(1, Math.floor(params.page ?? 1)));
-  const limit = Math.min(50, Math.max(1, Math.floor(params.limit ?? 20)));
-  const sort: ForumSortOption = params.sort === 'helpful' ? 'helpful' : 'latest';
-  const sanitizedQ = escapeIlikePattern(params.q?.trim().slice(0, MAX_FORUM_SEARCH_LENGTH) ?? '');
-  const validVenueId = params.venueId && UUID_RE.test(params.venueId) ? params.venueId : null;
+const cachedForumComposerOptions = cachedPublic(
+  async (): Promise<ForumComposerOptions> => {
+    const supabase = createPublicSupabaseClient();
+    if (!supabase) {
+      throw new ForumUnconfiguredError();
+    }
 
-  const supabase = await createServerSupabaseClient();
+    const [categoriesRes, gamesRes, venuesRes] = await Promise.all([
+      supabase
+        .from('forum_categories')
+        .select('id, slug, name, description, sort_order, created_at')
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('games')
+        .select('id, slug, name, short_name, accent_color')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('venues')
+        .select('id, slug, name, city, country_code')
+        .neq('status', 'permanently_closed')
+        .order('name', { ascending: true })
+        .limit(100),
+    ]);
+
+    const queryError = categoriesRes.error ?? gamesRes.error ?? venuesRes.error;
+    if (queryError) {
+      throw new ForumTransientError(queryError.message ?? 'Forum composer options query failed.');
+    }
+
+    const categories =
+      categoriesRes.data && categoriesRes.data.length > 0
+        ? (categoriesRes.data as ForumCategory[])
+        : [...CANONICAL_FORUM_CATEGORIES];
+
+    const games = (gamesRes.data ?? []) as ForumGameSummary[];
+    const venues = (venuesRes.data ?? []) as ForumVenueSummary[];
+
+    return {
+      categories,
+      games,
+      venues,
+      supabaseConfigured: true,
+    };
+  },
+  ['public:forum-composer-options'],
+  {
+    revalidate: 300,
+    tags: [
+      CACHE_TAGS.FORUM_COMPOSER,
+      CACHE_TAGS.FORUM_CATEGORIES,
+      CACHE_TAGS.GAMES,
+      CACHE_TAGS.VENUES,
+    ],
+  }
+);
+
+export async function getForumComposerOptions(): Promise<ForumComposerOptions> {
+  if (!isSupabaseConfigured()) {
+    return unconfiguredComposerOptions();
+  }
+  try {
+    return await cachedForumComposerOptions();
+  } catch (error) {
+    if (error instanceof ForumUnconfiguredError) {
+      return unconfiguredComposerOptions();
+    }
+    return {
+      categories: [...CANONICAL_FORUM_CATEGORIES],
+      games: [],
+      venues: [],
+      supabaseConfigured: true,
+    };
+  }
+}
+
+async function executeListForumThreads(
+  supabase: SupabaseClient | null,
+  options: {
+    categorySlug: string | null;
+    gameSlug: string | null;
+    validVenueId: string | null;
+    sanitizedQ: string;
+    sort: ForumSortOption;
+    page: number;
+    limit: number;
+    onlyVisible: boolean;
+    throwOnError?: boolean;
+  }
+): Promise<ForumThreadListResult> {
+  const {
+    categorySlug,
+    gameSlug,
+    validVenueId,
+    sanitizedQ,
+    sort,
+    page,
+    limit,
+    onlyVisible,
+    throwOnError = false,
+  } = options;
+
   if (!supabase) {
+    if (throwOnError) {
+      throw new ForumUnconfiguredError();
+    }
     return {
       threads: [],
       totalCount: 0,
@@ -302,32 +424,55 @@ export async function listForumThreads(
 
   // Resolve optional filter IDs in parallel
   const [catRes, gameRes, venueRes] = await Promise.all([
-    params.categorySlug
+    categorySlug
       ? supabase
           .from('forum_categories')
           .select('id')
-          .eq('slug', params.categorySlug)
+          .eq('slug', categorySlug)
           .maybeSingle<{ id: string }>()
-      : Promise.resolve({ data: null }),
-    params.gameSlug
+      : Promise.resolve({ data: null, error: null }),
+    gameSlug
       ? supabase
           .from('games')
           .select('id')
-          .eq('slug', params.gameSlug)
+          .eq('slug', gameSlug)
           .maybeSingle<{ id: string }>()
-      : Promise.resolve({ data: null }),
+      : Promise.resolve({ data: null, error: null }),
     validVenueId
       ? supabase
           .from('venues')
           .select('id, slug, name, city, country_code')
           .eq('id', validVenueId)
           .maybeSingle<ForumVenueSummary>()
-      : Promise.resolve({ data: null }),
+      : Promise.resolve({ data: null, error: null }),
   ]);
+
+  const filterLookupError = catRes.error ?? gameRes.error ?? venueRes.error;
+  if (filterLookupError && throwOnError) {
+    throw new ForumTransientError(filterLookupError.message ?? 'Forum filter lookup failed.');
+  }
 
   const activeVenue = venueRes.data ?? null;
 
-  if (params.categorySlug && !catRes.data) {
+  if (validVenueId && !venueRes.data) {
+    if (throwOnError) {
+      throw new ForumFilterNotFoundError(null);
+    }
+    return {
+      threads: [],
+      totalCount: 0,
+      page,
+      limit,
+      hasMore: false,
+      supabaseConfigured: true,
+      activeVenue: null,
+    };
+  }
+
+  if (categorySlug && !catRes.data) {
+    if (throwOnError) {
+      throw new ForumFilterNotFoundError(activeVenue);
+    }
     return {
       threads: [],
       totalCount: 0,
@@ -339,7 +484,10 @@ export async function listForumThreads(
     };
   }
 
-  if (params.gameSlug && !gameRes.data) {
+  if (gameSlug && !gameRes.data) {
+    if (throwOnError) {
+      throw new ForumFilterNotFoundError(activeVenue);
+    }
     return {
       threads: [],
       totalCount: 0,
@@ -372,6 +520,9 @@ export async function listForumThreads(
       { count: 'exact' }
     );
 
+  if (onlyVisible) {
+    query = query.eq('is_hidden', false);
+  }
   if (catRes.data?.id) {
     query = query.eq('category_id', catRes.data.id);
   }
@@ -400,6 +551,9 @@ export async function listForumThreads(
   const { data: rows, count, error } = await windowedQuery;
 
   if (error || !rows) {
+    if (throwOnError) {
+      throw new ForumTransientError(error?.message ?? 'Forum threads query failed.');
+    }
     return {
       threads: [],
       totalCount: 0,
@@ -415,11 +569,15 @@ export async function listForumThreads(
   const voteCounts = new Map<string, number>();
 
   if (threadIds.length > 0) {
-    const { data: votes } = await supabase
+    const { data: votes, error: votesError } = await supabase
       .from('forum_votes')
       .select('target_id')
       .eq('target_type', 'thread')
       .in('target_id', threadIds);
+
+    if (votesError && throwOnError) {
+      throw new ForumTransientError(votesError.message ?? 'Forum thread votes query failed.');
+    }
 
     for (const vote of votes ?? []) {
       const tid = vote.target_id as string;
@@ -449,9 +607,15 @@ export async function listForumThreads(
   ).slice(0, 100);
   const authorMap = new Map<string, ForumAuthorSummary>();
   if (authorIds.length > 0) {
-    const { data: publicProfiles } = await supabase.rpc('get_public_profiles', {
-      p_user_ids: authorIds,
-    });
+    const { data: publicProfiles, error: profilesError } = await supabase.rpc(
+      'get_public_profiles',
+      {
+        p_user_ids: authorIds,
+      }
+    );
+    if (profilesError && throwOnError) {
+      throw new ForumTransientError(profilesError.message ?? 'Forum author lookup failed.');
+    }
     for (const p of (publicProfiles ?? []) as Array<{
       id: string;
       username: string;
@@ -510,6 +674,144 @@ export async function listForumThreads(
   };
 }
 
+const cachedPublicForumThreads = cachedPublic(
+  async (
+    categorySlug: string | null,
+    gameSlug: string | null,
+    validVenueId: string | null,
+    sort: ForumSortOption,
+    page: number,
+    limit: number
+  ): Promise<ForumThreadListResult> => {
+    const supabase = createPublicSupabaseClient();
+    return executeListForumThreads(supabase, {
+      categorySlug,
+      gameSlug,
+      validVenueId,
+      sanitizedQ: '',
+      sort,
+      page,
+      limit,
+      onlyVisible: true,
+      throwOnError: true,
+    });
+  },
+  ['public:forum-threads'],
+  { revalidate: 30, tags: [CACHE_TAGS.FORUM_THREADS] }
+);
+
+export async function listForumThreads(
+  params: ListForumThreadsParams = {}
+): Promise<ForumThreadListResult> {
+  const page = Math.min(MAX_FORUM_PAGE, Math.max(1, Math.floor(params.page ?? 1)));
+  const limit = Math.min(50, Math.max(1, Math.floor(params.limit ?? 20)));
+  const sort: ForumSortOption = params.sort === 'helpful' ? 'helpful' : 'latest';
+  const sanitizedQ = escapeIlikePattern(params.q?.trim().slice(0, MAX_FORUM_SEARCH_LENGTH) ?? '');
+  const validVenueId = params.venueId && UUID_RE.test(params.venueId) ? params.venueId : null;
+  const rawCategorySlug = params.categorySlug?.trim().toLowerCase() || null;
+  const rawGameSlug = params.gameSlug?.trim().toLowerCase() || null;
+  const hasInvalidCategorySlug = Boolean(rawCategorySlug && !isValidForumSlug(rawCategorySlug));
+  const hasInvalidGameSlug = Boolean(rawGameSlug && !isValidForumSlug(rawGameSlug));
+  const categorySlug = hasInvalidCategorySlug ? null : rawCategorySlug;
+  const gameSlug = hasInvalidGameSlug ? null : rawGameSlug;
+
+  const isModOrAdmin =
+    params.isModOrAdmin !== undefined
+      ? Boolean(params.isModOrAdmin)
+      : params.viewerRole === 'moderator' || params.viewerRole === 'admin';
+
+  // Moderators/admins (who can view hidden threads) and free-text searches bypass public cache.
+  if (isModOrAdmin || sanitizedQ.length > 0) {
+    if (hasInvalidCategorySlug || hasInvalidGameSlug) {
+      return {
+        threads: [],
+        totalCount: 0,
+        page,
+        limit,
+        hasMore: false,
+        supabaseConfigured: isSupabaseConfigured(),
+        activeVenue: null,
+      };
+    }
+    const supabase = await createServerSupabaseClient();
+    return executeListForumThreads(supabase, {
+      categorySlug,
+      gameSlug,
+      validVenueId,
+      sanitizedQ,
+      sort,
+      page,
+      limit,
+      onlyVisible: !isModOrAdmin,
+    });
+  }
+
+  if (!isSupabaseConfigured()) {
+    return {
+      threads: [],
+      totalCount: 0,
+      page,
+      limit,
+      hasMore: false,
+      supabaseConfigured: false,
+      activeVenue: null,
+    };
+  }
+
+  // Never allocate public cache keys for malformed category or game slugs.
+  if (hasInvalidCategorySlug || hasInvalidGameSlug) {
+    return {
+      threads: [],
+      totalCount: 0,
+      page,
+      limit,
+      hasMore: false,
+      supabaseConfigured: true,
+      activeVenue: null,
+    };
+  }
+
+  // Bypass shared public Data Cache for deep pages (> 20) to bound cache cardinality.
+  if (page > MAX_CACHED_FORUM_PAGE) {
+    const supabase = createPublicSupabaseClient();
+    return executeListForumThreads(supabase, {
+      categorySlug,
+      gameSlug,
+      validVenueId,
+      sanitizedQ: '',
+      sort,
+      page,
+      limit,
+      onlyVisible: true,
+    });
+  }
+
+  try {
+    return await cachedPublicForumThreads(categorySlug, gameSlug, validVenueId, sort, page, limit);
+  } catch (error) {
+    if (error instanceof ForumFilterNotFoundError) {
+      return {
+        threads: [],
+        totalCount: 0,
+        page,
+        limit,
+        hasMore: false,
+        supabaseConfigured: true,
+        activeVenue: error.activeVenue,
+      };
+    }
+    return {
+      threads: [],
+      totalCount: 0,
+      page,
+      limit,
+      hasMore: false,
+      supabaseConfigured: !(error instanceof ForumUnconfiguredError),
+      activeVenue: null,
+    };
+  }
+}
+
 export function computeThreadPermissions(
   thread: { is_locked: boolean; is_hidden: boolean },
   profile: { id: string; role: UserRole; is_banned: boolean } | null
@@ -552,125 +854,117 @@ export function computeThreadPermissions(
   };
 }
 
-export async function getForumThreadDetail(
+interface PublicForumThreadBundle {
+  thread: ForumThreadDetail['thread'];
+  flatPosts: ForumPostItem[];
+}
+
+type RawThreadDetail = {
+  id: string;
+  author_id: string | null;
+  title: string;
+  body: string;
+  is_pinned: boolean;
+  is_locked: boolean;
+  is_hidden: boolean;
+  reply_count: number;
+  last_activity_at: string;
+  created_at: string;
+  updated_at: string;
+  forum_categories: ForumCategorySummary | ForumCategorySummary[] | null;
+  venues: ForumVenueSummary | ForumVenueSummary[] | null;
+  games: ForumGameSummary | ForumGameSummary[] | null;
+};
+
+type RawPostRow = {
+  id: string;
+  thread_id: string;
+  parent_id: string | null;
+  author_id: string | null;
+  body: string;
+  is_hidden: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+async function loadThreadBundleWithClient(
+  supabase: SupabaseClient,
   threadId: string,
-  currentUserOrProfile?: string | ProfileSummary | null
-): Promise<ForumThreadDetail | null> {
-  if (!UUID_RE.test(threadId)) {
-    return null;
+  onlyVisible: boolean,
+  throwOnError = false
+): Promise<PublicForumThreadBundle | null> {
+  let threadQuery = supabase
+    .from('forum_threads')
+    .select(
+      `
+        id,
+        author_id,
+        title,
+        body,
+        is_pinned,
+        is_locked,
+        is_hidden,
+        reply_count,
+        last_activity_at,
+        created_at,
+        updated_at,
+        forum_categories(id, slug, name),
+        venues(id, slug, name, city, country_code),
+        games(id, slug, name, short_name, accent_color)
+      `
+    )
+    .eq('id', threadId);
+
+  let postsQuery = supabase
+    .from('forum_posts')
+    .select(
+      `
+        id,
+        thread_id,
+        parent_id,
+        author_id,
+        body,
+        is_hidden,
+        created_at,
+        updated_at
+      `
+    )
+    .eq('thread_id', threadId);
+
+  if (onlyVisible) {
+    threadQuery = threadQuery.eq('is_hidden', false);
+    postsQuery = postsQuery.eq('is_hidden', false);
   }
 
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
+  const [threadRes, postsRes, threadVoteCountRes] = await Promise.all([
+    threadQuery.maybeSingle(),
+    postsQuery.order('created_at', { ascending: true }),
+    supabase
+      .from('forum_votes')
+      .select('user_id', { count: 'exact', head: true })
+      .eq('target_type', 'thread')
+      .eq('target_id', threadId),
+  ]);
+
+  if (threadRes.error) {
+    if (throwOnError) {
+      throw new ForumTransientError(threadRes.error.message ?? 'Forum thread query failed.');
+    }
     return null;
   }
-
-  const currentUserId =
-    typeof currentUserOrProfile === 'string'
-      ? currentUserOrProfile
-      : (currentUserOrProfile?.id ?? null);
-
-  const profilePromise: Promise<{ id: string; role: UserRole; is_banned: boolean } | null> =
-    typeof currentUserOrProfile === 'object' && currentUserOrProfile !== null
-      ? Promise.resolve(currentUserOrProfile)
-      : currentUserId
-        ? Promise.resolve(
-            supabase
-              .from('profiles')
-              .select('id, role, is_banned')
-              .eq('id', currentUserId)
-              .maybeSingle<{ id: string; role: UserRole; is_banned: boolean }>()
-          ).then((res) => res.data ?? null)
-        : Promise.resolve(null);
-
-  const [threadRes, postsRes, threadVoteCountRes, viewerThreadVoteRes, viewerProfile] =
-    await Promise.all([
-      supabase
-        .from('forum_threads')
-        .select(
-          `
-          id,
-          author_id,
-          title,
-          body,
-          is_pinned,
-          is_locked,
-          is_hidden,
-          reply_count,
-          last_activity_at,
-          created_at,
-          updated_at,
-          forum_categories(id, slug, name),
-          venues(id, slug, name, city, country_code),
-          games(id, slug, name, short_name, accent_color)
-        `
-        )
-        .eq('id', threadId)
-        .maybeSingle(),
-      supabase
-        .from('forum_posts')
-        .select(
-          `
-          id,
-          thread_id,
-          parent_id,
-          author_id,
-          body,
-          is_hidden,
-          created_at,
-          updated_at
-        `
-        )
-        .eq('thread_id', threadId)
-        .order('created_at', { ascending: true }),
-      supabase
-        .from('forum_votes')
-        .select('user_id', { count: 'exact', head: true })
-        .eq('target_type', 'thread')
-        .eq('target_id', threadId),
-      currentUserId
-        ? supabase
-            .from('forum_votes')
-            .select('user_id')
-            .eq('target_type', 'thread')
-            .eq('target_id', threadId)
-            .eq('user_id', currentUserId)
-            .maybeSingle<{ user_id: string }>()
-        : Promise.resolve({ data: null }),
-      profilePromise,
-    ]);
-
-  if (threadRes.error || !threadRes.data) {
+  if (!threadRes.data) {
+    if (throwOnError) {
+      throw new ForumThreadNotFoundError();
+    }
     return null;
   }
-
-  type RawThreadDetail = {
-    id: string;
-    author_id: string | null;
-    title: string;
-    body: string;
-    is_pinned: boolean;
-    is_locked: boolean;
-    is_hidden: boolean;
-    reply_count: number;
-    last_activity_at: string;
-    created_at: string;
-    updated_at: string;
-    forum_categories: ForumCategorySummary | ForumCategorySummary[] | null;
-    venues: ForumVenueSummary | ForumVenueSummary[] | null;
-    games: ForumGameSummary | ForumGameSummary[] | null;
-  };
-
-  type RawPostRow = {
-    id: string;
-    thread_id: string;
-    parent_id: string | null;
-    author_id: string | null;
-    body: string;
-    is_hidden: boolean;
-    created_at: string;
-    updated_at: string;
-  };
+  if (throwOnError && (postsRes.error || threadVoteCountRes.error)) {
+    throw new ForumTransientError(
+      postsRes.error?.message ??
+        threadVoteCountRes.error?.message ??
+        'Forum thread details query failed.'
+    );
+  }
 
   const rawThread = threadRes.data as unknown as RawThreadDetail;
   const rawPosts = (postsRes.data ?? []) as unknown as RawPostRow[];
@@ -684,9 +978,15 @@ export async function getForumThreadDetail(
   ).slice(0, 100);
   const detailAuthorMap = new Map<string, ForumAuthorSummary>();
   if (detailAuthorIds.length > 0) {
-    const { data: publicProfiles } = await supabase.rpc('get_public_profiles', {
-      p_user_ids: detailAuthorIds,
-    });
+    const { data: publicProfiles, error: profilesError } = await supabase.rpc(
+      'get_public_profiles',
+      {
+        p_user_ids: detailAuthorIds,
+      }
+    );
+    if (profilesError && throwOnError) {
+      throw new ForumTransientError(profilesError.message ?? 'Forum author lookup failed.');
+    }
     for (const p of (publicProfiles ?? []) as Array<{
       id: string;
       username: string;
@@ -703,36 +1003,23 @@ export async function getForumThreadDetail(
 
   const postIds = rawPosts.map((p) => p.id);
   const postVoteCounts = new Map<string, number>();
-  const postUserVotes = new Set<string>();
 
   if (postIds.length > 0) {
-    const [postVotesRes, viewerPostVotesRes] = await Promise.all([
-      supabase
-        .from('forum_votes')
-        .select('target_id')
-        .eq('target_type', 'post')
-        .in('target_id', postIds),
-      currentUserId
-        ? supabase
-            .from('forum_votes')
-            .select('target_id')
-            .eq('target_type', 'post')
-            .in('target_id', postIds)
-            .eq('user_id', currentUserId)
-        : Promise.resolve({ data: null }),
-    ]);
+    const { data: postVotes, error: postVotesError } = await supabase
+      .from('forum_votes')
+      .select('target_id')
+      .eq('target_type', 'post')
+      .in('target_id', postIds);
 
-    for (const vote of postVotesRes.data ?? []) {
+    if (postVotesError && throwOnError) {
+      throw new ForumTransientError(postVotesError.message ?? 'Forum post votes query failed.');
+    }
+
+    for (const vote of postVotes ?? []) {
       const pid = vote.target_id as string;
       postVoteCounts.set(pid, (postVoteCounts.get(pid) ?? 0) + 1);
     }
-    for (const vote of viewerPostVotesRes.data ?? []) {
-      postUserVotes.add(vote.target_id as string);
-    }
   }
-
-  const threadVoteCount = threadVoteCountRes.count ?? 0;
-  const threadUserHasVoted = Boolean(viewerThreadVoteRes.data);
 
   const flatPosts: ForumPostItem[] = rawPosts.map((post) => ({
     id: post.id,
@@ -744,13 +1031,10 @@ export async function getForumThreadDetail(
     created_at: post.created_at,
     updated_at: post.updated_at,
     vote_count: postVoteCounts.get(post.id) ?? 0,
-    user_has_voted: postUserVotes.has(post.id),
+    user_has_voted: false,
     author:
       (post.author_id ? detailAuthorMap.get(post.author_id) : null) ?? makeDeletedAuthorSummary(),
   }));
-
-  const nestedPosts = buildReplyTree(flatPosts);
-  const permissions = computeThreadPermissions(rawThread, viewerProfile);
 
   return {
     thread: {
@@ -761,8 +1045,8 @@ export async function getForumThreadDetail(
       is_locked: rawThread.is_locked,
       is_hidden: rawThread.is_hidden,
       reply_count: rawThread.reply_count,
-      vote_count: threadVoteCount,
-      user_has_voted: threadUserHasVoted,
+      vote_count: threadVoteCountRes.count ?? 0,
+      user_has_voted: false,
       last_activity_at: rawThread.last_activity_at,
       created_at: rawThread.created_at,
       updated_at: rawThread.updated_at,
@@ -773,8 +1057,193 @@ export async function getForumThreadDetail(
       venue: unwrapRelation(rawThread.venues),
       game: unwrapRelation(rawThread.games),
     },
-    posts: nestedPosts,
+    flatPosts,
+  };
+}
+
+async function getCachedPublicForumThreadDetail(
+  threadId: string
+): Promise<PublicForumThreadBundle | null> {
+  if (!isSupabaseConfigured()) {
+    return null;
+  }
+
+  const loader = cachedPublic(
+    async () => {
+      const supabase = createPublicSupabaseClient();
+      if (!supabase) {
+        throw new ForumUnconfiguredError();
+      }
+      return loadThreadBundleWithClient(supabase, threadId, true, true);
+    },
+    ['public:forum-thread-detail', threadId],
+    {
+      revalidate: 30,
+      tags: [CACHE_TAGS.FORUM_ALL, forumThreadTag(threadId)],
+    }
+  );
+
+  try {
+    return await loader();
+  } catch (error) {
+    if (
+      error instanceof ForumThreadNotFoundError ||
+      error instanceof ForumTransientError ||
+      error instanceof ForumUnconfiguredError
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function fetchViewerThreadVotes(
+  supabase: SupabaseClient,
+  threadId: string,
+  postIds: string[],
+  currentUserId: string
+): Promise<{ threadVoted: boolean; postVotedIds: Set<string> }> {
+  const [viewerThreadVoteRes, viewerPostVotesRes] = await Promise.all([
+    supabase
+      .from('forum_votes')
+      .select('user_id')
+      .eq('target_type', 'thread')
+      .eq('target_id', threadId)
+      .eq('user_id', currentUserId)
+      .maybeSingle<{ user_id: string }>(),
+    postIds.length > 0
+      ? supabase
+          .from('forum_votes')
+          .select('target_id')
+          .eq('target_type', 'post')
+          .in('target_id', postIds)
+          .eq('user_id', currentUserId)
+      : Promise.resolve({ data: null }),
+  ]);
+
+  const postVotedIds = new Set<string>();
+  for (const vote of viewerPostVotesRes.data ?? []) {
+    postVotedIds.add(vote.target_id as string);
+  }
+
+  return {
+    threadVoted: Boolean(viewerThreadVoteRes.data),
+    postVotedIds,
+  };
+}
+
+export async function getForumThreadDetail(
+  threadId: string,
+  currentUserOrProfile?: string | ProfileSummary | null
+): Promise<ForumThreadDetail | null> {
+  if (!UUID_RE.test(threadId)) {
+    return null;
+  }
+
+  const currentUserId =
+    typeof currentUserOrProfile === 'string'
+      ? currentUserOrProfile
+      : (currentUserOrProfile?.id ?? null);
+
+  let authSupabase: SupabaseClient | null = null;
+  let viewerProfile: { id: string; role: UserRole; is_banned: boolean } | null = null;
+
+  if (typeof currentUserOrProfile === 'object' && currentUserOrProfile !== null) {
+    viewerProfile = currentUserOrProfile;
+  } else if (currentUserId) {
+    authSupabase = await createServerSupabaseClient();
+    if (authSupabase) {
+      const { data } = await authSupabase
+        .from('profiles')
+        .select('id, role, is_banned')
+        .eq('id', currentUserId)
+        .maybeSingle<{ id: string; role: UserRole; is_banned: boolean }>();
+      viewerProfile = data ?? null;
+    }
+  }
+
+  const isModOrAdmin = Boolean(
+    viewerProfile &&
+      !viewerProfile.is_banned &&
+      (viewerProfile.role === 'moderator' || viewerProfile.role === 'admin')
+  );
+
+  // Moderators/admins bypass public cache and use cookie-authenticated client so hidden
+  // threads and replies remain visible and immediately fresh.
+  if (isModOrAdmin) {
+    const supabase = authSupabase ?? (await createServerSupabaseClient());
+    if (!supabase) {
+      return null;
+    }
+
+    const bundle = await loadThreadBundleWithClient(supabase, threadId, false);
+    if (!bundle) {
+      return null;
+    }
+
+    const { threadVoted, postVotedIds } = currentUserId
+      ? await fetchViewerThreadVotes(
+          supabase,
+          threadId,
+          bundle.flatPosts.map((p) => p.id),
+          currentUserId
+        )
+      : { threadVoted: false, postVotedIds: new Set<string>() };
+
+    const flatPosts = bundle.flatPosts.map((post) => ({
+      ...post,
+      user_has_voted: postVotedIds.has(post.id),
+    }));
+
+    return {
+      thread: {
+        ...bundle.thread,
+        user_has_voted: threadVoted,
+      },
+      posts: buildReplyTree(flatPosts),
+      totalPostsCount: flatPosts.length,
+      permissions: computeThreadPermissions(bundle.thread, viewerProfile),
+    };
+  }
+
+  // Non-moderator / anonymous path (including generateMetadata): load cached public visible data.
+  const publicBundle = await getCachedPublicForumThreadDetail(threadId);
+  if (!publicBundle) {
+    return null;
+  }
+
+  if (!currentUserId) {
+    return {
+      thread: { ...publicBundle.thread, user_has_voted: false },
+      posts: buildReplyTree(publicBundle.flatPosts),
+      totalPostsCount: publicBundle.flatPosts.length,
+      permissions: computeThreadPermissions(publicBundle.thread, null),
+    };
+  }
+
+  // Signed-in non-mod viewer: merge uncached personal vote overlay via cookie-authed client.
+  const supabase = authSupabase ?? (await createServerSupabaseClient());
+  const { threadVoted, postVotedIds } = supabase
+    ? await fetchViewerThreadVotes(
+        supabase,
+        threadId,
+        publicBundle.flatPosts.map((p) => p.id),
+        currentUserId
+      )
+    : { threadVoted: false, postVotedIds: new Set<string>() };
+
+  const flatPosts = publicBundle.flatPosts.map((post) => ({
+    ...post,
+    user_has_voted: postVotedIds.has(post.id),
+  }));
+
+  return {
+    thread: {
+      ...publicBundle.thread,
+      user_has_voted: threadVoted,
+    },
+    posts: buildReplyTree(flatPosts),
     totalPostsCount: flatPosts.length,
-    permissions,
+    permissions: computeThreadPermissions(publicBundle.thread, viewerProfile),
   };
 }

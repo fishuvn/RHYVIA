@@ -7,9 +7,47 @@ import { Modal } from '@/components/ui/Modal';
 import { Navbar } from '@/components/layout/Navbar';
 import { ThemeProvider } from '@/components/theme/ThemeProvider';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
+import HomeLoading from '@/app/loading';
+import MapLoading from '@/app/map/loading';
+import SongsLoading from '@/app/songs/loading';
+import ForumLoading from '@/app/forum/loading';
+import ForumThreadLoading from '@/app/forum/[id]/loading';
+import NewVenueLoading from '@/app/venues/new/loading';
+import VenueDetailLoading from '@/app/venues/[slug]/loading';
+import ProfileLoading from '@/app/profile/loading';
+import ModLoading from '@/app/mod/loading';
+
+let mockPathname = '/';
 
 vi.mock('next/navigation', () => ({
-  usePathname: () => '/',
+  usePathname: () => mockPathname,
+}));
+
+vi.mock('next/link', () => ({
+  default: ({
+    href,
+    prefetch,
+    onNavigate: _onNavigate,
+    children,
+    ...rest
+  }: {
+    href: string | { pathname?: string };
+    prefetch?: boolean | null;
+    onNavigate?: () => void;
+    children?: React.ReactNode;
+    [key: string]: unknown;
+  }) => {
+    void _onNavigate;
+    const resolvedHref = typeof href === 'string' ? href : (href.pathname ?? '');
+    const prefetchAttr =
+      prefetch === null ? 'null' : prefetch === undefined ? 'undefined' : String(prefetch);
+    return (
+      <a href={resolvedHref} data-prefetch={prefetchAttr} {...rest}>
+        {children}
+      </a>
+    );
+  },
+  useLinkStatus: () => ({ pending: false }),
 }));
 
 vi.mock('@/actions/auth', () => ({
@@ -18,6 +56,7 @@ vi.mock('@/actions/auth', () => ({
 
 const GLOBALS_CSS = fs.readFileSync(path.resolve(process.cwd(), 'app/globals.css'), 'utf8');
 const LAYOUT_TSX = fs.readFileSync(path.resolve(process.cwd(), 'app/layout.tsx'), 'utf8');
+const NAVBAR_TSX = fs.readFileSync(path.resolve(process.cwd(), 'components/layout/Navbar.tsx'), 'utf8');
 const BUTTON_TSX = fs.readFileSync(path.resolve(process.cwd(), 'components/ui/Button.tsx'), 'utf8');
 const MAP_EXPLORER_TSX = fs.readFileSync(
   path.resolve(process.cwd(), 'components/map/MapExplorer.tsx'),
@@ -48,6 +87,7 @@ function createMemoryStorage(): Storage {
 
 describe('Mobile stability & compositor motion contracts', () => {
   beforeEach(() => {
+    mockPathname = '/';
     Object.defineProperty(window, 'localStorage', {
       value: createMemoryStorage(),
       configurable: true,
@@ -81,6 +121,143 @@ describe('Mobile stability & compositor motion contracts', () => {
     expect(GLOBALS_CSS).toContain('@media (prefers-reduced-motion: reduce)');
     expect(GLOBALS_CSS).not.toMatch(/transition:\s*all\b/);
     expect(BUTTON_TSX).not.toContain('transition-all');
+  });
+
+  it('defines deliberate 380ms/350ms/140ms alternating compositor-only route transitions, map-safe pending dim, reduced-motion overrides, and persistent layout shell', () => {
+    expect(GLOBALS_CSS).toContain('--ease-nav: cubic-bezier(0.22, 1, 0.36, 1);');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-forward-a');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-forward-b');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-backward-a');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-backward-b');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-up-a');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-up-b');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-neutral-a');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-neutral-b');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-reduced-a');
+    expect(GLOBALS_CSS).toContain('@keyframes rhyvia-route-in-reduced-b');
+
+    expect(GLOBALS_CSS).toMatch(
+      /\.rhyvia-route-enter-forward-a\s*\{[^}]*380ms var\(--ease-nav\) backwards;[^}]*\}/
+    );
+    expect(GLOBALS_CSS).toMatch(
+      /\.rhyvia-route-enter-backward-b\s*\{[^}]*380ms var\(--ease-nav\) backwards;[^}]*\}/
+    );
+    expect(GLOBALS_CSS).toMatch(
+      /\.rhyvia-route-enter-up-a\s*\{[^}]*380ms var\(--ease-nav\) backwards;[^}]*\}/
+    );
+    expect(GLOBALS_CSS).toMatch(
+      /\.rhyvia-route-enter-neutral-a\s*\{[^}]*350ms var\(--ease-nav\) backwards;[^}]*\}/
+    );
+    expect(GLOBALS_CSS).toMatch(
+      /\.rhyvia-route-enter-reduced-a\s*\{[^}]*140ms ease backwards;[^}]*\}/
+    );
+    expect(GLOBALS_CSS).toContain(
+      '.rhyvia-route-shell[data-nav-pending="true"]:not([data-map-route="true"])'
+    );
+    expect(GLOBALS_CSS).toContain('.rhyvia-nav-progress');
+
+    expect(GLOBALS_CSS).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.rhyvia-nav-progress\s*\{[\s\S]*animation:\s*none;/
+    );
+    expect(GLOBALS_CSS).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.rhyvia-route-enter-forward-a,[\s\S]*\.rhyvia-route-enter-reduced-a\s*\{\s*animation:\s*rhyvia-route-in-reduced-a 140ms ease backwards;/
+    );
+    expect(GLOBALS_CSS).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.rhyvia-route-enter-forward-b,[\s\S]*\.rhyvia-route-enter-reduced-b\s*\{\s*animation:\s*rhyvia-route-in-reduced-b 140ms ease backwards;/
+    );
+
+    expect(LAYOUT_TSX).toContain(
+      "import { NavigationIntentProvider } from '@/components/layout/NavigationIntentProvider'"
+    );
+    expect(LAYOUT_TSX).toContain(
+      "import { RouteTransition } from '@/components/layout/RouteTransition'"
+    );
+    expect(LAYOUT_TSX).toMatch(
+      /<NavigationIntentProvider>[\s\S]*<Navbar profile=\{profile\} \/>[\s\S]*<main id="main-content" tabIndex=\{-1\} className="flex-1 focus:outline-none">[\s\S]*<RouteTransition>\{children\}<\/RouteTransition>[\s\S]*<\/main>[\s\S]*<Footer \/>[\s\S]*<\/NavigationIntentProvider>/
+    );
+  });
+
+  it('renders layout-matched zero-CLS loading.tsx skeletons with accessible status roles', () => {
+    const cases: Array<{
+      name: string;
+      Component: () => React.JSX.Element;
+      expectedClasses: string[];
+    }> = [
+      {
+        name: 'home',
+        Component: HomeLoading,
+        expectedClasses: ['max-w-7xl', 'lg:grid-cols-12'],
+      },
+      {
+        name: 'map',
+        Component: MapLoading,
+        expectedClasses: ['h-[calc(100dvh-4rem)]', 'lg:w-[420px]', 'xl:w-[440px]'],
+      },
+      {
+        name: 'songs',
+        Component: SongsLoading,
+        expectedClasses: ['max-w-7xl'],
+      },
+      {
+        name: 'forum',
+        Component: ForumLoading,
+        expectedClasses: ['max-w-6xl'],
+      },
+      {
+        name: 'forum-detail',
+        Component: ForumThreadLoading,
+        expectedClasses: ['max-w-4xl'],
+      },
+      {
+        name: 'venues-new',
+        Component: NewVenueLoading,
+        expectedClasses: ['max-w-4xl'],
+      },
+      {
+        name: 'venues-detail',
+        Component: VenueDetailLoading,
+        expectedClasses: ['max-w-6xl'],
+      },
+      {
+        name: 'profile',
+        Component: ProfileLoading,
+        expectedClasses: ['max-w-5xl', 'lg:col-span-8', 'lg:col-span-4'],
+      },
+      {
+        name: 'mod',
+        Component: ModLoading,
+        expectedClasses: ['max-w-6xl'],
+      },
+    ];
+
+    for (const { Component, expectedClasses } of cases) {
+      const { unmount } = render(<Component />);
+      const statusShell = screen.getByRole('status');
+      expect(statusShell.getAttribute('data-testid')).toBe('route-loading-shell');
+      expect(statusShell.getAttribute('aria-busy')).toBe('true');
+      expect(statusShell.getAttribute('aria-label')).toBeNull();
+
+      const srOnlyNodes = statusShell.querySelectorAll('.sr-only');
+      expect(srOnlyNodes).toHaveLength(1);
+      const srText = srOnlyNodes[0].textContent?.trim() ?? '';
+      expect(srText).toMatch(/^Loading\s+\S+/);
+      expect(statusShell.textContent?.trim()).toBe(srText);
+
+      const nonSrChildren = Array.from(statusShell.children).filter(
+        (child) => !child.classList.contains('sr-only')
+      );
+      expect(nonSrChildren.length).toBeGreaterThan(0);
+      for (const visualBlock of nonSrChildren) {
+        expect(visualBlock.getAttribute('aria-hidden')).toBe('true');
+      }
+      expect(statusShell.querySelectorAll('header, section')).toHaveLength(0);
+
+      const markup = statusShell.outerHTML;
+      for (const expectedClass of expectedClasses) {
+        expect(markup).toContain(expectedClass);
+      }
+      unmount();
+    }
   });
 
   it('configures safe-area viewport and dual themeColor without disabling user zoom', () => {
@@ -140,6 +317,113 @@ describe('Mobile stability & compositor motion contracts', () => {
     expect(mapLink).toBeDefined();
     fireEvent.click(mapLink!);
     expect(document.getElementById('mobile-nav-menu')).toBeNull();
+
+    // Re-open drawer and verify Escape closes it and returns focus to menu toggle
+    fireEvent.click(menuButton);
+    expect(document.getElementById('mobile-nav-menu')).not.toBeNull();
+    expect(menuButton.getAttribute('aria-expanded')).toBe('true');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(document.getElementById('mobile-nav-menu')).toBeNull();
+    expect(menuButton.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(menuButton);
+  });
+
+  it('scopes Navbar prefetch strictly to public routes, disables prefetch on auth links, and gates active scale with motion-safe', () => {
+    render(
+      <ThemeProvider>
+        <Navbar
+          profile={{
+            id: 'mod-1',
+            username: 'mod_user',
+            display_name: 'Mod User',
+            avatar_url: null,
+            bio: null,
+            home_country: 'JP',
+            role: 'moderator',
+            is_banned: false,
+            created_at: '2026-11-29T00:00:00Z',
+          }}
+        />
+      </ThemeProvider>
+    );
+
+    // Open mobile drawer so both desktop and mobile links are verified
+    fireEvent.click(screen.getByRole('button', { name: /open navigation menu/i }));
+
+    const linksByHref = (href: string) =>
+      screen
+        .getAllByRole('link')
+        .filter((el) => el.getAttribute('href') === href);
+
+    expect(linksByHref('/')).toHaveLength(1);
+    expect(linksByHref('/')[0].getAttribute('data-prefetch')).toBe('true');
+
+    expect(linksByHref('/map').length).toBeGreaterThanOrEqual(2);
+    for (const el of linksByHref('/map')) {
+      expect(el.getAttribute('data-prefetch')).toBe('true');
+    }
+
+    for (const semiDynamicHref of ['/songs', '/forum']) {
+      const links = linksByHref(semiDynamicHref);
+      expect(links.length).toBeGreaterThanOrEqual(2);
+      for (const el of links) {
+        expect(el.getAttribute('data-prefetch')).not.toBe('true');
+        expect(el.getAttribute('data-prefetch')).toBe('null');
+      }
+    }
+
+    for (const authHref of ['/venues/new', '/mod', '/profile']) {
+      const links = linksByHref(authHref);
+      expect(links.length).toBeGreaterThanOrEqual(2);
+      for (const el of links) {
+        expect(el.getAttribute('data-prefetch')).toBe('false');
+      }
+    }
+
+    // All active:scale press transforms in Navbar must be motion-safe gated
+    expect(NAVBAR_TSX).toContain('motion-safe:active:scale-[0.98]');
+    expect(NAVBAR_TSX).toContain('motion-safe:active:scale-[0.95]');
+    expect(NAVBAR_TSX).not.toMatch(/(?<!motion-safe:)active:scale-/);
+  });
+
+  it('auto-closes the mobile navigation drawer whenever pathname changes', () => {
+    mockPathname = '/map';
+    const { rerender } = render(
+      <ThemeProvider>
+        <Navbar profile={null} />
+      </ThemeProvider>
+    );
+
+    const menuButton = screen.getByRole('button', { name: /open navigation menu/i });
+    fireEvent.click(menuButton);
+    expect(document.getElementById('mobile-nav-menu')).not.toBeNull();
+    expect(menuButton.getAttribute('aria-expanded')).toBe('true');
+
+    mockPathname = '/songs';
+    rerender(
+      <ThemeProvider>
+        <Navbar profile={null} />
+      </ThemeProvider>
+    );
+
+    expect(document.getElementById('mobile-nav-menu')).toBeNull();
+    expect(
+      screen.getByRole('button', { name: /open navigation menu/i }).getAttribute('aria-expanded')
+    ).toBe('false');
+
+    // Navigating back to the original route must NOT spontaneously re-open the drawer
+    mockPathname = '/map';
+    rerender(
+      <ThemeProvider>
+        <Navbar profile={null} />
+      </ThemeProvider>
+    );
+
+    expect(document.getElementById('mobile-nav-menu')).toBeNull();
+    expect(
+      screen.getByRole('button', { name: /open navigation menu/i }).getAttribute('aria-expanded')
+    ).toBe('false');
   });
 
   it('syncs mobile browser theme-color meta tag when cycling themes', () => {

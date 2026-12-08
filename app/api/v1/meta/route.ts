@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
 import { isSupabaseConfigured } from '@/lib/env';
 import {
   MAINTENANCE_NO_STORE_CACHE_CONTROL,
@@ -11,6 +11,11 @@ import {
   REQUEST_ID_HEADER,
   resolveRequestId,
 } from '@/lib/ops/observability';
+import {
+  hasSupabaseAuthCookie,
+  parseCookieNamesFromHeader,
+  PRIVATE_NO_STORE_CACHE_CONTROL,
+} from '@/lib/security/cache';
 
 export const dynamic = 'force-dynamic';
 
@@ -90,21 +95,51 @@ const NO_STORE_HEADERS = {
   'Cache-Control': MAINTENANCE_NO_STORE_CACHE_CONTROL,
 };
 
+function buildMetaHeaders(
+  requestId: string,
+  hasAuthCookie: boolean,
+  allowPublicCache: boolean
+): Record<string, string> {
+  if (hasAuthCookie) {
+    return {
+      'Cache-Control': PRIVATE_NO_STORE_CACHE_CONTROL,
+      Vary: 'Cookie',
+      [REQUEST_ID_HEADER]: requestId,
+    };
+  }
+  return {
+    ...(allowPublicCache ? CACHE_HEADERS : NO_STORE_HEADERS),
+    [REQUEST_ID_HEADER]: requestId,
+  };
+}
+
 export async function GET(request?: Request): Promise<NextResponse<MobileMetaResponse>> {
   const requestId = resolveRequestId(request);
+  const hasAuthCookie = hasSupabaseAuthCookie(
+    parseCookieNamesFromHeader(request?.headers.get('cookie') ?? null)
+  );
+  const hasUnexpectedQueryParams = (() => {
+    if (!request?.url) return false;
+    if (request.url.includes('?')) return true;
+    try {
+      return new URL(request.url).search.length > 0;
+    } catch {
+      return true;
+    }
+  })();
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       { ...DEFAULT_META, configured: false },
-      { status: 200, headers: { ...CACHE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
+      { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
     );
   }
 
   try {
-    const supabase = await createServerSupabaseClient();
+    const supabase = createPublicSupabaseClient();
     if (!supabase) {
       return NextResponse.json(
         { ...DEFAULT_META, configured: false },
-        { status: 200, headers: { ...CACHE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
+        { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
       );
     }
 
@@ -125,7 +160,7 @@ export async function GET(request?: Request): Promise<NextResponse<MobileMetaRes
       }
       return NextResponse.json(
         { ...DEFAULT_META, configured: true },
-        { status: 200, headers: { ...NO_STORE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
+        { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
       );
     }
 
@@ -167,10 +202,11 @@ export async function GET(request?: Request): Promise<NextResponse<MobileMetaRes
 
     return NextResponse.json(payload, {
       status: 200,
-      headers: {
-        ...(maintenance.active ? NO_STORE_HEADERS : CACHE_HEADERS),
-        [REQUEST_ID_HEADER]: requestId,
-      },
+      headers: buildMetaHeaders(
+        requestId,
+        hasAuthCookie,
+        !maintenance.active && !hasUnexpectedQueryParams
+      ),
     });
   } catch (err) {
     logOpsEvent('warn', 'api_v1_meta_exception', {
@@ -179,7 +215,7 @@ export async function GET(request?: Request): Promise<NextResponse<MobileMetaRes
     });
     return NextResponse.json(
       { ...DEFAULT_META, configured: true },
-      { status: 200, headers: { ...NO_STORE_HEADERS, [REQUEST_ID_HEADER]: requestId } }
+      { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
     );
   }
 }

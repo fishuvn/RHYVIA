@@ -2,6 +2,11 @@
 
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
+import {
+  CACHE_TAGS,
+  forumThreadTag,
+  invalidatePublicTags,
+} from '@/lib/cache/public-cache';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
 import { checkWritePermission, fail, ok, type ActionResult } from '@/lib/errors';
 import { forumPostSchema, forumThreadSchema } from '@/lib/validation/schemas';
@@ -192,7 +197,13 @@ export async function createForumThreadAction(input: {
     );
   }
 
+  const tags: string[] = [CACHE_TAGS.FORUM_THREADS, CACHE_TAGS.HOME];
+  if (parsed.data.venueId) {
+    tags.push(CACHE_TAGS.VENUES);
+  }
+  invalidatePublicTags(tags);
   revalidatePath('/forum');
+  revalidatePath('/');
   return ok({ id: data.id });
 }
 
@@ -231,9 +242,9 @@ export async function createForumReplyAction(input: {
   // Verify thread exists, is visible, and is unlocked before inserting
   const { data: thread, error: threadError } = await supabase
     .from('forum_threads')
-    .select('id, is_locked, is_hidden')
+    .select('id, venue_id, is_locked, is_hidden')
     .eq('id', parsed.data.threadId)
-    .maybeSingle<{ id: string; is_locked: boolean; is_hidden: boolean }>();
+    .maybeSingle<{ id: string; venue_id?: string | null; is_locked: boolean; is_hidden: boolean }>();
 
   if (threadError || !thread) {
     return fail('NOT_FOUND', 'This discussion thread no longer exists.');
@@ -282,8 +293,18 @@ export async function createForumReplyAction(input: {
     );
   }
 
+  const replyTags: string[] = [
+    CACHE_TAGS.FORUM_THREADS,
+    forumThreadTag(parsed.data.threadId),
+    CACHE_TAGS.HOME,
+  ];
+  if (thread.venue_id) {
+    replyTags.push(CACHE_TAGS.VENUES);
+  }
+  invalidatePublicTags(replyTags);
   revalidatePath('/forum');
   revalidatePath(`/forum/${parsed.data.threadId}`);
+  revalidatePath('/');
   return ok({ id: data.id });
 }
 
@@ -368,6 +389,12 @@ export async function toggleForumVoteAction(input: {
     .eq('target_type', targetType)
     .eq('target_id', targetId);
 
+  const voteThreadId = targetType === 'thread' ? targetId : threadId;
+  invalidatePublicTags(
+    voteThreadId
+      ? [CACHE_TAGS.FORUM_THREADS, forumThreadTag(voteThreadId)]
+      : [CACHE_TAGS.FORUM_THREADS, CACHE_TAGS.FORUM_ALL]
+  );
   revalidatePath('/forum');
   if (targetType === 'thread') {
     revalidatePath(`/forum/${targetId}`);
@@ -489,9 +516,16 @@ export async function modUpdateThreadStateAction(input: {
     );
   }
 
+  invalidatePublicTags([
+    CACHE_TAGS.FORUM_THREADS,
+    forumThreadTag(parsed.data.threadId),
+    CACHE_TAGS.HOME,
+    CACHE_TAGS.VENUES,
+  ]);
   revalidatePath('/forum');
   revalidatePath(`/forum/${parsed.data.threadId}`);
   revalidatePath('/mod');
+  revalidatePath('/');
   return ok(data);
 }
 
@@ -537,8 +571,30 @@ export async function modToggleHidePostAction(input: {
     );
   }
 
+  let shouldInvalidateVenues = false;
+  try {
+    const { data: threadRow, error: threadLookupErr } = await supabase
+      .from('forum_threads')
+      .select('venue_id')
+      .eq('id', parsed.data.threadId)
+      .maybeSingle<{ venue_id: string | null }>();
+    shouldInvalidateVenues = Boolean(threadLookupErr || threadRow?.venue_id);
+  } catch {
+    shouldInvalidateVenues = true;
+  }
+
+  const hidePostTags: string[] = [
+    CACHE_TAGS.FORUM_THREADS,
+    forumThreadTag(parsed.data.threadId),
+    CACHE_TAGS.HOME,
+  ];
+  if (shouldInvalidateVenues) {
+    hidePostTags.push(CACHE_TAGS.VENUES);
+  }
+  invalidatePublicTags(hidePostTags);
   revalidatePath('/forum');
   revalidatePath(`/forum/${parsed.data.threadId}`);
   revalidatePath('/mod');
+  revalidatePath('/');
   return ok(data);
 }

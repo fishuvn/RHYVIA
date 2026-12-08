@@ -1,100 +1,179 @@
 // @vitest-environment jsdom
 import fs from 'node:fs';
 import path from 'node:path';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { RhyviaMapProps } from '@/components/map/RhyviaMap';
 import type { ActiveGameOption, MapVenueItem } from '@/lib/data/venues';
 import type { ClusterMarker } from '@/lib/venues/cluster-engine';
+import {
+  MAP_SESSION_STORAGE_KEY,
+  readMapSessionState,
+  writeMapSessionState,
+} from '@/lib/venues/map-session-state';
 
 let latestMapProps: RhyviaMapProps | null = null;
 
-vi.mock('@/components/map/RhyviaMap', () => ({
-  RhyviaMap: (props: RhyviaMapProps) => {
-    latestMapProps = props;
-    return (
-      <div data-testid="mock-rhyvia-map" data-selected-marker={props.selectedMarkerId ?? ''}>
-        {props.markers.map((marker: ClusterMarker) => (
+vi.mock('@/components/map/RhyviaMap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/map/RhyviaMap')>();
+  return {
+    ...actual,
+    RhyviaMap: (props: RhyviaMapProps) => {
+      latestMapProps = props;
+      return (
+        <div data-testid="mock-rhyvia-map" data-selected-marker={props.selectedMarkerId ?? ''}>
+          {props.markers.map((marker: ClusterMarker) => (
+            <button
+              key={marker.id}
+              type="button"
+              data-testid={`marker-${marker.id}`}
+              data-marker-kind={marker.kind}
+              data-badge={marker.badgeLabel}
+              onClick={() => props.onSelectMarker(marker)}
+            >
+              {marker.kind}:{marker.badgeLabel}
+            </button>
+          ))}
           <button
-            key={marker.id}
             type="button"
-            data-testid={`marker-${marker.id}`}
-            data-marker-kind={marker.kind}
-            data-badge={marker.badgeLabel}
-            onClick={() => props.onSelectMarker(marker)}
+            data-testid="emit-initial-z2"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: -85, minLng: -180, maxLat: 85, maxLng: 180 },
+                zoom: 2.1,
+                userInitiated: false,
+              })
+            }
           >
-            {marker.kind}:{marker.badgeLabel}
+            Init z2
           </button>
-        ))}
-        <button
-          type="button"
-          data-testid="emit-initial-z8"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 35.4, minLng: 139.4, maxLat: 35.9, maxLng: 140.0 },
-              zoom: 8,
-              userInitiated: false,
-            })
-          }
-        >
-          Init z8
-        </button>
-        <button
-          type="button"
-          data-testid="emit-initial-z14"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 35.65, minLng: 139.69, maxLat: 35.71, maxLng: 139.78 },
-              zoom: 14,
-              userInitiated: false,
-            })
-          }
-        >
-          Init z14
-        </button>
-        <button
-          type="button"
-          data-testid="emit-initial-z15"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 10.79, minLng: 106.6, maxLat: 10.81, maxLng: 106.63 },
-              zoom: 15,
-              userInitiated: false,
-            })
-          }
-        >
-          Init z15
-        </button>
-        <button
-          type="button"
-          data-testid="emit-tiny-pan"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 35.405, minLng: 139.405, maxLat: 35.905, maxLng: 140.005 },
-              zoom: 8.1,
-              userInitiated: true,
-            })
-          }
-        >
-          Tiny Pan
-        </button>
-        <button
-          type="button"
-          data-testid="emit-big-pan"
-          onClick={() =>
-            props.onViewportChange?.({
-              bounds: { minLat: 34.4, minLng: 135.2, maxLat: 34.9, maxLng: 135.8 },
-              zoom: 8,
-              userInitiated: true,
-            })
-          }
-        >
-          Big Pan
-        </button>
-      </div>
-    );
-  },
-}));
+          <button
+            type="button"
+            data-testid="emit-initial-z8"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.4, minLng: 139.4, maxLat: 35.9, maxLng: 140.0 },
+                zoom: 8,
+                userInitiated: false,
+              })
+            }
+          >
+            Init z8
+          </button>
+          <button
+            type="button"
+            data-testid="emit-initial-z14"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.65, minLng: 139.69, maxLat: 35.71, maxLng: 139.78 },
+                zoom: 14,
+                userInitiated: false,
+              })
+            }
+          >
+            Init z14
+          </button>
+          <button
+            type="button"
+            data-testid="emit-initial-z15"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 10.79, minLng: 106.6, maxLat: 10.81, maxLng: 106.63 },
+                zoom: 15,
+                userInitiated: false,
+              })
+            }
+          >
+            Init z15
+          </button>
+          <button
+            type="button"
+            data-testid="emit-tiny-pan"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.405, minLng: 139.405, maxLat: 35.905, maxLng: 140.005 },
+                zoom: 8.1,
+                userInitiated: true,
+              })
+            }
+          >
+            Tiny Pan
+          </button>
+          <button
+            type="button"
+            data-testid="emit-big-pan"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 34.4, minLng: 135.2, maxLat: 34.9, maxLng: 135.8 },
+                zoom: 8,
+                userInitiated: true,
+              })
+            }
+          >
+            Big Pan
+          </button>
+          <button
+            type="button"
+            data-testid="emit-tokyo-pan"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.6123, minLng: 139.5812, maxLat: 35.7412, maxLng: 139.7289 },
+                zoom: 11,
+                center: { lat: 35.6762, lng: 139.6503 },
+                userInitiated: true,
+              })
+            }
+          >
+            Tokyo Pan
+          </button>
+          <button
+            type="button"
+            data-testid="emit-gps-moveend"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 10.72, minLng: 106.64, maxLat: 10.83, maxLng: 106.76 },
+                zoom: 11.5,
+                center: { lat: 10.7769, lng: 106.7009 },
+                userInitiated: false,
+              })
+            }
+          >
+            GPS Moveend
+          </button>
+          <button
+            type="button"
+            data-testid="emit-near-gps-zoom-pan"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 10.76, minLng: 106.68, maxLat: 10.797, maxLng: 106.725 },
+                zoom: 13.5,
+                center: { lat: 10.7785, lng: 106.7025 },
+                userInitiated: true,
+              })
+            }
+          >
+            Near GPS Zoom Pan
+          </button>
+          <button
+            type="button"
+            data-testid="emit-fractional-z14"
+            onClick={() =>
+              props.onViewportChange?.({
+                bounds: { minLat: 35.65432, minLng: 139.69876, maxLat: 35.71234, maxLng: 139.77123 },
+                zoom: 14,
+                center: { lat: 35.6833, lng: 139.735 },
+                userInitiated: false,
+              })
+            }
+          >
+            Fractional z14
+          </button>
+        </div>
+      );
+    },
+  };
+});
 
 import { MapExplorer } from '@/components/map/MapExplorer';
 
@@ -218,12 +297,14 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
 
   beforeEach(() => {
     latestMapProps = null;
+    window.sessionStorage.clear();
     window.history.replaceState({}, '', '/map');
     vi.restoreAllMocks();
   });
 
   afterEach(() => {
     cleanup();
+    window.sessionStorage.clear();
     global.fetch = originalFetch;
   });
 
@@ -600,5 +681,682 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
     );
     expect(screen.getByText(/database connection not configured yet/i)).toBeTruthy();
     expect(unconfFetch).not.toHaveBeenCalled();
+  });
+
+  it('flies smoothly to solo venue marker from world zoom (z2.1), syncs sidebar aria-pressed & scrollIntoView, and renders VenuePreviewCard', async () => {
+    const soloVenue = TOKYO_VENUES[0];
+    const scrollIntoViewSpy = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    try {
+      global.fetch = vi.fn().mockResolvedValue(
+        makeJsonResponse({
+          venues: [soloVenue],
+          configured: true,
+          meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+        })
+      );
+
+      render(
+        <MapExplorer
+          games={GAMES}
+          supabaseConfigured={true}
+          initialFilters={DEFAULT_INITIAL_FILTERS}
+        />
+      );
+
+      fireEvent.click(screen.getByTestId('emit-initial-z2'));
+
+      const venueMarker = await screen.findByTestId(`marker-venue:${soloVenue.id}`);
+      expect(latestMapProps?.flyToTarget).toBeNull();
+
+      fireEvent.click(venueMarker);
+
+      expect(latestMapProps?.selectedMarkerId).toBe(`venue:${soloVenue.id}`);
+      expect(latestMapProps?.flyToTarget).toMatchObject({
+        lat: soloVenue.lat,
+        lng: soloVenue.lng,
+        minZoom: 14.5,
+      });
+      expect(latestMapProps?.flyToTarget?.zoom).toBeUndefined();
+
+      expect(
+        screen.getByRole('region', { name: /venue preview: round1 shibuya/i })
+      ).toBeTruthy();
+
+      const list = screen.getByRole('list', { name: /matching arcades/i });
+      const selectedItem = list.querySelector('li[data-selected="true"]');
+      expect(selectedItem).not.toBeNull();
+      expect(
+        within(selectedItem as HTMLElement)
+          .getByRole('button', { name: /select round1 shibuya/i })
+          .getAttribute('aria-pressed')
+      ).toBe('true');
+      expect(
+        within(selectedItem as HTMLElement)
+          .getByRole('button', { name: /focus on map/i })
+          .getAttribute('aria-pressed')
+      ).toBe('true');
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+        block: 'nearest',
+        behavior: 'smooth',
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('keeps cluster click free of premature zoom, zooms into cluster bounds on action, flies to member venues with minZoom 15, and closes cards on Escape', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+
+    const clusterBtn = await screen.findByText('cluster:48');
+    fireEvent.click(clusterBtn);
+
+    // Selecting cluster opens ClusterPreviewCard without premature flyToTarget
+    expect(latestMapProps?.flyToTarget).toBeNull();
+    expect(screen.getByRole('region', { name: /cluster preview/i })).toBeTruthy();
+
+    // Escape closes ClusterPreviewCard
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('region', { name: /cluster preview/i })).toBeNull();
+
+    // Re-open cluster and click "Zoom into cluster" -> triggers flyToTarget with bounds + zoom
+    fireEvent.click(clusterBtn);
+    const reopenedClusterPreview = screen.getByRole('region', { name: /cluster preview/i });
+    fireEvent.click(within(reopenedClusterPreview).getByRole('button', { name: /zoom into cluster/i }));
+
+    expect(latestMapProps?.flyToTarget?.bounds).toBeDefined();
+    expect(typeof latestMapProps?.flyToTarget?.zoom).toBe('number');
+    expect(screen.queryByRole('region', { name: /cluster preview/i })).toBeNull();
+
+    // Re-open cluster and pick a member venue -> flies to exact member [lat, lng] with minZoom 15
+    fireEvent.click(clusterBtn);
+    const memberClusterPreview = screen.getByRole('region', { name: /cluster preview/i });
+    fireEvent.click(within(memberClusterPreview).getByRole('button', { name: /taito hey akihabara/i }));
+
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[2].id}`);
+    expect(latestMapProps?.flyToTarget).toMatchObject({
+      lat: TOKYO_VENUES[2].lat,
+      lng: TOKYO_VENUES[2].lng,
+      minZoom: 15,
+    });
+    expect(latestMapProps?.flyToTarget?.zoom).toBeUndefined();
+    expect(
+      screen.getByRole('region', { name: /venue preview: taito hey akihabara/i })
+    ).toBeTruthy();
+
+    // Escape closes VenuePreviewCard
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('region', { name: /venue preview: taito hey akihabara/i })).toBeNull();
+    expect(latestMapProps?.selectedMarkerId).toBeNull();
+  });
+
+  it('restores saved filters, camera, and selectedVenueId on bare /map and quantizes /api/venues/bounds outward', async () => {
+    writeMapSessionState({
+      camera: { center: [139.6987, 35.6619], zoom: 14 },
+      filters: {
+        games: ['maimai-dx', 'non-existent-game'],
+        verifiedOnly: true,
+        workingOnly: true,
+        minCabinets: 2,
+        status: 'active',
+        query: 'Shibuya',
+        activePlaceLabel: null,
+        radiusKm: 50,
+      },
+      selectedVenueId: TOKYO_VENUES[0].id,
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      })
+    );
+    global.fetch = fetchMock;
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{ ...DEFAULT_INITIAL_FILTERS, hasExplicitFilterParams: false }}
+      />
+    );
+
+    // resolveInitialCamera synchronously returns saved Tokyo camera before MapLibre init
+    expect(latestMapProps?.resolveInitialCamera?.()).toEqual({
+      center: [139.6987, 35.6619],
+      zoom: 14,
+    });
+
+    // Saved valid game filter restored (invalid game slug dropped), toggles restored
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'maimai' }).getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByRole('button', { name: /verified only/i }).getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByRole('button', { name: /working only/i }).getAttribute('aria-pressed')).toBe('true');
+    });
+    expect((screen.getByRole('combobox', { name: 'Minimum cabinets' }) as HTMLSelectElement).value).toBe('2');
+    expect((screen.getByRole('combobox', { name: 'Venue status' }) as HTMLSelectElement).value).toBe('active');
+    expect(
+      (screen.getByLabelText(/search city, station, or arcade name/i) as HTMLInputElement).value
+    ).toBe('Shibuya');
+
+    // Emit fractional bounds -> /api/venues/bounds receives 2-decimal outward-rounded coords & restores selectedVenueId
+    fireEvent.click(screen.getByTestId('emit-fractional-z14'));
+
+    await waitFor(() => {
+      const boundsCall = fetchMock.mock.calls.find((call) =>
+        String(call[0]).startsWith('/api/venues/bounds')
+      );
+      expect(boundsCall).toBeDefined();
+      const url = new URL(String(boundsCall![0]), 'https://rhyvia.example');
+      expect(url.searchParams.get('minLat')).toBe('35.65');
+      expect(url.searchParams.get('minLng')).toBe('139.69');
+      expect(url.searchParams.get('maxLat')).toBe('35.72');
+      expect(url.searchParams.get('maxLng')).toBe('139.78');
+      expect(url.searchParams.get('games')).toBe('maimai-dx');
+    });
+
+    expect(
+      await screen.findByRole('region', { name: /venue preview: round1 shibuya/i })
+    ).toBeTruthy();
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[0].id}`);
+  });
+
+  it('lets explicit URL filter params override saved sessionStorage filters', async () => {
+    writeMapSessionState({
+      camera: { center: [139.6987, 35.6619], zoom: 13 },
+      filters: {
+        games: ['maimai-dx'],
+        verifiedOnly: true,
+        workingOnly: true,
+        minCabinets: 5,
+        status: 'active',
+        query: 'Saved Query',
+        activePlaceLabel: 'Tokyo, JP',
+        radiusKm: 50,
+      },
+      selectedVenueId: null,
+    });
+
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{
+          ...DEFAULT_INITIAL_FILTERS,
+          games: ['chunithm'],
+          verifiedOnly: false,
+          workingOnly: false,
+          minCabinets: 0,
+          status: null,
+          query: '',
+          hasExplicitFilterParams: true,
+        }}
+      />
+    );
+
+    // Explicit URL filters take precedence over saved filters
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'CHUNI' }).getAttribute('aria-pressed')).toBe('true');
+    });
+    expect(screen.getByRole('button', { name: 'maimai' }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: /verified only/i }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: /working only/i }).getAttribute('aria-pressed')).toBe('false');
+    expect(
+      (screen.getByLabelText(/search city, station, or arcade name/i) as HTMLInputElement).value
+    ).toBe('');
+
+    // Non-nearby camera restoration remains available
+    expect(latestMapProps?.resolveInitialCamera?.()).toEqual({
+      center: [139.6987, 35.6619],
+      zoom: 13,
+    });
+  });
+
+  it('skips restored camera and selectedVenueId when arriving with ?nearby=1', async () => {
+    writeMapSessionState({
+      camera: { center: [139.6987, 35.6619], zoom: 14 },
+      filters: {
+        games: [],
+        verifiedOnly: false,
+        workingOnly: false,
+        minCabinets: 0,
+        status: null,
+        query: '',
+        activePlaceLabel: null,
+        radiusKm: 15,
+      },
+      selectedVenueId: TOKYO_VENUES[0].id,
+    });
+
+    const getCurrentPosition = vi.fn();
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{ ...DEFAULT_INITIAL_FILTERS, autoNearby: true, hasExplicitFilterParams: false }}
+      />
+    );
+
+    expect(latestMapProps?.resolveInitialCamera?.()).toBeNull();
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    await screen.findByText('venue:12');
+
+    expect(latestMapProps?.selectedMarkerId).toBeNull();
+    expect(screen.queryByRole('region', { name: /venue preview: round1 shibuya/i })).toBeNull();
+  });
+
+  it('tracks GPS provenance and never persists GPS coordinates to sessionStorage', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      success({
+        coords: {
+          latitude: 10.7769,
+          longitude: 106.7009,
+          accuracy: 18,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{ ...DEFAULT_INITIAL_FILTERS, hasExplicitFilterParams: false }}
+      />
+    );
+
+    // 1. Initial world load, then user manually pans to Tokyo -> Tokyo saved as last safe camera
+    fireEvent.click(screen.getByTestId('emit-initial-z2'));
+    fireEvent.click(screen.getByTestId('emit-tokyo-pan'));
+
+    await waitFor(() => {
+      expect(readMapSessionState()?.camera).toEqual({
+        center: [139.6503, 35.6762],
+        zoom: 11,
+      });
+    });
+
+    // 2. Click Locate Me -> GPS coordinates (Ho Chi Minh City) activate nearby mode
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(getCurrentPosition).toHaveBeenCalledTimes(1);
+
+    // Simulate map settling on GPS location and user toggling a filter while in nearby mode
+    fireEvent.click(screen.getByTestId('emit-gps-moveend'));
+    fireEvent.click(screen.getByRole('button', { name: /working only/i }));
+
+    await waitFor(() => {
+      expect(readMapSessionState()?.filters.workingOnly).toBe(true);
+    });
+
+    // 3. sessionStorage MUST still hold Tokyo (last safe non-GPS camera) and ZERO GPS fields/coords
+    const persisted = readMapSessionState();
+    expect(persisted?.camera).toEqual({
+      center: [139.6503, 35.6762],
+      zoom: 11,
+    });
+
+    const raw = window.sessionStorage.getItem(MAP_SESSION_STORAGE_KEY) ?? '';
+    expect(raw).not.toContain('10.7769');
+    expect(raw).not.toContain('106.7009');
+    expect(raw).not.toContain('userLocation');
+    expect(raw).not.toContain('accuracyMeters');
+    expect(raw).not.toContain('locationStatus');
+    expect(raw).not.toContain('searchMode');
+  });
+
+  it('never writes GPS coordinates to sessionStorage when clicking Explore map before a delayed GPS moveend fires', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      success({
+        coords: {
+          latitude: 10.7769,
+          longitude: 106.7009,
+          accuracy: 20,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{ ...DEFAULT_INITIAL_FILTERS, hasExplicitFilterParams: false }}
+      />
+    );
+
+    // Establish a safe non-GPS camera (Tokyo) first
+    fireEvent.click(screen.getByTestId('emit-initial-z2'));
+    fireEvent.click(screen.getByTestId('emit-tokyo-pan'));
+    await waitFor(() => {
+      expect(readMapSessionState()?.camera).toEqual({
+        center: [139.6503, 35.6762],
+        zoom: 11,
+      });
+    });
+
+    // Activate Locate Me (GPS flies toward HCMC), then click "Explore map" BEFORE delayed GPS moveend arrives
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    const exploreMapBtn = await screen.findByRole('button', { name: /explore map/i });
+    fireEvent.click(exploreMapBtn);
+
+    // Delayed programmatic GPS moveend (userInitiated: false) now arrives while searchMode === 'bounds'
+    fireEvent.click(screen.getByTestId('emit-gps-moveend'));
+
+    // Trigger a filter write to confirm sessionStorage flushes only the safe non-GPS camera
+    fireEvent.click(screen.getByRole('button', { name: /verified only/i }));
+    await waitFor(() => {
+      expect(readMapSessionState()?.filters.verifiedOnly).toBe(true);
+    });
+
+    expect(readMapSessionState()?.camera).toEqual({
+      center: [139.6503, 35.6762],
+      zoom: 11,
+    });
+    const raw = window.sessionStorage.getItem(MAP_SESSION_STORAGE_KEY) ?? '';
+    expect(raw).not.toContain('10.7769');
+    expect(raw).not.toContain('106.7009');
+  });
+
+  it('never writes GPS coordinates to sessionStorage when clicking Search this area near the GPS pin, preserving last safe non-GPS camera', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      success({
+        coords: {
+          latitude: 10.7769,
+          longitude: 106.7009,
+          accuracy: 15,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{ ...DEFAULT_INITIAL_FILTERS, hasExplicitFilterParams: false }}
+      />
+    );
+
+    // 1. Save safe non-GPS Tokyo camera
+    fireEvent.click(screen.getByTestId('emit-initial-z2'));
+    fireEvent.click(screen.getByTestId('emit-tokyo-pan'));
+    await waitFor(() => {
+      expect(readMapSessionState()?.camera).toEqual({
+        center: [139.6503, 35.6762],
+        zoom: 11,
+      });
+    });
+
+    // 2. Locate Me -> GPS settles at HCMC -> click Explore map
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    fireEvent.click(screen.getByTestId('emit-gps-moveend'));
+    fireEvent.click(await screen.findByRole('button', { name: /explore map/i }));
+
+    // 3. User zooms/pans slightly while still < 2km from GPS pin (~0.25 km away) -> Search this area appears
+    fireEvent.click(screen.getByTestId('emit-near-gps-zoom-pan'));
+    const searchAreaBtn = await screen.findByRole('button', { name: /search this area/i });
+    fireEvent.click(searchAreaBtn);
+
+    // Force a filter persistence write and confirm Tokyo is still preserved with zero GPS coords
+    fireEvent.click(screen.getByRole('button', { name: /working only/i }));
+    await waitFor(() => {
+      expect(readMapSessionState()?.filters.workingOnly).toBe(true);
+    });
+
+    expect(readMapSessionState()?.camera).toEqual({
+      center: [139.6503, 35.6762],
+      zoom: 11,
+    });
+    const raw = window.sessionStorage.getItem(MAP_SESSION_STORAGE_KEY) ?? '';
+    expect(raw).not.toContain('10.7769');
+    expect(raw).not.toContain('106.7009');
+    expect(raw).not.toContain('10.7785');
+    expect(raw).not.toContain('106.7025');
+
+    // 4. Panning far away from GPS (> 2km, Osaka) and clicking Search this area DOES persist the safe camera
+    fireEvent.click(screen.getByTestId('emit-big-pan'));
+    fireEvent.click(await screen.findByRole('button', { name: /search this area/i }));
+    await waitFor(() => {
+      expect(readMapSessionState()?.camera).toEqual({
+        center: [135.5, 34.65],
+        zoom: 8,
+      });
+    });
+  });
+
+  it('does not restore stale selectedVenueId when opening /map?games=chunithm (hasExplicitFilterParams: true) and skips unintended writes on StrictMode double-mount', async () => {
+    writeMapSessionState({
+      camera: { center: [139.6987, 35.6619], zoom: 14 },
+      filters: {
+        games: ['maimai-dx'],
+        verifiedOnly: true,
+        workingOnly: true,
+        minCabinets: 5,
+        status: 'active',
+        query: 'Saved Query',
+        activePlaceLabel: 'Shibuya, Tokyo',
+        radiusKm: 50,
+      },
+      selectedVenueId: TOKYO_VENUES[0].id,
+    });
+    const persistedBeforeMount = window.sessionStorage.getItem(MAP_SESSION_STORAGE_KEY);
+
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: 4, totalInBounds: 4, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <StrictMode>
+        <MapExplorer
+          games={GAMES}
+          supabaseConfigured={true}
+          initialFilters={{
+            ...DEFAULT_INITIAL_FILTERS,
+            games: ['chunithm'],
+            hasExplicitFilterParams: true,
+          }}
+        />
+      </StrictMode>
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    await screen.findByText('Round1 Shibuya');
+
+    // Explicit URL game filter applied without restoring stale selectedVenueId or saved filters
+    expect(screen.getByRole('button', { name: 'CHUNI' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: 'maimai' }).getAttribute('aria-pressed')).toBe('false');
+    expect(latestMapProps?.selectedMarkerId).toBeNull();
+    expect(screen.queryByRole('region', { name: /venue preview: round1 shibuya/i })).toBeNull();
+
+    // StrictMode double-mount must NOT overwrite sessionStorage before user interaction
+    expect(window.sessionStorage.getItem(MAP_SESSION_STORAGE_KEY)).toBe(persistedBeforeMount);
+  });
+
+  it('does not restore stale query, activePlaceLabel, status, or selectedVenueId when opening /map?nearby=1 (autoNearby: true)', async () => {
+    writeMapSessionState({
+      camera: { center: [139.6987, 35.6619], zoom: 14 },
+      filters: {
+        games: ['maimai-dx'],
+        verifiedOnly: true,
+        workingOnly: true,
+        minCabinets: 5,
+        status: 'temporarily_closed',
+        query: 'Stale Query',
+        activePlaceLabel: 'Shibuya, Tokyo',
+        radiusKm: 50,
+      },
+      selectedVenueId: TOKYO_VENUES[0].id,
+    });
+
+    const getCurrentPosition = vi.fn();
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{ ...DEFAULT_INITIAL_FILTERS, autoNearby: true, hasExplicitFilterParams: false }}
+      />
+    );
+
+    expect(latestMapProps?.resolveInitialCamera?.()).toBeNull();
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    await screen.findByText('venue:12');
+
+    // Saved query, activePlaceLabel, status, game toggles, and selectedVenueId must NOT bleed into ?nearby=1
+    expect(
+      (screen.getByLabelText(/search city, station, or arcade name/i) as HTMLInputElement).value
+    ).toBe('');
+    expect(screen.queryByText(/near shibuya, tokyo/i)).toBeNull();
+    expect((screen.getByRole('combobox', { name: 'Venue status' }) as HTMLSelectElement).value).toBe('');
+    expect((screen.getByRole('combobox', { name: 'Minimum cabinets' }) as HTMLSelectElement).value).toBe('0');
+    expect(screen.getByRole('button', { name: 'maimai' }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: /verified only/i }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: /working only/i }).getAttribute('aria-pressed')).toBe('false');
+    expect(latestMapProps?.selectedMarkerId).toBeNull();
+    expect(screen.queryByRole('region', { name: /venue preview: round1 shibuya/i })).toBeNull();
+  });
+
+  it('clears selectedVenueId when resetting filters via Clear all', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      })
+    );
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={{ ...DEFAULT_INITIAL_FILTERS, hasExplicitFilterParams: false }}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    await screen.findByText('venue:12');
+
+    fireEvent.click(screen.getByRole('button', { name: 'maimai' }));
+    fireEvent.click(screen.getByRole('button', { name: /focus on map/i }));
+    expect(screen.getByRole('region', { name: /venue preview: round1 shibuya/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /clear all/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: /venue preview: round1 shibuya/i })).toBeNull();
+      expect(latestMapProps?.selectedMarkerId).toBeNull();
+      expect(readMapSessionState()?.selectedVenueId).toBeNull();
+    });
   });
 });

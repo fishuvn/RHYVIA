@@ -20,17 +20,60 @@ function cleanString(value: string | undefined): string | null {
 }
 
 /**
+ * Reads runtime environment variables on the server via dynamic bracket access so
+ * Next.js/Turbopack cannot freeze server-side reads to stale build-time literals.
+ * Browser bundles skip this branch and use the statically inlined fallbacks below.
+ */
+function readServerRuntimeEnv(key: string): { found: true; value: string | undefined } | { found: false } {
+  if (typeof window !== 'undefined' || typeof process === 'undefined' || !process.env) {
+    return { found: false };
+  }
+  const runtimeEnv: Record<string, string | undefined> = process.env;
+  if (Object.prototype.hasOwnProperty.call(runtimeEnv, key)) {
+    return { found: true, value: runtimeEnv[key] };
+  }
+  return { found: false };
+}
+
+export function resolvePublicEnvVar(
+  key: string,
+  buildTimeValue: string | undefined
+): string | undefined {
+  const runtime = readServerRuntimeEnv(key);
+  return runtime.found ? runtime.value : buildTimeValue;
+}
+
+/**
  * Literal process.env.NEXT_PUBLIC_* accesses ensure Next.js statically
- * inlines public variables into browser client bundles.
+ * inlines public variables into browser client bundles, while server runtimes
+ * prefer live runtime process.env values when present.
  */
 function defaultPublicEnvSource(): Record<string, string | undefined> {
   return {
-    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
-    NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-    NEXT_PUBLIC_MAP_STYLE_URL: process.env.NEXT_PUBLIC_MAP_STYLE_URL,
-    NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,
-    NEXT_PUBLIC_SUPPORT_URL: process.env.NEXT_PUBLIC_SUPPORT_URL,
-    NEXT_PUBLIC_SUPPORT_EMAIL: process.env.NEXT_PUBLIC_SUPPORT_EMAIL,
+    NEXT_PUBLIC_SUPABASE_URL: resolvePublicEnvVar(
+      'NEXT_PUBLIC_SUPABASE_URL',
+      process.env.NEXT_PUBLIC_SUPABASE_URL
+    ),
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: resolvePublicEnvVar(
+      'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+    ),
+    NEXT_PUBLIC_MAP_STYLE_URL: resolvePublicEnvVar(
+      'NEXT_PUBLIC_MAP_STYLE_URL',
+      process.env.NEXT_PUBLIC_MAP_STYLE_URL
+    ),
+    NEXT_PUBLIC_SITE_URL: resolvePublicEnvVar(
+      'NEXT_PUBLIC_SITE_URL',
+      process.env.NEXT_PUBLIC_SITE_URL
+    ),
+    NEXT_PUBLIC_SUPPORT_URL: resolvePublicEnvVar(
+      'NEXT_PUBLIC_SUPPORT_URL',
+      process.env.NEXT_PUBLIC_SUPPORT_URL
+    ),
+    NEXT_PUBLIC_SUPPORT_EMAIL: resolvePublicEnvVar(
+      'NEXT_PUBLIC_SUPPORT_EMAIL',
+      process.env.NEXT_PUBLIC_SUPPORT_EMAIL
+    ),
   };
 }
 

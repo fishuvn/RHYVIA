@@ -42,7 +42,12 @@ export default async function ForumPage({ searchParams }: ForumPageProps) {
       ? Math.min(MAX_FORUM_PAGE, parsedPage)
       : 1;
 
-  const [composerOptions, threadsResult, { profile }] = await Promise.all([
+  const { profile } = await getCurrentUserWithProfile();
+  const isModOrAdmin = Boolean(
+    profile && !profile.is_banned && (profile.role === 'moderator' || profile.role === 'admin')
+  );
+
+  const [composerOptions, threadsResult] = await Promise.all([
     getForumComposerOptions(),
     listForumThreads({
       categorySlug,
@@ -52,8 +57,8 @@ export default async function ForumPage({ searchParams }: ForumPageProps) {
       sort,
       page,
       limit: 20,
+      isModOrAdmin,
     }),
-    getCurrentUserWithProfile(),
   ]);
 
   const disabledReason: 'unauthenticated' | 'suspended' | 'unconfigured' | null =

@@ -1,6 +1,12 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { getPublicEnv, isSupabaseConfigured } from '@/lib/env';
-import { CANONICAL_RHYTHM_GAMES, type CanonicalGameItem } from '@/lib/data/games-catalog';
+import { isSupabaseConfigured } from '@/lib/env';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
+import { CACHE_TAGS, cachedPublic } from '@/lib/cache/public-cache';
+import {
+  CANONICAL_GAME_SLUGS,
+  CANONICAL_RHYTHM_GAMES,
+  type CanonicalGameItem,
+} from '@/lib/data/games-catalog';
+import { GAME_SONG_PRESETS } from '@/lib/songs/game-presets';
 import {
   ALLOWED_SONG_SORTS,
   DEFAULT_SONGS_LIMIT,
@@ -26,21 +32,45 @@ export {
 
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
-/**
- * Cookie-less anonymous Supabase client for public read-only catalog queries
- * so responses never read auth cookies or emit Set-Cookie under public caching.
- */
-function createPublicReadSupabaseClient(): SupabaseClient | null {
-  const { supabaseUrl, supabaseAnonKey } = getPublicEnv();
-  if (!supabaseUrl || !supabaseAnonKey) {
-    return null;
-  }
-  return createClient(supabaseUrl, supabaseAnonKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-  });
+export const MAX_CACHED_SONG_PAGE = 20;
+
+const BROWSER_DIFFICULTY_TIERS = [
+  'BASIC',
+  'ADVANCED',
+  'EXPERT',
+  'MASTER',
+  'RE:MASTER',
+  'REMASTER',
+  'ULTIMA',
+  'LUNATIC',
+  'NOVICE',
+  'EXHAUST',
+  'MAXIMUM',
+  'HYPER',
+  'ANOTHER',
+  'ONI',
+  'CHALLENGE',
+  'EASY',
+  'NORMAL',
+  'HARD',
+] as const;
+
+export const CANONICAL_SONG_DIFFICULTIES: ReadonlySet<string> = new Set<string>([
+  ...BROWSER_DIFFICULTY_TIERS,
+  ...Object.values(GAME_SONG_PRESETS).flatMap((preset) =>
+    preset.difficulties.map((d) => d.trim().toUpperCase())
+  ),
+]);
+
+export function isCacheableSongSearchParams(params: SongSearchParams): boolean {
+  if (params.q && params.q.trim().length > 0) return false;
+  if (params.genre && params.genre.trim().length > 0) return false;
+  if (params.version && params.version.trim().length > 0) return false;
+  if (params.game && !CANONICAL_GAME_SLUGS.has(params.game)) return false;
+  if (params.difficulty && !CANONICAL_SONG_DIFFICULTIES.has(params.difficulty)) return false;
+  if (params.page > MAX_CACHED_SONG_PAGE) return false;
+  if (params.limit !== DEFAULT_SONGS_LIMIT) return false;
+  return true;
 }
 
 function toFiniteNumberOrNull(value: unknown): number | null {
@@ -251,7 +281,7 @@ function normalizeCharts(raw: unknown): SongChartAggregate[] {
     });
 }
 
-export async function searchSongs(params: SongSearchParams): Promise<SongSearchResult> {
+async function executeSearchSongs(params: SongSearchParams): Promise<SongSearchResult> {
   if (!isSupabaseConfigured()) {
     return {
       songs: [],
@@ -263,7 +293,7 @@ export async function searchSongs(params: SongSearchParams): Promise<SongSearchR
     };
   }
 
-  const supabase = createPublicReadSupabaseClient();
+  const supabase = createPublicSupabaseClient();
   if (!supabase) {
     return {
       songs: [],
@@ -352,27 +382,151 @@ export async function searchSongs(params: SongSearchParams): Promise<SongSearchR
   }
 }
 
-export async function getSongFacets(gameSlug: string | null): Promise<SongFacets> {
+class SongSearchTransientError extends Error {
+  readonly result: SongSearchResult;
+  constructor(result: SongSearchResult) {
+    super(result.error ?? 'Song search error');
+    this.name = 'SongSearchTransientError';
+    this.result = result;
+  }
+}
+
+class SongDataTransientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SongDataTransientError';
+  }
+}
+
+class SongGameNotFoundError extends Error {
+  constructor() {
+    super('SONG_GAME_NOT_FOUND');
+    this.name = 'SongGameNotFoundError';
+  }
+}
+
+const cachedCatalogSongSearch = cachedPublic(
+  async (
+    game: string | null,
+    difficulty: string | null,
+    minLevel: number | null,
+    maxLevel: number | null,
+    sort: SongSortOption,
+    page: number,
+    limit: number
+  ): Promise<SongSearchResult> => {
+    const result = await executeSearchSongs({
+      game,
+      q: null,
+      genre: null,
+      difficulty,
+      minLevel,
+      maxLevel,
+      version: null,
+      sort,
+      page,
+      limit,
+    });
+    if (result.error || !result.configured) {
+      throw new SongSearchTransientError(result);
+    }
+    if (game !== null && result.totalCount === 0) {
+      const supabase = createPublicSupabaseClient();
+      if (supabase && typeof supabase.from === 'function') {
+        const { data: gameRow, error: gameLookupError } = await supabase
+          .from('games')
+          .select('id')
+          .eq('slug', game)
+          .eq('is_active', true)
+          .maybeSingle<{ id: string }>();
+        if (gameLookupError) {
+          throw new SongSearchTransientError(result);
+        }
+        if (!gameRow) {
+          throw new SongGameNotFoundError();
+        }
+      }
+    }
+    return result;
+  },
+  ['public:songs-search'],
+  { revalidate: 120, tags: [CACHE_TAGS.SONGS, CACHE_TAGS.GAMES] }
+);
+
+export async function searchSongs(params: SongSearchParams): Promise<SongSearchResult> {
   if (!isSupabaseConfigured()) {
-    return { genres: [], versions: [] };
+    return {
+      songs: [],
+      totalCount: 0,
+      page: params.page,
+      limit: params.limit,
+      totalPages: 0,
+      configured: false,
+    };
   }
 
-  const supabase = createPublicReadSupabaseClient();
-  if (!supabase) {
-    return { genres: [], versions: [] };
+  // Never publicly cache free-text queries, high-cardinality filters (genre/version/custom difficulty),
+  // deep pages (>20), or non-default page sizes (prevents cache-cardinality explosion).
+  if (!isCacheableSongSearchParams(params)) {
+    return executeSearchSongs(params);
   }
 
   try {
+    return await cachedCatalogSongSearch(
+      params.game,
+      params.difficulty,
+      params.minLevel,
+      params.maxLevel,
+      params.sort,
+      params.page,
+      params.limit
+    );
+  } catch (error) {
+    if (error instanceof SongGameNotFoundError) {
+      return {
+        songs: [],
+        totalCount: 0,
+        page: params.page,
+        limit: params.limit,
+        totalPages: 0,
+        configured: true,
+      };
+    }
+    if (error instanceof SongSearchTransientError) {
+      return error.result;
+    }
+    return {
+      songs: [],
+      totalCount: 0,
+      page: params.page,
+      limit: params.limit,
+      totalPages: 0,
+      configured: true,
+      error: 'Unable to reach the song catalog service. Please try again shortly.',
+    };
+  }
+}
+
+const cachedSongFacets = cachedPublic(
+  async (normalizedGameSlug: string | null): Promise<SongFacets> => {
+    const supabase = createPublicSupabaseClient();
+    if (!supabase) {
+      throw new SongDataTransientError('Supabase client unavailable');
+    }
+
     let gameId: string | null = null;
-    if (gameSlug && gameSlug.trim().length > 0) {
-      const { data: gameRow } = await supabase
+    if (normalizedGameSlug) {
+      const { data: gameRow, error: gameError } = await supabase
         .from('games')
         .select('id')
-        .eq('slug', gameSlug.trim().toLowerCase())
+        .eq('slug', normalizedGameSlug)
         .maybeSingle<{ id: string }>();
 
+      if (gameError) {
+        throw new SongDataTransientError(gameError.message);
+      }
       if (!gameRow) {
-        return { genres: [], versions: [] };
+        throw new SongGameNotFoundError();
       }
       gameId = gameRow.id;
     }
@@ -389,7 +543,7 @@ export async function getSongFacets(gameSlug: string | null): Promise<SongFacets
 
     const { data, error } = await query;
     if (error || !Array.isArray(data)) {
-      return { genres: [], versions: [] };
+      throw new SongDataTransientError(error?.message ?? 'Invalid song facets response');
     }
 
     const genreSet = new Set<string>();
@@ -408,33 +562,65 @@ export async function getSongFacets(gameSlug: string | null): Promise<SongFacets
       genres: Array.from(genreSet).sort((a, b) => a.localeCompare(b)),
       versions: Array.from(versionSet).sort((a, b) => a.localeCompare(b)),
     };
-  } catch {
+  },
+  ['public:song-facets'],
+  { revalidate: 600, tags: [CACHE_TAGS.SONGS, CACHE_TAGS.GAMES] }
+);
+
+export async function getSongFacets(gameSlug: string | null): Promise<SongFacets> {
+  if (!isSupabaseConfigured()) {
+    return { genres: [], versions: [] };
+  }
+
+  const normalizedSlug = gameSlug?.trim().toLowerCase() || null;
+  if (normalizedSlug && (normalizedSlug.length > 64 || !SLUG_RE.test(normalizedSlug))) {
+    return { genres: [], versions: [] };
+  }
+
+  try {
+    return await cachedSongFacets(normalizedSlug);
+  } catch (error) {
+    if (error instanceof SongGameNotFoundError || error instanceof SongDataTransientError) {
+      return { genres: [], versions: [] };
+    }
     return { genres: [], versions: [] };
   }
 }
 
-export async function getActiveSongGames(): Promise<CanonicalGameItem[]> {
-  if (!isSupabaseConfigured()) {
-    return [...CANONICAL_RHYTHM_GAMES];
-  }
+const cachedActiveSongGames = cachedPublic(
+  async (): Promise<CanonicalGameItem[]> => {
+    const supabase = createPublicSupabaseClient();
+    if (!supabase) {
+      throw new SongDataTransientError('Supabase client unavailable');
+    }
 
-  const supabase = createPublicReadSupabaseClient();
-  if (!supabase) {
-    return [...CANONICAL_RHYTHM_GAMES];
-  }
-
-  try {
     const { data, error } = await supabase
       .from('games')
       .select('slug, name, short_name, publisher')
       .eq('is_active', true)
       .order('sort_order', { ascending: true });
 
-    if (error || !data || data.length === 0) {
+    if (error) {
+      throw new SongDataTransientError(error.message);
+    }
+
+    if (!data || data.length === 0) {
       return [...CANONICAL_RHYTHM_GAMES];
     }
 
     return data as CanonicalGameItem[];
+  },
+  ['public:active-song-games'],
+  { revalidate: 3600, tags: [CACHE_TAGS.GAMES] }
+);
+
+export async function getActiveSongGames(): Promise<CanonicalGameItem[]> {
+  if (!isSupabaseConfigured()) {
+    return [...CANONICAL_RHYTHM_GAMES];
+  }
+
+  try {
+    return await cachedActiveSongGames();
   } catch {
     return [...CANONICAL_RHYTHM_GAMES];
   }
