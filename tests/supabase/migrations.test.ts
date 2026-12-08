@@ -442,14 +442,17 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       'consume_rate_limit',
       'claim_media_deletion_jobs',
       'complete_media_deletion_job',
-      'reserve_admin_account_deletion',
-      'mark_admin_deletion_in_flight',
-      'release_admin_account_deletion_reservation',
-      'finalize_admin_account_deletion_reservation',
+      'reserve_account_deletion',
+      'mark_account_deletion_in_flight',
+      'release_account_deletion_reservation',
+      'finalize_account_deletion_reservation',
+      'recover_stale_account_deletion_reservation',
     ];
     const internalTriggerFns = [
+      'acquire_admin_deletion_guard_lock',
       'enforce_write_rate_limit',
       'guard_entity_media_attach',
+      'guard_last_active_admin_delete',
       'guard_last_active_admin_mutation',
       'guard_problem_report_media_update',
       'handle_new_user',
@@ -564,7 +567,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       /GRANT EXECUTE ON FUNCTION public\.is_mod_or_admin\(\) TO anon,\s*authenticated,\s*service_role;/i
     );
 
-    // 6. All 6 service-only RPCs enforce database-execution-context internal role guards (not JWT claim strings)
+    // 6. All 11 service-only RPCs enforce database-execution-context internal role guards (not JWT claim strings)
     for (const fn of serviceOnlyRpcs) {
       const def = finalDefs.get(fn);
       expect(def, `Missing final definition for ${fn}`).toBeDefined();
@@ -762,32 +765,55 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(postRestoreAcls).toMatch(/GRANT SELECT ON TABLE public\.media_objects TO authenticated;/i);
     expect(postRestoreAcls).toContain("has_table_privilege('anon', 'public.media_objects', 'SELECT')");
 
-    // Gate E Atomic Admin Deletion Protection (202612080001)
+    // Gate E Atomic Account Deletion Fencing & Last-Admin Protection (202612080001)
     const atomicAdmin = readSql('supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql');
     const atomicAdminDown = readSql('supabase/rollbacks/20261208_gate_e_atomic_admin_delete_reservation_down.sql');
-    expect(atomicAdmin).toMatch(/CREATE TABLE IF NOT EXISTS\s+public\.admin_deletion_reservations\b/i);
-    expect(atomicAdmin).toMatch(/ALTER TABLE\s+public\.admin_deletion_reservations\s+ENABLE ROW LEVEL SECURITY/i);
-    expect(atomicAdmin).not.toMatch(/CREATE POLICY.*ON\s+public\.admin_deletion_reservations/i);
-    expect(atomicAdmin).toMatch(/REVOKE ALL ON TABLE public\.admin_deletion_reservations FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(atomicAdmin).toMatch(/CREATE TABLE IF NOT EXISTS\s+public\.account_deletion_reservations\b/i);
+    expect(atomicAdmin).toMatch(/ALTER TABLE\s+public\.account_deletion_reservations\s+ENABLE ROW LEVEL SECURITY/i);
+    expect(atomicAdmin).not.toMatch(/CREATE POLICY.*ON\s+public\.account_deletion_reservations/i);
+    expect(atomicAdmin).toMatch(/REVOKE ALL ON TABLE public\.account_deletion_reservations FROM PUBLIC,\s*anon,\s*authenticated;/i);
     expect(atomicAdmin).toContain("pg_advisory_xact_lock(hashtextextended('rhyvia:admin_deletion_guard', 0))");
     expect(atomicAdmin).toContain('REFERENCES public.profiles(id) ON DELETE CASCADE');
+    expect(atomicAdmin).toContain('execution_token uuid NOT NULL DEFAULT gen_random_uuid()');
+    expect(atomicAdmin).toContain('generation bigint NOT NULL DEFAULT 1');
+    expect(atomicAdmin).toContain('UNSUPPORTED_ISOLATION_LEVEL');
+    expect(atomicAdmin).toContain("NOT IN ('read committed', 'read uncommitted')");
+    expect(atomicAdmin).toContain('profile_still_exists');
+    expect(atomicAdmin).toContain('ACCOUNT_DELETION_IN_PROGRESS');
     expect(atomicAdmin).toContain("status IN ('reserved', 'deleting_auth')");
-    expect(atomicAdminDown).toMatch(/DROP TABLE IF EXISTS\s+public\.admin_deletion_reservations\b/i);
-    expect(fullRollback).toMatch(/DROP TABLE IF EXISTS\s+public\.admin_deletion_reservations\b/i);
-    expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.admin_deletion_reservations FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(atomicAdminDown).toMatch(/DROP TABLE IF EXISTS\s+public\.account_deletion_reservations\b/i);
+    expect(atomicAdminDown).toMatch(/reintroduces.*concurrency vulnerability/i);
+    expect(atomicAdminDown).toMatch(/DO NOT execute this rollback while any account deletion may still be in/i);
+    expect(fullRollback).toMatch(/DROP TABLE IF EXISTS\s+public\.account_deletion_reservations\b/i);
+    expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.account_deletion_reservations FROM PUBLIC,\s*anon,\s*authenticated;/i);
     for (const fn of [
-      'reserve_admin_account_deletion',
-      'mark_admin_deletion_in_flight',
-      'release_admin_account_deletion_reservation',
-      'finalize_admin_account_deletion_reservation',
+      'acquire_admin_deletion_guard_lock',
+      'reserve_account_deletion',
+      'mark_account_deletion_in_flight',
+      'release_account_deletion_reservation',
+      'finalize_account_deletion_reservation',
+      'recover_stale_account_deletion_reservation',
       'guard_last_active_admin_mutation',
+      'guard_last_active_admin_delete',
     ]) {
       expect(atomicAdminDown).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
       expect(fullRollback).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
       expect(postRestoreAcls).toContain(`'${fn}'`);
     }
-    expect(atomicAdmin).toMatch(/CREATE TRIGGER trg_profiles_guard_last_active_admin_mutation/i);
-    expect(atomicAdminDown).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_mutation/i);
-    expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_mutation/i);
+    expect(atomicAdmin).toMatch(/CREATE TRIGGER trg_profiles_0_acquire_admin_deletion_guard_lock_upd/i);
+    expect(atomicAdmin).toMatch(/CREATE TRIGGER trg_profiles_0_acquire_admin_deletion_guard_lock_del/i);
+    expect(atomicAdmin).toMatch(/CREATE TRIGGER trg_media_objects_0_acquire_admin_deletion_guard_lock_del/i);
+    expect(atomicAdmin).toMatch(/CREATE TRIGGER trg_profiles_z_guard_last_active_admin_mutation/i);
+    expect(atomicAdmin).toMatch(/CREATE TRIGGER trg_profiles_guard_last_active_admin_delete/i);
+    expect(atomicAdminDown).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_0_acquire_admin_deletion_guard_lock_upd/i);
+    expect(atomicAdminDown).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_0_acquire_admin_deletion_guard_lock_del/i);
+    expect(atomicAdminDown).toMatch(/DROP TRIGGER IF EXISTS trg_media_objects_0_acquire_admin_deletion_guard_lock_del/i);
+    expect(atomicAdminDown).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_z_guard_last_active_admin_mutation/i);
+    expect(atomicAdminDown).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_delete/i);
+    expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_0_acquire_admin_deletion_guard_lock_upd/i);
+    expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_0_acquire_admin_deletion_guard_lock_del/i);
+    expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_media_objects_0_acquire_admin_deletion_guard_lock_del/i);
+    expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_z_guard_last_active_admin_mutation/i);
+    expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_delete/i);
   });
 });

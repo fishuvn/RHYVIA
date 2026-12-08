@@ -15,7 +15,7 @@
  *   4. Immediate atomic execution of `supabase/ops/post_restore_reapply_acls.sql`.
  *   5. Schema integrity (25/25 RLS tables, 0 unvalidated constraints, 0 invalid indexes),
  *      exact row-count & deterministic MD5 data parity across representative domain tables,
- *      and 48/48 RHYVIA SECURITY DEFINER ACLs + untouched `rls_auto_enable()`.
+ *      and 51/51 RHYVIA SECURITY DEFINER ACLs + untouched `rls_auto_enable()`.
  *   6. Live PostgREST HTTP connectivity & role-matrix enforcement directly against `restore_db`.
  *   7. Measured wall-clock timings for every backup and recovery phase.
  *
@@ -282,7 +282,7 @@ try {
     CREATE DATABASE restore_db;
   `);
 
-  // Prepare source_db with Supabase defaults + all 14 migrations + seed + representative domain data
+  // Prepare source_db with Supabase defaults + all 15 migrations + seed + representative domain data
   psql('source_db', `${SUPABASE_BASE_DB_SQL}\n${SUPABASE_AUTH_STORAGE_SHIM}`);
   const migDir = path.join(ROOT, 'supabase/migrations');
   const migFiles = fs.readdirSync(migDir).filter((f) => f.endsWith('.sql')).sort();
@@ -438,7 +438,7 @@ try {
       WHERE n.nspname = 'public' AND p.prosecdef = true AND p.proname <> 'rls_auto_enable';
     `)
   );
-  assert.equal(definerCount, 48, `Expected 48 RHYVIA SECURITY DEFINER functions, got ${definerCount}`);
+  assert.equal(definerCount, 51, `Expected 51 RHYVIA SECURITY DEFINER functions, got ${definerCount}`);
 
   // Step 7: Live application connectivity test via PostgREST directly against restore_db
   const tPgrstStart = Date.now();

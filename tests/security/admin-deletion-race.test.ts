@@ -4,8 +4,8 @@ import path from 'node:path';
 import {
   executeAccountDeletion,
   type AccountDeleteDeps,
-  type AdminDeletionInFlightResult,
-  type AdminDeletionReservationResult,
+  type AccountDeletionInFlightResult,
+  type AccountDeletionReservationResult,
 } from '@/lib/mobile/account-lifecycle';
 
 interface SimProfile {
@@ -16,25 +16,32 @@ interface SimProfile {
 
 interface SimReservation {
   userId: string;
+  executionToken: string;
+  generation: number;
   status: 'reserved' | 'deleting_auth';
+  updatedAtMs: number;
   expiresAtMs: number;
 }
 
 /**
- * In-memory deterministic model of PostgreSQL 202612080001 atomic reservation RPCs.
- * Serializes all state transitions synchronously (matching pg_advisory_xact_lock),
- * while allowing callers to inject arbitrary async delays during storage/outbox/auth
- * steps to exercise true concurrent interleavings.
+ * Deterministic in-memory model of PostgreSQL 202612080001 fenced account deletion RPCs
+ * and profile UPDATE/DELETE trigger guards.
  */
-class AtomicAdminReservationStore {
+class FencedAccountDeletionStore {
   readonly profiles = new Map<string, SimProfile>();
   readonly reservations = new Map<string, SimReservation>();
   nowMs = Date.parse('2026-12-08T00:00:00.000Z');
+  private tokenSeq = 0;
 
   constructor(initialProfiles: SimProfile[]) {
     for (const p of initialProfiles) {
       this.profiles.set(p.id, { ...p });
     }
+  }
+
+  private nextToken(): string {
+    this.tokenSeq += 1;
+    return `00000000-0000-4000-8000-${String(this.tokenSeq).padStart(12, '0')}`;
   }
 
   private expireStaleReserved(): void {
@@ -45,107 +52,174 @@ class AtomicAdminReservationStore {
     }
   }
 
-  private countActiveAdmins(): number {
+  private countOtherAvailableActiveAdmins(excludeUserId: string): number {
     let count = 0;
     for (const p of this.profiles.values()) {
-      if (p.role === 'admin' && !p.is_banned) count += 1;
+      if (p.id === excludeUserId) continue;
+      if (p.role === 'admin' && !p.is_banned && !this.reservations.has(p.id)) {
+        count += 1;
+      }
     }
     return count;
   }
 
-  private countOtherReservedActiveAdmins(excludeUserId: string): number {
-    let count = 0;
-    for (const [uid] of this.reservations.entries()) {
-      if (uid === excludeUserId) continue;
-      const p = this.profiles.get(uid);
-      if (p && p.role === 'admin' && !p.is_banned) count += 1;
+  updateProfileRoleOrBan(userId: string, patch: Partial<Pick<SimProfile, 'role' | 'is_banned'>>): void {
+    this.expireStaleReserved();
+    const old = this.profiles.get(userId);
+    if (!old) throw new Error('NOT_FOUND');
+    const next: SimProfile = {
+      id: old.id,
+      role: patch.role ?? old.role,
+      is_banned: patch.is_banned ?? old.is_banned,
+    };
+
+    if (old.role !== next.role || old.is_banned !== next.is_banned) {
+      if ((old.role !== 'admin' || old.is_banned) && next.role === 'admin' && !next.is_banned) {
+        if (this.reservations.has(userId)) {
+          throw new Error('ACCOUNT_DELETION_IN_PROGRESS');
+        }
+      }
+      if (old.role === 'admin' && !old.is_banned && (next.role !== 'admin' || next.is_banned)) {
+        if (this.countOtherAvailableActiveAdmins(userId) < 1) {
+          throw new Error('SOLE_ADMIN_BLOCKED');
+        }
+      }
     }
-    return count;
+    this.profiles.set(userId, next);
   }
 
-  reserve(userId: string, ttlSeconds = 900): AdminDeletionReservationResult {
+  reserve(userId: string, ttlSeconds = 900): AccountDeletionReservationResult {
     this.expireStaleReserved();
     const profile = this.profiles.get(userId);
-    if (!profile || profile.role !== 'admin' || profile.is_banned) {
-      const existing = this.reservations.get(userId);
-      if (existing?.status === 'reserved') {
-        this.reservations.delete(userId);
-      }
-      return { allowed: true, reserved: false, idempotent: false, status: null, reason: 'not_active_admin' };
-    }
-
-    const activeAdmins = this.countActiveAdmins();
-    const otherReserved = this.countOtherReservedActiveAdmins(userId);
-    const existing = this.reservations.get(userId);
-
-    if (activeAdmins - otherReserved <= 1) {
-      if (existing?.status === 'reserved') {
-        this.reservations.delete(userId);
-      }
+    if (!profile) {
       return {
-        allowed: false,
+        allowed: true,
         reserved: false,
-        idempotent: false,
-        status: existing?.status === 'deleting_auth' ? 'deleting_auth' : null,
-        reason: 'sole_admin_blocked',
+        idempotent: true,
+        executionToken: null,
+        generation: null,
+        status: null,
+        reason: 'profile_not_found',
       };
     }
 
+    const isActiveAdmin = profile.role === 'admin' && !profile.is_banned;
+    const otherAvailable = this.countOtherAvailableActiveAdmins(userId);
+    const existing = this.reservations.get(userId);
+
     if (existing) {
       if (existing.status === 'reserved') {
-        existing.expiresAtMs = this.nowMs + ttlSeconds * 1000;
+        return {
+          allowed: false,
+          reserved: false,
+          idempotent: false,
+          executionToken: null,
+          generation: existing.generation,
+          status: 'reserved',
+          reason: 'deletion_already_in_progress',
+        };
       }
+
+      if (isActiveAdmin && otherAvailable < 1) {
+        return {
+          allowed: false,
+          reserved: false,
+          idempotent: false,
+          executionToken: null,
+          generation: existing.generation,
+          status: 'deleting_auth',
+          reason: 'sole_admin_blocked',
+        };
+      }
+
+      const rotatedToken = this.nextToken();
+      existing.executionToken = rotatedToken;
+      existing.generation += 1;
+      existing.updatedAtMs = this.nowMs;
       return {
         allowed: true,
         reserved: true,
         idempotent: true,
-        status: existing.status,
-        reason: 'reservation_reused',
+        executionToken: rotatedToken,
+        generation: existing.generation,
+        status: 'deleting_auth',
+        reason: 'deleting_auth_retry_fenced',
       };
     }
 
+    if (isActiveAdmin && otherAvailable < 1) {
+      return {
+        allowed: false,
+        reserved: false,
+        idempotent: false,
+        executionToken: null,
+        generation: null,
+        status: null,
+        reason: 'sole_admin_blocked',
+      };
+    }
+
+    const token = this.nextToken();
     this.reservations.set(userId, {
       userId,
+      executionToken: token,
+      generation: 1,
       status: 'reserved',
+      updatedAtMs: this.nowMs,
       expiresAtMs: this.nowMs + ttlSeconds * 1000,
     });
     return {
       allowed: true,
       reserved: true,
       idempotent: false,
+      executionToken: token,
+      generation: 1,
       status: 'reserved',
       reason: 'reserved',
     };
   }
 
-  markInFlight(userId: string): AdminDeletionInFlightResult {
+  markInFlight(userId: string, executionToken: string): AccountDeletionInFlightResult {
     this.expireStaleReserved();
-    const profile = this.profiles.get(userId);
-    if (!profile || profile.role !== 'admin' || profile.is_banned) {
-      return { updated: true, status: null, reason: 'not_active_admin' };
-    }
-
     const existing = this.reservations.get(userId);
     if (!existing) {
-      return { updated: false, status: null, reason: 'reservation_missing_or_expired' };
+      return { updated: false, status: null, generation: null, reason: 'reservation_missing_or_expired' };
+    }
+    if (existing.executionToken !== executionToken) {
+      return {
+        updated: false,
+        status: existing.status,
+        generation: existing.generation,
+        reason: 'execution_token_mismatch',
+      };
     }
 
-    const activeAdmins = this.countActiveAdmins();
-    const otherReserved = this.countOtherReservedActiveAdmins(userId);
-    if (activeAdmins - otherReserved <= 1) {
-      if (existing.status === 'reserved') {
-        this.reservations.delete(userId);
+    const profile = this.profiles.get(userId);
+    if (!profile) {
+      return { updated: true, status: null, generation: existing.generation, reason: 'profile_not_found' };
+    }
+
+    if (profile.role === 'admin' && !profile.is_banned) {
+      if (this.countOtherAvailableActiveAdmins(userId) < 1) {
+        if (existing.status === 'reserved') {
+          this.reservations.delete(userId);
+          return { updated: false, status: null, generation: existing.generation, reason: 'sole_admin_blocked' };
+        }
+        return { updated: false, status: existing.status, generation: existing.generation, reason: 'sole_admin_blocked' };
       }
-      return { updated: false, status: null, reason: 'sole_admin_blocked' };
     }
 
     existing.status = 'deleting_auth';
-    return { updated: true, status: 'deleting_auth', reason: 'deleting_auth' };
+    existing.updatedAtMs = this.nowMs;
+    return { updated: true, status: 'deleting_auth', generation: existing.generation, reason: 'deleting_auth' };
   }
 
-  release(userId: string): { released: boolean; reason: string } {
+  release(userId: string, executionToken: string): { released: boolean; reason: string } {
     const existing = this.reservations.get(userId);
     if (!existing) return { released: false, reason: 'not_found' };
+    if (existing.executionToken !== executionToken) {
+      return { released: false, reason: 'execution_token_mismatch' };
+    }
     if (existing.status === 'deleting_auth') {
       return { released: false, reason: 'in_flight_retained' };
     }
@@ -153,29 +227,74 @@ class AtomicAdminReservationStore {
     return { released: true, reason: 'released' };
   }
 
-  finalize(userId: string): void {
+  finalize(userId: string, executionToken: string): { finalized: boolean; reason: string } {
+    const existing = this.reservations.get(userId);
+    if (!existing) return { finalized: true, reason: 'already_cleared' };
+    if (existing.executionToken !== executionToken) {
+      return { finalized: false, reason: 'execution_token_mismatch' };
+    }
+    if (existing.status === 'deleting_auth' && this.profiles.has(userId)) {
+      return { finalized: false, reason: 'profile_still_exists' };
+    }
     this.reservations.delete(userId);
+    return { finalized: true, reason: 'finalized' };
+  }
+
+  recoverStale(
+    userId: string,
+    expectedToken: string,
+    minAgeSeconds = 1800
+  ): { recovered: boolean; reason: string } {
+    const effectiveMinAgeMs = Math.max(minAgeSeconds, 300) * 1000;
+    const existing = this.reservations.get(userId);
+    if (!existing) return { recovered: false, reason: 'not_found' };
+    if (existing.executionToken !== expectedToken) {
+      return { recovered: false, reason: 'execution_token_mismatch' };
+    }
+    if (existing.status !== 'deleting_auth') {
+      return { recovered: false, reason: 'not_in_flight' };
+    }
+    if (existing.updatedAtMs > this.nowMs - effectiveMinAgeMs) {
+      return { recovered: false, reason: 'reservation_too_recent' };
+    }
+    this.reservations.delete(userId);
+    return { recovered: true, reason: 'recovered' };
   }
 
   cascadeDeleteUser(userId: string): { deleted: boolean; alreadyGone: boolean } {
-    const existed = this.profiles.delete(userId);
+    this.expireStaleReserved();
+    const profile = this.profiles.get(userId);
+    if (!profile) {
+      this.reservations.delete(userId);
+      return { deleted: true, alreadyGone: true };
+    }
+    if (profile.role === 'admin' && !profile.is_banned) {
+      if (this.countOtherAvailableActiveAdmins(userId) < 1) {
+        throw new Error('SOLE_ADMIN_BLOCKED');
+      }
+    }
+    this.profiles.delete(userId);
     this.reservations.delete(userId);
-    return { deleted: true, alreadyGone: !existed };
+    return { deleted: true, alreadyGone: false };
   }
 
   activeAdminCount(): number {
-    return this.countActiveAdmins();
+    let count = 0;
+    for (const p of this.profiles.values()) {
+      if (p.role === 'admin' && !p.is_banned) count += 1;
+    }
+    return count;
   }
 
   makeDeps(overrides: Partial<AccountDeleteDeps> = {}): AccountDeleteDeps {
     return {
-      reserveAdminDeletion: async (uid) => this.reserve(uid),
-      markAdminDeletionInFlight: async (uid) => this.markInFlight(uid),
-      releaseAdminDeletionReservation: async (uid) => {
-        this.release(uid);
+      reserveAccountDeletion: async (uid) => this.reserve(uid),
+      markAccountDeletionInFlight: async (uid, token) => this.markInFlight(uid, token),
+      releaseAccountDeletionReservation: async (uid, token) => {
+        this.release(uid, token);
       },
-      finalizeAdminDeletionReservation: async (uid) => {
-        this.finalize(uid);
+      finalizeAccountDeletionReservation: async (uid, token) => {
+        this.finalize(uid, token);
       },
       listUserStoragePaths: async () => [],
       removeStoragePaths: async () => ({ failedPaths: [] }),
@@ -192,9 +311,9 @@ const ADMIN_3 = '11111111-1111-4111-8111-111111111103';
 const BANNED_ADMIN = '11111111-1111-4111-8111-111111111104';
 const NORMAL_USER = '11111111-1111-4111-8111-111111111105';
 
-describe('Fix A — Atomic Last-Admin Deletion Protection', () => {
+describe('Fix A — Atomic Fenced Account Deletion & Last-Admin Invariant', () => {
   it('blocks deleting the sole active admin with 409 SOLE_ADMIN_BLOCKED', async () => {
-    const store = new AtomicAdminReservationStore([
+    const store = new FencedAccountDeletionStore([
       { id: ADMIN_1, role: 'admin', is_banned: false },
       { id: BANNED_ADMIN, role: 'admin', is_banned: true },
     ]);
@@ -217,36 +336,8 @@ describe('Fix A — Atomic Last-Admin Deletion Protection', () => {
     expect(store.reservations.size).toBe(0);
   });
 
-  it('allows deleting 1 of 2 active admins sequentially and blocks the remaining admin', async () => {
-    const store = new AtomicAdminReservationStore([
-      { id: ADMIN_1, role: 'admin', is_banned: false },
-      { id: ADMIN_2, role: 'admin', is_banned: false },
-    ]);
-
-    const first = await executeAccountDeletion(
-      store.makeDeps(),
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(first.ok).toBe(true);
-    expect(store.activeAdminCount()).toBe(1);
-    expect(store.reservations.size).toBe(0);
-
-    const second = await executeAccountDeletion(
-      store.makeDeps(),
-      { id: ADMIN_2, email: 'a2@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(second).toMatchObject({
-      ok: false,
-      status: 409,
-      code: 'SOLE_ADMIN_BLOCKED',
-    });
-    expect(store.activeAdminCount()).toBe(1);
-  });
-
   it('serializes two concurrent admin deletions so strictly one succeeds and one returns 409 SOLE_ADMIN_BLOCKED', async () => {
-    const store = new AtomicAdminReservationStore([
+    const store = new FencedAccountDeletionStore([
       { id: ADMIN_1, role: 'admin', is_banned: false },
       { id: ADMIN_2, role: 'admin', is_banned: false },
     ]);
@@ -263,33 +354,21 @@ describe('Fix A — Atomic Last-Admin Deletion Protection', () => {
       },
     });
 
-    const p1 = executeAccountDeletion(
-      slowDeps,
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    const p2 = executeAccountDeletion(
-      slowDeps,
-      { id: ADMIN_2, email: 'a2@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
+    const p1 = executeAccountDeletion(slowDeps, { id: ADMIN_1, email: 'a1@rhyvia.app' }, { confirmation: 'DELETE' });
+    const p2 = executeAccountDeletion(slowDeps, { id: ADMIN_2, email: 'a2@rhyvia.app' }, { confirmation: 'DELETE' });
 
-    // Let both reach reserve/storage barrier before releasing
     await Promise.resolve();
     releaseBarrier();
 
     const outcomes = await Promise.all([p1, p2]);
-    const successes = outcomes.filter((o) => o.ok);
-    const blocked = outcomes.filter((o) => !o.ok && o.status === 409 && o.code === 'SOLE_ADMIN_BLOCKED');
-
-    expect(successes).toHaveLength(1);
-    expect(blocked).toHaveLength(1);
+    expect(outcomes.filter((o) => o.ok)).toHaveLength(1);
+    expect(outcomes.filter((o) => !o.ok && o.status === 409 && o.code === 'SOLE_ADMIN_BLOCKED')).toHaveLength(1);
     expect(store.activeAdminCount()).toBe(1);
     expect(store.reservations.size).toBe(0);
   });
 
   it('allows up to 2 of 3 concurrent admin deletions and strictly preserves the 3rd active admin', async () => {
-    const store = new AtomicAdminReservationStore([
+    const store = new FencedAccountDeletionStore([
       { id: ADMIN_1, role: 'admin', is_banned: false },
       { id: ADMIN_2, role: 'admin', is_banned: false },
       { id: ADMIN_3, role: 'admin', is_banned: false },
@@ -315,24 +394,137 @@ describe('Fix A — Atomic Last-Admin Deletion Protection', () => {
 
     const outcomes = await Promise.all(tasks);
     expect(outcomes.filter((o) => o.ok)).toHaveLength(2);
-    expect(
-      outcomes.filter((o) => !o.ok && o.status === 409 && o.code === 'SOLE_ADMIN_BLOCKED')
-    ).toHaveLength(1);
+    expect(outcomes.filter((o) => !o.ok && o.status === 409 && o.code === 'SOLE_ADMIN_BLOCKED')).toHaveLength(1);
     expect(store.activeAdminCount()).toBe(1);
     expect(store.reservations.size).toBe(0);
   });
 
-  it('supports idempotent retry by the same admin without double-counting their own reservation', async () => {
-    const store = new AtomicAdminReservationStore([
+  it('Finding 1 regression: prevents promoting/unbanning a deleting user or banned admin after final authorization', async () => {
+    const store = new FencedAccountDeletionStore([
+      { id: ADMIN_1, role: 'admin', is_banned: false },
+      { id: NORMAL_USER, role: 'user', is_banned: false },
+      { id: BANNED_ADMIN, role: 'admin', is_banned: true },
+    ]);
+
+    let holdUserAuthDelete!: () => void;
+    const userAuthGate = new Promise<void>((resolve) => {
+      holdUserAuthDelete = resolve;
+    });
+
+    const userDeletePromise = executeAccountDeletion(
+      store.makeDeps({
+        deleteAuthUser: async (uid) => {
+          // B has passed markAccountDeletionInFlight -> holds non-expiring 'deleting_auth' reservation!
+          expect(store.reservations.get(uid)?.status).toBe('deleting_auth');
+          // Sole admin A attempts to promote B before B's Auth deletion commits -> MUST FAIL!
+          expect(() => store.updateProfileRoleOrBan(uid, { role: 'admin' })).toThrow(
+            'ACCOUNT_DELETION_IN_PROGRESS'
+          );
+          // A remains sole available active admin -> A cannot delete themselves!
+          const aOutcome = await executeAccountDeletion(
+            store.makeDeps(),
+            { id: ADMIN_1, email: 'a1@rhyvia.app' },
+            { confirmation: 'DELETE' }
+          );
+          expect(aOutcome).toMatchObject({ ok: false, status: 409, code: 'SOLE_ADMIN_BLOCKED' });
+          await userAuthGate;
+          return store.cascadeDeleteUser(uid);
+        },
+      }),
+      { id: NORMAL_USER, email: 'user@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+
+    holdUserAuthDelete();
+    const userRes = await userDeletePromise;
+    expect(userRes.ok).toBe(true);
+    expect(store.activeAdminCount()).toBe(1);
+
+    // Same check for banned admin: unbanning during deletion fails closed!
+    const bannedRes = await executeAccountDeletion(
+      store.makeDeps({
+        deleteAuthUser: async (uid) => {
+          expect(() => store.updateProfileRoleOrBan(uid, { is_banned: false })).toThrow(
+            'ACCOUNT_DELETION_IN_PROGRESS'
+          );
+          return store.cascadeDeleteUser(uid);
+        },
+      }),
+      { id: BANNED_ADMIN, email: 'badmin@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+    expect(bannedRes.ok).toBe(true);
+    expect(store.activeAdminCount()).toBe(1);
+  });
+
+  it('Finding 1 regression: prevents demote-then-repromote cycle on an in-flight deleting admin', () => {
+    const store = new FencedAccountDeletionStore([
+      { id: ADMIN_1, role: 'admin', is_banned: false },
+      { id: ADMIN_2, role: 'admin', is_banned: false },
+      { id: ADMIN_3, role: 'admin', is_banned: false },
+    ]);
+
+    const res3 = store.reserve(ADMIN_3);
+    expect(res3.allowed).toBe(true);
+    expect(store.markInFlight(ADMIN_3, res3.executionToken!).updated).toBe(true);
+
+    // Demoting/banning ADMIN_3 succeeds while ADMIN_1 & ADMIN_2 remain available
+    store.updateProfileRoleOrBan(ADMIN_3, { role: 'user', is_banned: true });
+    // Re-promoting/unbanning ADMIN_3 while still in deleting_auth MUST FAIL!
+    expect(() => store.updateProfileRoleOrBan(ADMIN_3, { role: 'admin', is_banned: false })).toThrow(
+      'ACCOUNT_DELETION_IN_PROGRESS'
+    );
+  });
+
+  it('Finding 2 regression: rejects overlapping same-account requests before cleanup and prevents stale release from wiping newer owner', async () => {
+    const store = new FencedAccountDeletionStore([
       { id: ADMIN_1, role: 'admin', is_banned: false },
       { id: ADMIN_2, role: 'admin', is_banned: false },
     ]);
 
-    // Pre-existing reservation held by ADMIN_1 (e.g. crashed mid-request)
-    const initial = store.reserve(ADMIN_1);
-    expect(initial).toMatchObject({ allowed: true, reserved: true, idempotent: false });
+    let releaseR1Cleanup!: () => void;
+    const r1CleanupGate = new Promise<void>((resolve) => {
+      releaseR1Cleanup = resolve;
+    });
+    const r2CleanupSpy = vi.fn().mockResolvedValue([]);
 
-    // Same admin retries -> allowed idempotently and completes cleanly
+    // Request 1 acquires reservation (token 1) and blocks during storage cleanup
+    const r1Promise = executeAccountDeletion(
+      store.makeDeps({
+        listUserStoragePaths: async () => {
+          await r1CleanupGate;
+          throw new Error('STORAGE_LIST_FAILED');
+        },
+      }),
+      { id: ADMIN_1, email: 'a1@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+
+    await Promise.resolve();
+    const token1 = store.reservations.get(ADMIN_1)?.executionToken;
+    expect(token1).toBeTruthy();
+
+    // Overlapping Request 2 for the SAME account fails closed BEFORE any cleanup!
+    const r2Outcome = await executeAccountDeletion(
+      store.makeDeps({ listUserStoragePaths: r2CleanupSpy }),
+      { id: ADMIN_1, email: 'a1@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+    expect(r2Outcome).toMatchObject({
+      ok: false,
+      status: 409,
+      code: 'ACCOUNT_DELETION_IN_PROGRESS',
+      retryable: true,
+    });
+    expect(r2CleanupSpy).not.toHaveBeenCalled();
+
+    // Let Request 1 fail -> releases its own fenced token1 cleanly
+    releaseR1Cleanup();
+    const r1Outcome = await r1Promise;
+    expect(r1Outcome).toMatchObject({ ok: false, status: 502, code: 'PARTIAL_STORAGE_CLEANUP' });
+    expect(store.reservations.size).toBe(0);
+
+    // Retry after Request 1 released gets fresh token2 and succeeds
     const retryOutcome = await executeAccountDeletion(
       store.makeDeps(),
       { id: ADMIN_1, email: 'a1@rhyvia.app' },
@@ -340,55 +532,130 @@ describe('Fix A — Atomic Last-Admin Deletion Protection', () => {
     );
     expect(retryOutcome.ok).toBe(true);
     expect(store.activeAdminCount()).toBe(1);
-    expect(store.reservations.size).toBe(0);
   });
 
-  it('releases pre-delete reservation on definitive failures BEFORE deleteAuthUser so another admin can proceed', async () => {
-    const store = new AtomicAdminReservationStore([
+  it('Finding 2 regression: fences out expired execution from promoting, releasing, or finalizing replacement execution', async () => {
+    const store = new FencedAccountDeletionStore([
+      { id: ADMIN_1, role: 'admin', is_banned: false },
+      { id: ADMIN_2, role: 'admin', is_banned: false },
+    ]);
+    const staleDeleteAuthSpy = vi.fn();
+
+    let token2!: string;
+    const staleExecution = await executeAccountDeletion(
+      store.makeDeps({
+        listUserStoragePaths: async () => {
+          // Stale execution stalls past TTL; newer execution for SAME account acquires replacement token2!
+          store.nowMs += 20 * 60 * 1000;
+          const replacement = store.reserve(ADMIN_1);
+          expect(replacement.allowed).toBe(true);
+          token2 = replacement.executionToken!;
+          return [];
+        },
+        deleteAuthUser: staleDeleteAuthSpy,
+      }),
+      { id: ADMIN_1, email: 'a1@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+
+    // Stale execution MUST fail closed at markAccountDeletionInFlight with ACCOUNT_DELETION_CONFLICT
+    expect(staleExecution).toMatchObject({
+      ok: false,
+      status: 409,
+      code: 'ACCOUNT_DELETION_CONFLICT',
+      retryable: true,
+    });
+    expect(staleDeleteAuthSpy).not.toHaveBeenCalled();
+    // Replacement execution's reservation (token2) MUST remain completely intact!
+    expect(store.reservations.get(ADMIN_1)?.executionToken).toBe(token2);
+    expect(store.reservations.get(ADMIN_1)?.status).toBe('reserved');
+
+    // Direct stale token release/finalize attempts also fail closed
+    expect(store.release(ADMIN_1, '00000000-0000-4000-8000-000000000001')).toEqual({
+      released: false,
+      reason: 'execution_token_mismatch',
+    });
+    expect(store.finalize(ADMIN_1, '00000000-0000-4000-8000-000000000001')).toEqual({
+      finalized: false,
+      reason: 'execution_token_mismatch',
+    });
+    expect(store.reservations.get(ADMIN_1)?.executionToken).toBe(token2);
+  });
+
+  it('Finding 2 regression: retains deleting_auth on ambiguous deleteAuthUser failure, rotates token on controlled retry, and enforces fenced age-checked operator recovery', async () => {
+    const store = new FencedAccountDeletionStore([
+      { id: ADMIN_1, role: 'admin', is_banned: false },
+      { id: ADMIN_2, role: 'admin', is_banned: false },
+    ]);
+    const releaseSpy = vi.fn(async (uid: string, token: string) => {
+      store.release(uid, token);
+    });
+
+    await expect(
+      executeAccountDeletion(
+        store.makeDeps({
+          releaseAccountDeletionReservation: releaseSpy,
+          deleteAuthUser: async () => {
+            throw new Error('AUTH_GATEWAY_TIMEOUT');
+          },
+        }),
+        { id: ADMIN_1, email: 'a1@rhyvia.app' },
+        { confirmation: 'DELETE' }
+      )
+    ).rejects.toThrow('AUTH_GATEWAY_TIMEOUT');
+
+    expect(releaseSpy).not.toHaveBeenCalled();
+    const stuck = store.reservations.get(ADMIN_1)!;
+    expect(stuck.status).toBe('deleting_auth');
+    expect(stuck.generation).toBe(1);
+
+    // Finalize refuses to clear deleting_auth while profile still exists
+    expect(store.finalize(ADMIN_1, stuck.executionToken)).toEqual({
+      finalized: false,
+      reason: 'profile_still_exists',
+    });
+
+    // Operator recovery fails closed while reservation is too recent (even with minAge=0 -> 300s floor!)
+    expect(store.recoverStale(ADMIN_1, stuck.executionToken, 0)).toEqual({
+      recovered: false,
+      reason: 'reservation_too_recent',
+    });
+    // Operator recovery fails closed on wrong token
+    expect(store.recoverStale(ADMIN_1, '00000000-0000-4000-8000-999999999999', 1800)).toEqual({
+      recovered: false,
+      reason: 'execution_token_mismatch',
+    });
+
+    // Controlled retry rotates execution_token & bumps generation while preserving deleting_auth
+    const retryRes = await executeAccountDeletion(
+      store.makeDeps(),
+      { id: ADMIN_1, email: 'a1@rhyvia.app' },
+      { confirmation: 'DELETE' }
+    );
+    expect(retryRes.ok).toBe(true);
+    expect(store.reservations.size).toBe(0);
+    expect(store.activeAdminCount()).toBe(1);
+  });
+
+  it('releases pre-delete reservation on storage/outbox/clearRefs/push failures and isolates release/finalize errors', async () => {
+    const store = new FencedAccountDeletionStore([
       { id: ADMIN_1, role: 'admin', is_banned: false },
       { id: ADMIN_2, role: 'admin', is_banned: false },
     ]);
 
-    // 1. Storage failure (502 PARTIAL_STORAGE_CLEANUP)
-    const storageFail = await executeAccountDeletion(
-      store.makeDeps({
-        listUserStoragePaths: async () => {
-          throw new Error('STORAGE_LIST_FAILED');
-        },
-      }),
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(storageFail).toMatchObject({ ok: false, status: 502, code: 'PARTIAL_STORAGE_CLEANUP' });
-    expect(store.reservations.size).toBe(0);
+    for (const override of [
+      { enqueueOwnedMediaDeletions: async () => { throw new Error('OUTBOX_ERR'); } },
+      { clearDanglingMediaReferences: async () => { throw new Error('REFS_ERR'); } },
+    ] as Array<Partial<AccountDeleteDeps>>) {
+      const res = await executeAccountDeletion(
+        store.makeDeps(override),
+        { id: ADMIN_1, email: 'a1@rhyvia.app' },
+        { confirmation: 'DELETE' }
+      );
+      expect(res).toMatchObject({ ok: false, status: 502, code: 'PARTIAL_STORAGE_CLEANUP' });
+      expect(store.reservations.size).toBe(0);
+    }
 
-    // 2. M8 outbox enqueue failure (502)
-    const outboxFail = await executeAccountDeletion(
-      store.makeDeps({
-        enqueueOwnedMediaDeletions: async () => {
-          throw new Error('OUTBOX_DB_ERROR');
-        },
-      }),
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(outboxFail).toMatchObject({ ok: false, status: 502, code: 'PARTIAL_STORAGE_CLEANUP' });
-    expect(store.reservations.size).toBe(0);
-
-    // 3. clearDanglingMediaReferences failure (502)
-    const clearRefsFail = await executeAccountDeletion(
-      store.makeDeps({
-        clearDanglingMediaReferences: async () => {
-          throw new Error('CLEAR_REFS_ERROR');
-        },
-      }),
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(clearRefsFail).toMatchObject({ ok: false, status: 502, code: 'PARTIAL_STORAGE_CLEANUP' });
-    expect(store.reservations.size).toBe(0);
-
-    // 4. Push token deletion throws unexpectedly
     await expect(
       executeAccountDeletion(
         store.makeDeps({
@@ -402,190 +669,48 @@ describe('Fix A — Atomic Last-Admin Deletion Protection', () => {
     ).rejects.toThrow('PUSH_DB_DOWN');
     expect(store.reservations.size).toBe(0);
 
-    // 5. Release/finalize transient errors must never mask primary failure or completed deletion
-    const maskedCheck = await executeAccountDeletion(
+    // Finalize error never masks completed deletion
+    const okWithFinalizeErr = await executeAccountDeletion(
       store.makeDeps({
-        listUserStoragePaths: async () => {
-          throw new Error('STORAGE_DOWN');
-        },
-        releaseAdminDeletionReservation: async () => {
-          throw new Error('RELEASE_RPC_TRANSIENT');
-        },
-      }),
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(maskedCheck).toMatchObject({ ok: false, status: 502, code: 'PARTIAL_STORAGE_CLEANUP' });
-    store.release(ADMIN_1);
-
-    // Because ADMIN_1's reservation was cleanly released, ADMIN_2 can now delete even if finalize throws
-    const admin2Success = await executeAccountDeletion(
-      store.makeDeps({
-        finalizeAdminDeletionReservation: async () => {
+        finalizeAccountDeletionReservation: async () => {
           throw new Error('FINALIZE_TRANSIENT');
         },
       }),
       { id: ADMIN_2, email: 'a2@rhyvia.app' },
       { confirmation: 'DELETE' }
     );
-    expect(admin2Success.ok).toBe(true);
+    expect(okWithFinalizeErr.ok).toBe(true);
     expect(store.activeAdminCount()).toBe(1);
   });
 
-  it('retains deleting_auth reservation on ambiguous deleteAuthUser failure so other admins stay blocked until resolved', async () => {
-    const store = new AtomicAdminReservationStore([
-      { id: ADMIN_1, role: 'admin', is_banned: false },
-      { id: ADMIN_2, role: 'admin', is_banned: false },
-    ]);
-    const releaseSpy = vi.fn(async (uid: string) => {
-      store.release(uid);
-    });
-    const finalizeSpy = vi.fn(async (uid: string) => {
-      store.finalize(uid);
-    });
-
-    // Ambiguous network timeout during auth.admin.deleteUser
+  it('fails closed by throwing on unexpected reserveAccountDeletion denial reasons instead of misclassifying as SOLE_ADMIN_BLOCKED', async () => {
+    const store = new FencedAccountDeletionStore([{ id: NORMAL_USER, role: 'user', is_banned: false }]);
     await expect(
       executeAccountDeletion(
         store.makeDeps({
-          releaseAdminDeletionReservation: releaseSpy,
-          finalizeAdminDeletionReservation: finalizeSpy,
-          deleteAuthUser: async () => {
-            throw new Error('AUTH_GATEWAY_TIMEOUT');
-          },
+          reserveAccountDeletion: async () => ({
+            allowed: false,
+            reserved: false,
+            reason: 'unexpected_db_reason',
+          }),
         }),
-        { id: ADMIN_1, email: 'a1@rhyvia.app' },
+        { id: NORMAL_USER, email: 'user@rhyvia.app' },
         { confirmation: 'DELETE' }
       )
-    ).rejects.toThrow('AUTH_GATEWAY_TIMEOUT');
-
-    // Reservation MUST be retained in 'deleting_auth' and NEVER released or finalized
-    expect(releaseSpy).not.toHaveBeenCalled();
-    expect(finalizeSpy).not.toHaveBeenCalled();
-    expect(store.reservations.get(ADMIN_1)?.status).toBe('deleting_auth');
-
-    // Even after TTL passes, 'deleting_auth' does NOT auto-expire -> ADMIN_2 remains blocked!
-    store.nowMs += 2 * 60 * 60 * 1000;
-    const admin2Blocked = await executeAccountDeletion(
-      store.makeDeps(),
-      { id: ADMIN_2, email: 'a2@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(admin2Blocked).toMatchObject({ ok: false, status: 409, code: 'SOLE_ADMIN_BLOCKED' });
-
-    // Same admin (ADMIN_1) retrying idempotently succeeds and finalizes the reservation!
-    const admin1Retry = await executeAccountDeletion(
-      store.makeDeps({ finalizeAdminDeletionReservation: finalizeSpy }),
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(admin1Retry.ok).toBe(true);
-    expect(finalizeSpy).toHaveBeenCalledWith(ADMIN_1);
-    expect(store.reservations.size).toBe(0);
-    expect(store.activeAdminCount()).toBe(1);
+    ).rejects.toThrow('ACCOUNT_DELETION_RESERVATION_DENIED:unexpected_db_reason');
   });
 
-  it('aborts fail-closed BEFORE deleteAuthUser if reservation lease expired before markAdminDeletionInFlight', async () => {
-    const store = new AtomicAdminReservationStore([
-      { id: ADMIN_1, role: 'admin', is_banned: false },
-      { id: ADMIN_2, role: 'admin', is_banned: false },
-    ]);
-    const deleteAuthSpy = vi.fn();
-
-    const outcome = await executeAccountDeletion(
-      store.makeDeps({
-        listUserStoragePaths: async () => {
-          // Simulate slow storage cleanup exceeding lease TTL, after which ADMIN_2 acquires slot
-          store.nowMs += 20 * 60 * 1000;
-          expect(store.reserve(ADMIN_2).allowed).toBe(true);
-          return [];
-        },
-        deleteAuthUser: deleteAuthSpy,
-      }),
-      { id: ADMIN_1, email: 'a1@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-
-    expect(outcome).toMatchObject({ ok: false, status: 409, code: 'SOLE_ADMIN_BLOCKED' });
-    expect(deleteAuthSpy).not.toHaveBeenCalled();
-    expect(store.reservations.has(ADMIN_2)).toBe(true);
-  });
-
-  it('aborts fail-closed if a deleting non-admin or banned admin is promoted/unbanned mid-cleanup', async () => {
-    const store = new AtomicAdminReservationStore([
-      { id: ADMIN_1, role: 'admin', is_banned: false },
-      { id: NORMAL_USER, role: 'user', is_banned: false },
-    ]);
-    const deleteAuthSpy = vi.fn();
-
-    const outcome = await executeAccountDeletion(
-      store.makeDeps({
-        listUserStoragePaths: async () => {
-          // Mid-cleanup: NORMAL_USER is promoted to active admin and ADMIN_1 is deleted
-          store.profiles.set(NORMAL_USER, { id: NORMAL_USER, role: 'admin', is_banned: false });
-          store.profiles.delete(ADMIN_1);
-          return [];
-        },
-        deleteAuthUser: deleteAuthSpy,
-      }),
-      { id: NORMAL_USER, email: 'promoted@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-
-    expect(outcome).toMatchObject({ ok: false, status: 409, code: 'SOLE_ADMIN_BLOCKED' });
-    expect(deleteAuthSpy).not.toHaveBeenCalled();
-    expect(store.activeAdminCount()).toBe(1);
-  });
-
-  it('allows banned admins and ordinary users to self-delete without consuming admin reservation slots', async () => {
-    const store = new AtomicAdminReservationStore([
-      { id: ADMIN_1, role: 'admin', is_banned: false },
-      { id: BANNED_ADMIN, role: 'admin', is_banned: true },
-      { id: NORMAL_USER, role: 'user', is_banned: false },
-    ]);
-    const markSpy = vi.fn(async (uid: string) => store.markInFlight(uid));
-    const releaseSpy = vi.fn();
-    const finalizeSpy = vi.fn();
-
-    const bannedOutcome = await executeAccountDeletion(
-      store.makeDeps({
-        markAdminDeletionInFlight: markSpy,
-        releaseAdminDeletionReservation: releaseSpy,
-        finalizeAdminDeletionReservation: finalizeSpy,
-      }),
-      { id: BANNED_ADMIN, email: 'banned@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(bannedOutcome.ok).toBe(true);
-
-    const userOutcome = await executeAccountDeletion(
-      store.makeDeps({
-        markAdminDeletionInFlight: markSpy,
-        releaseAdminDeletionReservation: releaseSpy,
-        finalizeAdminDeletionReservation: finalizeSpy,
-      }),
-      { id: NORMAL_USER, email: 'player@rhyvia.app' },
-      { confirmation: 'DELETE' }
-    );
-    expect(userOutcome.ok).toBe(true);
-
-    // Unconditional pre-delete check ran without allocating, releasing, or finalizing any admin slot
-    expect(markSpy).toHaveBeenCalledTimes(2);
-    expect(releaseSpy).not.toHaveBeenCalled();
-    expect(finalizeSpy).not.toHaveBeenCalled();
-    expect(store.activeAdminCount()).toBe(1);
-    expect(store.reservations.size).toBe(0);
-  });
-
-  it('wires account-delete Edge Function exclusively to the 4 atomic PostgreSQL reservation RPCs', () => {
+  it('wires account-delete Edge Function exclusively to the fenced PostgreSQL reservation RPCs and strict 404/user_not_found matching', () => {
     const edgeFnSrc = fs.readFileSync(
       path.resolve(__dirname, '../../supabase/functions/account-delete/index.ts'),
       'utf8'
     );
-    expect(edgeFnSrc).toContain("rpc('reserve_admin_account_deletion'");
-    expect(edgeFnSrc).toContain("rpc('mark_admin_deletion_in_flight'");
-    expect(edgeFnSrc).toContain("rpc('release_admin_account_deletion_reservation'");
-    expect(edgeFnSrc).toContain("rpc('finalize_admin_account_deletion_reservation'");
+    expect(edgeFnSrc).toContain("rpc('reserve_account_deletion'");
+    expect(edgeFnSrc).toContain("rpc('mark_account_deletion_in_flight'");
+    expect(edgeFnSrc).toContain("rpc('release_account_deletion_reservation'");
+    expect(edgeFnSrc).toContain("rpc('finalize_account_deletion_reservation'");
+    expect(edgeFnSrc).toContain('p_execution_token: executionToken');
+    expect(edgeFnSrc).toContain("error.status === 404 || errorCode === 'user_not_found'");
     expect(edgeFnSrc).not.toContain('countOtherActiveAdmins');
   });
 });

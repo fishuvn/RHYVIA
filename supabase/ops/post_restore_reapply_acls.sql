@@ -55,8 +55,8 @@ REVOKE ALL ON TABLE public.media_objects FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.media_objects TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.media_objects TO service_role;
 
-REVOKE ALL ON TABLE public.admin_deletion_reservations FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.admin_deletion_reservations TO service_role;
+REVOKE ALL ON TABLE public.account_deletion_reservations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.account_deletion_reservations TO service_role;
 
 -- 2. Re-apply least-privilege EXECUTE ACLs and safe `pg_temp`-final search_path
 --    on ALL RHYVIA-owned public SECURITY DEFINER functions
@@ -64,26 +64,29 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.admin_deletion_reservations
 DO $$
 DECLARE
   v_service_only CONSTANT text[] := ARRAY[
+    'acquire_admin_deletion_guard_lock',
     'claim_media_deletion_jobs',
     'claim_notification_deliveries',
     'complete_media_deletion_job',
     'complete_notification_delivery',
     'enqueue_media_deletion_on_entity_delete',
     'enqueue_notification',
-    'finalize_admin_account_deletion_reservation',
+    'finalize_account_deletion_reservation',
     'consume_rate_limit',
     'enforce_write_rate_limit',
     'guard_entity_media_attach',
+    'guard_last_active_admin_delete',
     'guard_last_active_admin_mutation',
     'guard_problem_report_media_update',
     'handle_new_user',
-    'mark_admin_deletion_in_flight',
+    'mark_account_deletion_in_flight',
     'notify_on_forum_post',
     'notify_on_problem_report_update',
     'notify_on_profile_security_change',
     'notify_on_venue_change_decision',
-    'release_admin_account_deletion_reservation',
-    'reserve_admin_account_deletion',
+    'recover_stale_account_deletion_reservation',
+    'release_account_deletion_reservation',
+    'reserve_account_deletion',
     'sync_approved_venue_photos',
     'sync_thread_reply_stats',
     'validate_venue_photo_cabinet'
@@ -216,21 +219,21 @@ BEGIN
      OR has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE')
      OR has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES')
      OR has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER')
-     OR has_table_privilege('anon', 'public.admin_deletion_reservations', 'SELECT')
-     OR has_table_privilege('anon', 'public.admin_deletion_reservations', 'INSERT')
-     OR has_table_privilege('anon', 'public.admin_deletion_reservations', 'UPDATE')
-     OR has_table_privilege('anon', 'public.admin_deletion_reservations', 'DELETE')
-     OR has_table_privilege('anon', 'public.admin_deletion_reservations', 'TRUNCATE')
-     OR has_table_privilege('anon', 'public.admin_deletion_reservations', 'REFERENCES')
-     OR has_table_privilege('anon', 'public.admin_deletion_reservations', 'TRIGGER')
-     OR has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'SELECT')
-     OR has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'INSERT')
-     OR has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'UPDATE')
-     OR has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'DELETE')
-     OR has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'TRUNCATE')
-     OR has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'REFERENCES')
-     OR has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'TRIGGER') THEN
-    RAISE EXCEPTION 'POST_RESTORE_ACL_VERIFY_FAILED: unauthorized table privileges remain on public.media_deletion_outbox, public.media_objects, or public.admin_deletion_reservations.'
+     OR has_table_privilege('anon', 'public.account_deletion_reservations', 'SELECT')
+     OR has_table_privilege('anon', 'public.account_deletion_reservations', 'INSERT')
+     OR has_table_privilege('anon', 'public.account_deletion_reservations', 'UPDATE')
+     OR has_table_privilege('anon', 'public.account_deletion_reservations', 'DELETE')
+     OR has_table_privilege('anon', 'public.account_deletion_reservations', 'TRUNCATE')
+     OR has_table_privilege('anon', 'public.account_deletion_reservations', 'REFERENCES')
+     OR has_table_privilege('anon', 'public.account_deletion_reservations', 'TRIGGER')
+     OR has_table_privilege('authenticated', 'public.account_deletion_reservations', 'SELECT')
+     OR has_table_privilege('authenticated', 'public.account_deletion_reservations', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.account_deletion_reservations', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.account_deletion_reservations', 'DELETE')
+     OR has_table_privilege('authenticated', 'public.account_deletion_reservations', 'TRUNCATE')
+     OR has_table_privilege('authenticated', 'public.account_deletion_reservations', 'REFERENCES')
+     OR has_table_privilege('authenticated', 'public.account_deletion_reservations', 'TRIGGER') THEN
+    RAISE EXCEPTION 'POST_RESTORE_ACL_VERIFY_FAILED: unauthorized table privileges remain on public.media_deletion_outbox, public.media_objects, or public.account_deletion_reservations.'
       USING ERRCODE = '55000';
   END IF;
 

@@ -253,26 +253,29 @@ try {
   //    (dynamically validated against explicit classification sets — no obsolete hardcoded count)
   // -------------------------------------------------------------------------
   const serviceOnly = new Set([
+    'acquire_admin_deletion_guard_lock',
     'claim_media_deletion_jobs',
     'claim_notification_deliveries',
     'complete_media_deletion_job',
     'complete_notification_delivery',
     'enqueue_media_deletion_on_entity_delete',
     'enqueue_notification',
-    'finalize_admin_account_deletion_reservation',
+    'finalize_account_deletion_reservation',
     'consume_rate_limit',
     'enforce_write_rate_limit',
     'guard_entity_media_attach',
+    'guard_last_active_admin_delete',
     'guard_last_active_admin_mutation',
     'guard_problem_report_media_update',
     'handle_new_user',
-    'mark_admin_deletion_in_flight',
+    'mark_account_deletion_in_flight',
     'notify_on_forum_post',
     'notify_on_problem_report_update',
     'notify_on_profile_security_change',
     'notify_on_venue_change_decision',
-    'release_admin_account_deletion_reservation',
-    'reserve_admin_account_deletion',
+    'recover_stale_account_deletion_reservation',
+    'release_account_deletion_reservation',
+    'reserve_account_deletion',
     'sync_approved_venue_photos',
     'sync_thread_reply_stats',
     'validate_venue_photo_cabinet',
@@ -385,10 +388,11 @@ try {
     `SELECT public.consume_rate_limit('${USER_A}'::uuid, 'create_reply', 60, 10);`,
     "SELECT * FROM public.claim_media_deletion_jobs(10, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']);",
     `SELECT * FROM public.complete_media_deletion_job('${USER_A}'::uuid, true, NULL);`,
-    `SELECT * FROM public.reserve_admin_account_deletion('${USER_A}'::uuid, 900);`,
-    `SELECT * FROM public.mark_admin_deletion_in_flight('${USER_A}'::uuid);`,
-    `SELECT * FROM public.release_admin_account_deletion_reservation('${USER_A}'::uuid);`,
-    `SELECT * FROM public.finalize_admin_account_deletion_reservation('${USER_A}'::uuid);`,
+    `SELECT * FROM public.reserve_account_deletion('${USER_A}'::uuid, 900);`,
+    `SELECT * FROM public.mark_account_deletion_in_flight('${USER_A}'::uuid, '${USER_A}'::uuid);`,
+    `SELECT * FROM public.release_account_deletion_reservation('${USER_A}'::uuid, '${USER_A}'::uuid);`,
+    `SELECT * FROM public.finalize_account_deletion_reservation('${USER_A}'::uuid, '${USER_A}'::uuid);`,
+    `SELECT * FROM public.recover_stale_account_deletion_reservation('${USER_A}'::uuid, '${USER_A}'::uuid, 1800);`,
   ];
 
   for (const role of ['anon', 'authenticated']) {
@@ -432,10 +436,11 @@ try {
         GRANT EXECUTE ON FUNCTION public.consume_rate_limit(uuid, text, integer, integer) TO anon, authenticated;
         GRANT EXECUTE ON FUNCTION public.claim_media_deletion_jobs(integer, integer, text, text[]) TO anon, authenticated;
         GRANT EXECUTE ON FUNCTION public.complete_media_deletion_job(uuid, boolean, text) TO anon, authenticated;
-        GRANT EXECUTE ON FUNCTION public.reserve_admin_account_deletion(uuid, integer) TO anon, authenticated;
-        GRANT EXECUTE ON FUNCTION public.mark_admin_deletion_in_flight(uuid) TO anon, authenticated;
-        GRANT EXECUTE ON FUNCTION public.release_admin_account_deletion_reservation(uuid) TO anon, authenticated;
-        GRANT EXECUTE ON FUNCTION public.finalize_admin_account_deletion_reservation(uuid) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.reserve_account_deletion(uuid, integer) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.mark_account_deletion_in_flight(uuid, uuid) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.release_account_deletion_reservation(uuid, uuid) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.finalize_account_deletion_reservation(uuid, uuid) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.recover_stale_account_deletion_reservation(uuid, uuid, integer) TO anon, authenticated;
         SET LOCAL ROLE ${role};
         SET LOCAL request.jwt.claim.sub = '${USER_A}';
         ${stmt}
@@ -446,7 +451,7 @@ try {
       assert.match(err, /FORBIDDEN/i, `Internal guard must reject ${role} with FORBIDDEN for: ${stmt}`);
     }
   }
-  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 10 service-only RPCs.');
+  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 11 service-only RPCs.');
 
   // -------------------------------------------------------------------------
   // 4. Positive tests: anon reads, authenticated triggers/RPCs, mod/admin, service_role
@@ -979,42 +984,115 @@ try {
   console.log('[pg-security] PASS: Gate E2.3.1 / E2.3.5 fail-closed outbox claiming, completion guards, invalid-scope rejections & paused rollback verified.');
 
   // -------------------------------------------------------------------------
-  // 4d-2. Fix A: Real PostgreSQL Atomic Admin Deletion Concurrency & Lifecycle
+  // 4d-2. Fix A + PR #17 Remediation: Real PostgreSQL Fenced Account Deletion,
+  //       Promotion/Unban Guard, Direct-Delete Guard, Deadlock & Concurrency Tests
   // -------------------------------------------------------------------------
-  console.log('[pg-security] Testing Fix A atomic admin deletion concurrency & lifecycle against real Postgres...');
+  console.log('[pg-security] Testing Fix A fenced account deletion concurrency, promotion/delete guards & recovery against real Postgres...');
 
-  // Verify anon & authenticated have ZERO table access on admin_deletion_reservations
+  // Verify anon & authenticated have ZERO table access on account_deletion_reservations
   for (const role of ['anon', 'authenticated']) {
     const tblErr = psql(
-      `BEGIN; SET LOCAL ROLE ${role}; ${role === 'authenticated' ? `SET LOCAL request.jwt.claim.sub = '${ADMIN_U}';` : ''} SELECT count(*) FROM public.admin_deletion_reservations; ROLLBACK;`,
+      `BEGIN; SET LOCAL ROLE ${role}; ${role === 'authenticated' ? `SET LOCAL request.jwt.claim.sub = '${ADMIN_U}';` : ''} SELECT count(*) FROM public.account_deletion_reservations; ROLLBACK;`,
       { expectFail: true }
     );
-    assert.match(tblErr, /permission denied/i, `${role} must be denied SELECT on public.admin_deletion_reservations`);
+    assert.match(tblErr, /permission denied/i, `${role} must be denied SELECT on public.account_deletion_reservations`);
   }
 
   // 1) Sole active admin (ADMIN_U; BANNED_ADMIN is banned) -> blocked fail-closed
   const soloRes = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${ADMIN_U}'::uuid) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${ADMIN_U}'::uuid) t; COMMIT;`)
   );
   assert.equal(soloRes.allowed, false, 'Solo active admin must be blocked');
   assert.equal(soloRes.reason, 'sole_admin_blocked');
 
-  // 2) Banned admin and normal user bypass reservation cleanly
-  const bannedAdminRes = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${BANNED_ADMIN}'::uuid) t; COMMIT;`)
+  // Direct DELETE FROM auth.users / public.profiles of sole active admin MUST ALSO FAIL at DB layer!
+  const directDeleteSoleErr = psql(
+    `BEGIN; DELETE FROM auth.users WHERE id = '${ADMIN_U}'; ROLLBACK;`,
+    { expectFail: true }
   );
-  assert.equal(bannedAdminRes.allowed, true);
-  assert.equal(bannedAdminRes.reserved, false);
-  assert.equal(bannedAdminRes.reason, 'not_active_admin');
+  assert.match(directDeleteSoleErr, /SOLE_ADMIN_BLOCKED/i, 'Direct DELETE FROM auth.users of sole active admin must be blocked by BEFORE DELETE trigger');
 
+  // 2) Finding 1 REAL PG REGRESSION:
+  //    Ordinary user & banned admin BOTH receive fenced reservations; promoting or unbanning
+  //    them after reserve/mark_in_flight MUST fail with ACCOUNT_DELETION_IN_PROGRESS!
   const normalUserRes = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${USER_A}'::uuid) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${USER_B}'::uuid, 900) t; COMMIT;`)
   );
   assert.equal(normalUserRes.allowed, true);
-  assert.equal(normalUserRes.reserved, false);
+  assert.equal(normalUserRes.reserved, true);
+  assert.ok(normalUserRes.execution_token, 'Ordinary user deletion must receive an execution_token');
 
-  // 3) True concurrent PostgreSQL race with 2 active admins (ADMIN_U + ADMIN_2):
-  //    Two parallel psql sessions acquire pg_advisory_xact_lock simultaneously!
+  const normalUserInFlight = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_account_deletion_in_flight('${USER_B}'::uuid, '${normalUserRes.execution_token}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(normalUserInFlight.updated, true);
+  assert.equal(normalUserInFlight.reservation_status, 'deleting_auth');
+
+  // Promoting in-flight deleting ordinary user USER_B to active admin MUST fail closed!
+  const promoteDeletingUserErr = psql(
+    `BEGIN; UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${USER_B}'; ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(promoteDeletingUserErr, /ACCOUNT_DELETION_IN_PROGRESS/i, 'Promoting deleting user to active admin must fail with ACCOUNT_DELETION_IN_PROGRESS');
+
+  // Trigger ordering check: unprivileged self-promotion of reserved USER_B must hit
+  // FORBIDDEN_PROFILE_PRIVILEGE_CHANGE (trg_profiles_guard_update) BEFORE ACCOUNT_DELETION_IN_PROGRESS!
+  const selfPromoteReservedErr = psql(
+    `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; UPDATE public.profiles SET role = 'admin' WHERE id = '${USER_B}'; ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(selfPromoteReservedErr, /FORBIDDEN_PROFILE_PRIVILEGE_CHANGE/i, 'Unprivileged self-promotion of reserved user must fail with FORBIDDEN_PROFILE_PRIVILEGE_CHANGE first');
+
+  // Snapshot-freezing isolation levels (REPEATABLE READ & SERIALIZABLE) MUST be rejected
+  // fail-closed on RPCs and profile triggers (PG READ COMMITTED acquires no SIREAD locks)!
+  for (const iso of ['REPEATABLE READ', 'SERIALIZABLE']) {
+    const isoRpcErr = psql(
+      `BEGIN ISOLATION LEVEL ${iso}; SET LOCAL ROLE service_role; SELECT * FROM public.reserve_account_deletion('${USER_B}'::uuid, 900); ROLLBACK;`,
+      { expectFail: true }
+    );
+    assert.match(isoRpcErr, /UNSUPPORTED_ISOLATION_LEVEL/i, `${iso} must fail closed in reserve_account_deletion`);
+
+    const isoUpdErr = psql(
+      `BEGIN ISOLATION LEVEL ${iso}; UPDATE public.profiles SET display_name = 'Iso Test' WHERE id = '${USER_B}'; ROLLBACK;`,
+      { expectFail: true }
+    );
+    assert.match(isoUpdErr, /UNSUPPORTED_ISOLATION_LEVEL/i, `${iso} must fail closed in profile UPDATE trigger`);
+
+    const isoDelErr = psql(
+      `BEGIN ISOLATION LEVEL ${iso}; DELETE FROM public.profiles WHERE id = '${USER_B}'; ROLLBACK;`,
+      { expectFail: true }
+    );
+    assert.match(isoDelErr, /UNSUPPORTED_ISOLATION_LEVEL/i, `${iso} must fail closed in profile DELETE trigger`);
+  }
+
+  // finalize_account_deletion_reservation MUST refuse to clear deleting_auth while profile still exists!
+  const userBFinalizeBlocked = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.finalize_account_deletion_reservation('${USER_B}'::uuid, '${normalUserRes.execution_token}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(userBFinalizeBlocked.finalized, false, 'finalize must refuse to clear deleting_auth while profile still exists');
+  assert.equal(userBFinalizeBlocked.reason, 'profile_still_exists');
+
+  // Clean up USER_B deleting_auth reservation via age-checked fenced operator recovery
+  psql(`UPDATE public.account_deletion_reservations SET updated_at = now() - interval '1 hour' WHERE user_id = '${USER_B}';`);
+  const userBRecovered = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.recover_stale_account_deletion_reservation('${USER_B}'::uuid, '${normalUserRes.execution_token}'::uuid, 1800) t; COMMIT;`)
+  );
+  assert.equal(userBRecovered.recovered, true);
+
+  // Same check for BANNED_ADMIN: unbanning during active deletion MUST fail closed!
+  const bannedAdminRes = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${BANNED_ADMIN}'::uuid, 900) t; COMMIT;`)
+  );
+  assert.equal(bannedAdminRes.allowed, true);
+  assert.equal(bannedAdminRes.reserved, true);
+  const unbanDeletingAdminErr = psql(
+    `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${ADMIN_U}'; SELECT public.set_user_ban('${BANNED_ADMIN}'::uuid, false, false); ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(unbanDeletingAdminErr, /ACCOUNT_DELETION_IN_PROGRESS/i, 'Unbanning deleting banned admin must fail with ACCOUNT_DELETION_IN_PROGRESS');
+  psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.release_account_deletion_reservation('${BANNED_ADMIN}'::uuid, '${bannedAdminRes.execution_token}'::uuid); COMMIT;`);
+
+  // 3) True concurrent PostgreSQL race with 2 active admins (ADMIN_U + ADMIN_2)
   const ADMIN_2 = '44444444-4444-4444-8444-444444444402';
   const ADMIN_3 = '44444444-4444-4444-8444-444444444403';
   psql(`
@@ -1027,148 +1105,289 @@ try {
     psqlAsync(`
       BEGIN;
       SET LOCAL ROLE service_role;
-      SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${ADMIN_U}'::uuid, 900) t;
-      SELECT pg_sleep(0.35);
+      SELECT row_to_json(t) FROM public.reserve_account_deletion('${ADMIN_U}'::uuid, 900) t;
+      SELECT pg_sleep(0.3);
       COMMIT;
     `),
     psqlAsync(`
       BEGIN;
       SET LOCAL ROLE service_role;
-      SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${ADMIN_2}'::uuid, 900) t;
+      SELECT row_to_json(t) FROM public.reserve_account_deletion('${ADMIN_2}'::uuid, 900) t;
       COMMIT;
     `),
   ]);
-  const race2Results = [
-    JSON.parse(race2A.split('\n')[0]),
-    JSON.parse(race2B.split('\n')[0]),
-  ];
-  assert.equal(
-    race2Results.filter((r) => r.allowed === true).length,
-    1,
-    `Expected strictly 1 allowed in 2-admin concurrent PG race, got ${JSON.stringify(race2Results)}`
-  );
-  assert.equal(
-    race2Results.filter((r) => r.allowed === false && r.reason === 'sole_admin_blocked').length,
-    1,
-    `Expected strictly 1 sole_admin_blocked in 2-admin concurrent PG race, got ${JSON.stringify(race2Results)}`
-  );
-  const winner2 = race2Results[0].allowed ? ADMIN_U : ADMIN_2;
-  const loser2 = winner2 === ADMIN_U ? ADMIN_2 : ADMIN_U;
+  const race2Results = [JSON.parse(race2A.split('\n')[0]), JSON.parse(race2B.split('\n')[0])];
+  assert.equal(race2Results.filter((r) => r.allowed === true).length, 1, `Expected strictly 1 allowed in 2-admin race, got ${JSON.stringify(race2Results)}`);
+  assert.equal(race2Results.filter((r) => r.allowed === false && r.reason === 'sole_admin_blocked').length, 1);
+  const winner2Obj = race2Results[0].allowed ? { id: ADMIN_U, token: race2Results[0].execution_token } : { id: ADMIN_2, token: race2Results[1].execution_token };
+  const loser2 = winner2Obj.id === ADMIN_U ? ADMIN_2 : ADMIN_U;
 
-  // 4) Idempotent retry by the SAME winning admin succeeds without double-counting
-  const idempSame = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${winner2}'::uuid, 900) t; COMMIT;`)
+  // 4) Finding 2 REAL PG REGRESSION: Overlapping same-account request MUST fail closed with deletion_already_in_progress
+  const overlapSame = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${winner2Obj.id}'::uuid, 900) t; COMMIT;`)
   );
-  assert.equal(idempSame.allowed, true);
-  assert.equal(idempSame.reserved, true);
-  assert.equal(idempSame.idempotent, true);
+  assert.equal(overlapSame.allowed, false);
+  assert.equal(overlapSame.reason, 'deletion_already_in_progress');
 
-  // 5) Definitive pre-delete failure releases 'reserved' slot -> other admin can now reserve
+  // Wrong execution_token MUST be fenced out on release, mark_in_flight, and finalize!
+  const fakeToken = '99999999-9999-4999-8999-999999999999';
+  const fencedRelease = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.release_account_deletion_reservation('${winner2Obj.id}'::uuid, '${fakeToken}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(fencedRelease.released, false);
+  assert.equal(fencedRelease.reason, 'execution_token_mismatch');
+
+  const fencedMark = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_account_deletion_in_flight('${winner2Obj.id}'::uuid, '${fakeToken}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(fencedMark.updated, false);
+  assert.equal(fencedMark.reason, 'execution_token_mismatch');
+
+  const fencedFinalize = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.finalize_account_deletion_reservation('${winner2Obj.id}'::uuid, '${fakeToken}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(fencedFinalize.finalized, false);
+  assert.equal(fencedFinalize.reason, 'execution_token_mismatch');
+
+  // Matching execution_token releases 'reserved' slot -> other admin can now reserve
   const releasedPre = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.release_admin_account_deletion_reservation('${winner2}'::uuid) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.release_account_deletion_reservation('${winner2Obj.id}'::uuid, '${winner2Obj.token}'::uuid) t; COMMIT;`)
   );
   assert.equal(releasedPre.released, true);
   assert.equal(releasedPre.reason, 'released');
 
   const otherAfterRelease = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${loser2}'::uuid, 900) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${loser2}'::uuid, 900) t; COMMIT;`)
   );
   assert.equal(otherAfterRelease.allowed, true);
   assert.equal(otherAfterRelease.reserved, true);
 
-  // 6) In-flight transition ('deleting_auth') is RETAINED on release() and NEVER auto-expired
+  // 5) In-flight transition ('deleting_auth') is RETAINED on release(), NEVER auto-expired,
+  //    rotates token on controlled retry, and blocks concurrent ban/demotion/direct-delete of winner2
   const inFlightRes = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_admin_deletion_in_flight('${loser2}'::uuid) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_account_deletion_in_flight('${loser2}'::uuid, '${otherAfterRelease.execution_token}'::uuid) t; COMMIT;`)
   );
   assert.equal(inFlightRes.updated, true);
   assert.equal(inFlightRes.reservation_status, 'deleting_auth');
 
   const releaseBlocked = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.release_admin_account_deletion_reservation('${loser2}'::uuid) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.release_account_deletion_reservation('${loser2}'::uuid, '${otherAfterRelease.execution_token}'::uuid) t; COMMIT;`)
   );
   assert.equal(releaseBlocked.released, false);
   assert.equal(releaseBlocked.reason, 'in_flight_retained');
 
-  // Force expires_at into the past and confirm 'deleting_auth' is NOT expired and still blocks winner2!
-  psql(`UPDATE public.admin_deletion_reservations SET expires_at = now() - interval '1 hour' WHERE user_id = '${loser2}';`);
+  // Force expires_at into past -> 'deleting_auth' is NOT expired and still blocks winner2!
+  psql(`UPDATE public.account_deletion_reservations SET expires_at = now() - interval '1 hour' WHERE user_id = '${loser2}';`);
   const stillBlockedByInFlight = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${winner2}'::uuid, 900) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${winner2Obj.id}'::uuid, 900) t; COMMIT;`)
   );
   assert.equal(stillBlockedByInFlight.allowed, false);
   assert.equal(stillBlockedByInFlight.reason, 'sole_admin_blocked');
 
-  // 6b) Concurrent admin ban/demotion MUST be blocked while another admin holds an in-flight deletion reservation!
+  // Concurrent ban, demotion, AND direct DELETE of last unreserved admin winner2 MUST fail with SOLE_ADMIN_BLOCKED!
   const banWhileDeletingErr = psql(
     `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${loser2}';
-     SELECT public.set_user_ban('${winner2}'::uuid, true, false);
+     SELECT public.set_user_ban('${winner2Obj.id}'::uuid, true, false);
      ROLLBACK;`,
     { expectFail: true }
   );
-  assert.match(banWhileDeletingErr, /SOLE_ADMIN_BLOCKED/i, 'Banning the last unreserved active admin while another admin is deleting must fail with SOLE_ADMIN_BLOCKED');
+  assert.match(banWhileDeletingErr, /SOLE_ADMIN_BLOCKED/i);
 
   const demoteWhileDeletingErr = psql(
-    `BEGIN; SET LOCAL ROLE service_role;
-     UPDATE public.profiles SET role = 'user' WHERE id = '${winner2}';
-     ROLLBACK;`,
+    `BEGIN; SET LOCAL ROLE service_role; UPDATE public.profiles SET role = 'user' WHERE id = '${winner2Obj.id}'; ROLLBACK;`,
     { expectFail: true }
   );
-  assert.match(demoteWhileDeletingErr, /SOLE_ADMIN_BLOCKED/i, 'Demoting the last unreserved active admin while another admin is deleting must fail with SOLE_ADMIN_BLOCKED');
+  assert.match(demoteWhileDeletingErr, /SOLE_ADMIN_BLOCKED/i);
 
-  // Clean up loser2 via finalize_admin_account_deletion_reservation
-  const finalized = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT json_build_object('finalized', finalized) FROM public.finalize_admin_account_deletion_reservation('${loser2}'::uuid); COMMIT;`)
+  const directDeleteWhileOtherDeletingErr = psql(
+    `BEGIN; DELETE FROM auth.users WHERE id = '${winner2Obj.id}'; ROLLBACK;`,
+    { expectFail: true }
   );
-  assert.equal(finalized.finalized, true);
+  assert.match(directDeleteWhileOtherDeletingErr, /SOLE_ADMIN_BLOCKED/i);
 
-  // 6c) Stale 'reserved' lease DOES auto-expire, causing mark_admin_deletion_in_flight to fail closed
+  // Controlled retry of deleting_auth rotates execution_token & bumps generation (1 -> 2), fencing old token!
+  const rotatedRetry = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${loser2}'::uuid, 900) t; COMMIT;`)
+  );
+  assert.equal(rotatedRetry.allowed, true);
+  assert.equal(rotatedRetry.idempotent, true);
+  assert.equal(rotatedRetry.reservation_status, 'deleting_auth');
+  assert.equal(Number(rotatedRetry.generation), 2);
+  assert.notEqual(rotatedRetry.execution_token, otherAfterRelease.execution_token);
+
+  // Fenced operator recovery rejects recent deleting_auth (even with p_min_age_seconds=0 -> 300s floor!) and wrong token
+  const recTooRecent = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.recover_stale_account_deletion_reservation('${loser2}'::uuid, '${rotatedRetry.execution_token}'::uuid, 0) t; COMMIT;`)
+  );
+  assert.equal(recTooRecent.recovered, false);
+  assert.equal(recTooRecent.reason, 'reservation_too_recent');
+
+  const recWrongToken = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.recover_stale_account_deletion_reservation('${loser2}'::uuid, '${otherAfterRelease.execution_token}'::uuid, 300) t; COMMIT;`)
+  );
+  assert.equal(recWrongToken.recovered, false);
+  assert.equal(recWrongToken.reason, 'execution_token_mismatch');
+
+  // Backdate updated_at by 1 hour -> fenced operator recovery succeeds ONLY with exact rotated token!
+  psql(`UPDATE public.account_deletion_reservations SET updated_at = now() - interval '1 hour' WHERE user_id = '${loser2}';`);
+  const recOk = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.recover_stale_account_deletion_reservation('${loser2}'::uuid, '${rotatedRetry.execution_token}'::uuid, 1800) t; COMMIT;`)
+  );
+  assert.equal(recOk.recovered, true);
+  assert.equal(recOk.reason, 'recovered');
+
+  // 6) Stale 'reserved' lease DOES auto-expire, and stale token is fenced out when replacement acquires slot
   const staleReserve = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${winner2}'::uuid, 60) t; COMMIT;`)
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${winner2Obj.id}'::uuid, 60) t; COMMIT;`)
   );
   assert.equal(staleReserve.allowed, true);
-  psql(`UPDATE public.admin_deletion_reservations SET expires_at = now() - interval '5 minutes' WHERE user_id = '${winner2}';`);
-  const lostLeaseInFlight = JSON.parse(
-    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_admin_deletion_in_flight('${winner2}'::uuid) t; COMMIT;`)
+  psql(`UPDATE public.account_deletion_reservations SET expires_at = now() - interval '5 minutes' WHERE user_id = '${winner2Obj.id}';`);
+  const replacementReserve = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${winner2Obj.id}'::uuid, 900) t; COMMIT;`)
   );
-  assert.equal(lostLeaseInFlight.updated, false);
-  assert.equal(lostLeaseInFlight.reason, 'reservation_missing_or_expired');
+  assert.equal(replacementReserve.allowed, true);
+  assert.notEqual(replacementReserve.execution_token, staleReserve.execution_token);
 
-  // 7) 3 active admins concurrent PG race -> strictly 2 allowed, 1 blocked
+  const staleMarkFenced = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_account_deletion_in_flight('${winner2Obj.id}'::uuid, '${staleReserve.execution_token}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(staleMarkFenced.updated, false);
+  assert.equal(staleMarkFenced.reason, 'execution_token_mismatch');
+  psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.release_account_deletion_reservation('${winner2Obj.id}'::uuid, '${replacementReserve.execution_token}'::uuid); COMMIT;`);
+
+  // 7) 3 active admins concurrent PG race -> strictly 2 allowed, 1 blocked;
+  //    also verify demote-then-repromote of an in-flight admin is blocked, and zero deadlocks
+  //    under parallel DELETE FROM auth.users vs reserve_account_deletion!
   psql(`
     INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
       ('${ADMIN_3}', 'admin3@test.local', '{"display_name":"Admin 3"}');
     UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${ADMIN_3}';
   `);
+
+  // Demote-then-repromote test on in-flight ADMIN_3 while ADMIN_U & ADMIN_2 remain active
+  const resA3 = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${ADMIN_3}'::uuid, 900) t; COMMIT;`)
+  );
+  psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.mark_account_deletion_in_flight('${ADMIN_3}'::uuid, '${resA3.execution_token}'::uuid); COMMIT;`);
+  psql(`BEGIN; UPDATE public.profiles SET role = 'user', is_banned = true WHERE id = '${ADMIN_3}'; COMMIT;`);
+  const repromoteA3Err = psql(
+    `BEGIN; UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${ADMIN_3}'; ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(repromoteA3Err, /ACCOUNT_DELETION_IN_PROGRESS/i, 'Re-promoting demoted in-flight admin must fail with ACCOUNT_DELETION_IN_PROGRESS');
+  // Recover ADMIN_3 deleting_auth via age-checked fenced recovery (profile still exists, so finalize refuses)
+  psql(`UPDATE public.account_deletion_reservations SET updated_at = now() - interval '1 hour' WHERE user_id = '${ADMIN_3}';`);
+  const recA3 = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.recover_stale_account_deletion_reservation('${ADMIN_3}'::uuid, '${resA3.execution_token}'::uuid, 1800) t; COMMIT;`)
+  );
+  assert.equal(recA3.recovered, true);
+  psql(`UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${ADMIN_3}';`);
+
+  // Concurrent 3-admin race
   const race3Raw = await Promise.all(
     [ADMIN_U, ADMIN_2, ADMIN_3].map((uid, idx) =>
       psqlAsync(`
         BEGIN;
         SET LOCAL ROLE service_role;
-        SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${uid}'::uuid, 900) t;
+        SELECT row_to_json(t) FROM public.reserve_account_deletion('${uid}'::uuid, 900) t;
         ${idx === 0 ? 'SELECT pg_sleep(0.25);' : ''}
         COMMIT;
       `)
     )
   );
-  const race3Results = race3Raw.map((out) => JSON.parse(out.split('\n')[0]));
+  const race3Ids = [ADMIN_U, ADMIN_2, ADMIN_3];
+  const race3Results = race3Raw.map((out, i) => ({ id: race3Ids[i], ...JSON.parse(out.split('\n')[0]) }));
   assert.equal(race3Results.filter((r) => r.allowed === true).length, 2, `Expected 2 allowed in 3-admin race, got ${JSON.stringify(race3Results)}`);
   assert.equal(race3Results.filter((r) => r.allowed === false && r.reason === 'sole_admin_blocked').length, 1);
 
-  // Deleting ADMIN_2 and ADMIN_3 cascades their reservations automatically via profiles ON DELETE CASCADE
-  psql(`DELETE FROM auth.users WHERE id IN ('${ADMIN_2}', '${ADMIN_3}');`);
-  const remainingReservations = psql(`SELECT count(*) FROM public.admin_deletion_reservations WHERE user_id IN ('${ADMIN_2}', '${ADMIN_3}');`);
-  assert.equal(Number(remainingReservations), 0, 'Deleting auth.users must cascade-remove admin_deletion_reservations');
-  psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.finalize_admin_account_deletion_reservation('${ADMIN_U}'::uuid); COMMIT;`);
+  // Release all reservations from race3 so ADMIN_U, ADMIN_2, ADMIN_3 start clean for deadlock regression tests!
+  for (const r of race3Results) {
+    if (r.allowed) {
+      psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.release_account_deletion_reservation('${r.id}'::uuid, '${r.execution_token}'::uuid); COMMIT;`);
+    }
+  }
+
+  // Deadlock Regression 1 (Counterexample 1): Single-row set_user_ban(USER_B, true) by ADMIN_2
+  // (which fires AFTER UPDATE trg_profiles_security_notify -> INSERT notifications(actor_id=ADMIN_2)
+  // acquiring FOR KEY SHARE on profiles(ADMIN_2)) racing concurrently with DELETE FROM auth.users(ADMIN_2)!
+  // Statement-level BEFORE UPDATE/DELETE acquire_admin_deletion_guard_lock serializes AdvLock FIRST -> ZERO 40P01!
+  const [banActorRace, delActorRace] = await Promise.allSettled([
+    psqlAsync(`
+      BEGIN;
+      SET LOCAL ROLE authenticated;
+      SET LOCAL request.jwt.claim.sub = '${ADMIN_2}';
+      SELECT public.set_user_ban('${USER_B}'::uuid, true, false);
+      COMMIT;
+    `),
+    psqlAsync(`
+      BEGIN;
+      DELETE FROM auth.users WHERE id = '${ADMIN_2}';
+      COMMIT;
+    `),
+  ]);
+  for (const res of [banActorRace, delActorRace]) {
+    if (res.status === 'rejected') {
+      assert.doesNotMatch(String(res.reason?.message || res.reason), /40P01|deadlock detected/i, 'Counterexample 1 race MUST NEVER deadlock');
+    }
+  }
+  assert.equal(delActorRace.status, 'fulfilled', 'DELETE FROM auth.users(ADMIN_2) must complete cleanly without deadlock');
+  // Unban USER_B if set_user_ban won the race
+  psql(`UPDATE public.profiles SET is_banned = false WHERE id = '${USER_B}';`);
+
+  // Deadlock Regression 2 (Counterexamples 2 & 3): Multi-row DELETE FROM auth.users(TEMP_USER, ADMIN_3)
+  // racing concurrently with reserve_account_deletion(ADMIN_3) -> ZERO 40P01!
+  const TEMP_USER = '44444444-4444-4444-8444-444444444409';
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data)
+    VALUES ('${TEMP_USER}', 'temp@test.local', '{"display_name":"Temp User"}');
+  `);
+  const [multiDelOutcome, resRaceOutcome] = await Promise.all([
+    psqlAsync(`BEGIN; DELETE FROM auth.users WHERE id IN ('${TEMP_USER}', '${ADMIN_3}'); COMMIT;`),
+    psqlAsync(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${ADMIN_3}'::uuid, 900) t; COMMIT;`),
+  ]);
+  assert.ok(multiDelOutcome !== undefined && resRaceOutcome.length > 0, 'Multi-row DELETE and reserve must complete without PostgreSQL deadlock');
+
+  // Deadlock Regression 3 (Counterexample B): Hard DELETE FROM public.media_objects(AVATAR_MEDIA)
+  // (which cascades ON DELETE SET NULL -> UPDATE profiles.avatar_media_id) racing concurrently with
+  // UPDATE public.profiles SET avatar_media_id = AVATAR_MEDIA -> BEFORE DELETE statement trigger
+  // on media_objects serializes AdvLock FIRST -> ZERO 40P01!
+  const AVATAR_RACE_MEDIA = '99999999-9999-4999-8999-999999999908';
+  psql(`
+    INSERT INTO public.media_objects (
+      id, owner_id, provider, bucket, object_key, purpose, visibility,
+      mime_type, expected_byte_size, byte_size, width, height, orientation,
+      sha256_checksum, exif_stripped, status, deletion_status, upload_expires_at, finalized_at
+    ) VALUES (
+      '${AVATAR_RACE_MEDIA}', '${USER_B}', 'cloudflare_r2', 'rhyvia-media-staging',
+      'm/av/2026/12/${AVATAR_RACE_MEDIA}/src.webp', 'avatar', 'public',
+      'image/webp', 512, 512, 256, 256, 1,
+      repeat('d', 64), true, 'ready', 'active', now() + interval '1 hour', now()
+    );
+  `);
+  const [mediaDelRace, avatarAttachRace] = await Promise.allSettled([
+    psqlAsync(`BEGIN; DELETE FROM public.media_objects WHERE id = '${AVATAR_RACE_MEDIA}'; SELECT pg_sleep(0.15); COMMIT;`),
+    psqlAsync(`BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; UPDATE public.profiles SET avatar_media_id = '${AVATAR_RACE_MEDIA}' WHERE id = '${USER_B}'; COMMIT;`),
+  ]);
+  for (const res of [mediaDelRace, avatarAttachRace]) {
+    if (res.status === 'rejected') {
+      assert.doesNotMatch(String(res.reason?.message || res.reason), /40P01|deadlock detected/i, 'Counterexample B media_objects DELETE vs profiles UPDATE race MUST NEVER deadlock');
+    }
+  }
+  assert.equal(mediaDelRace.status, 'fulfilled', 'DELETE FROM public.media_objects must complete cleanly without deadlock');
+
+  const remainingReservations = psql(`SELECT count(*) FROM public.account_deletion_reservations WHERE user_id IN ('${ADMIN_2}', '${ADMIN_3}', '${TEMP_USER}');`);
+  assert.equal(Number(remainingReservations), 0, 'Deleting auth.users must cascade-remove account_deletion_reservations');
 
   // 8) Paired down-migration (idempotent on double-run) + forward re-apply test for 202612080001
   const down20261208 = fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261208_gate_e_atomic_admin_delete_reservation_down.sql'), 'utf8');
   psql(down20261208);
   psql(down20261208); // second execution must also succeed idempotently
-  const tableAfterDown = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'admin_deletion_reservations';`);
-  assert.equal(Number(tableAfterDown), 0, 'Paired 20261208 down-migration must drop admin_deletion_reservations');
+  const tableAfterDown = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'account_deletion_reservations';`);
+  assert.equal(Number(tableAfterDown), 0, 'Paired 20261208 down-migration must drop account_deletion_reservations');
   psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql'), 'utf8'));
-  const tableAfterReapply = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'admin_deletion_reservations' AND rowsecurity = true;`);
-  assert.equal(Number(tableAfterReapply), 1, 'Forward re-apply of 202612080001 must restore admin_deletion_reservations with RLS enabled');
-  console.log('[pg-security] PASS: Fix A real PostgreSQL concurrency, ban/demotion guard, stale-lease expiry, reservation lifecycle, ON DELETE CASCADE, and idempotent rollback verified.');
+  const tableAfterReapply = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'account_deletion_reservations' AND rowsecurity = true;`);
+  assert.equal(Number(tableAfterReapply), 1, 'Forward re-apply of 202612080001 must restore account_deletion_reservations with RLS enabled');
+  console.log('[pg-security] PASS: Fix A real PostgreSQL concurrency, promotion/unban guard, direct-delete guard, execution-token fencing, deadlock freedom, recovery floor, ON DELETE CASCADE, and idempotent rollback verified.');
 
   // -------------------------------------------------------------------------
   // 4e. Gate E2.3.5 NEW-H2 + Gate E2.4.2 M0-DR-B1 & M0-SEC-L1:
@@ -1294,10 +1513,10 @@ try {
         'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
         'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
         'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER'),
-        'anon_adr_sel', has_table_privilege('anon', 'public.admin_deletion_reservations', 'SELECT'),
-        'anon_adr_ins', has_table_privilege('anon', 'public.admin_deletion_reservations', 'INSERT'),
-        'auth_adr_sel', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'SELECT'),
-        'auth_adr_ins', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'INSERT')
+        'anon_adr_sel', has_table_privilege('anon', 'public.account_deletion_reservations', 'SELECT'),
+        'anon_adr_ins', has_table_privilege('anon', 'public.account_deletion_reservations', 'INSERT'),
+        'auth_adr_sel', has_table_privilege('authenticated', 'public.account_deletion_reservations', 'SELECT'),
+        'auth_adr_ins', has_table_privilege('authenticated', 'public.account_deletion_reservations', 'INSERT')
       );
       `,
       { db: 'source_sb' }
@@ -1511,10 +1730,10 @@ try {
         'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
         'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
         'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER'),
-        'anon_adr_sel', has_table_privilege('anon', 'public.admin_deletion_reservations', 'SELECT'),
-        'anon_adr_ins', has_table_privilege('anon', 'public.admin_deletion_reservations', 'INSERT'),
-        'auth_adr_sel', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'SELECT'),
-        'auth_adr_ins', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'INSERT')
+        'anon_adr_sel', has_table_privilege('anon', 'public.account_deletion_reservations', 'SELECT'),
+        'anon_adr_ins', has_table_privilege('anon', 'public.account_deletion_reservations', 'INSERT'),
+        'auth_adr_sel', has_table_privilege('authenticated', 'public.account_deletion_reservations', 'SELECT'),
+        'auth_adr_ins', has_table_privilege('authenticated', 'public.account_deletion_reservations', 'INSERT')
       );
       `,
       { db: 'restore_verify' }

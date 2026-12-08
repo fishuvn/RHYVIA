@@ -227,25 +227,31 @@ export interface StorageRemovalResult {
   failedPaths: string[];
 }
 
-export interface AdminDeletionReservationResult {
+export interface AccountDeletionReservationResult {
   allowed: boolean;
   reserved: boolean;
   idempotent?: boolean;
+  executionToken?: string | null;
+  generation?: number | null;
   status?: 'reserved' | 'deleting_auth' | null;
   reason?: string;
 }
 
-export interface AdminDeletionInFlightResult {
+export interface AccountDeletionInFlightResult {
   updated: boolean;
-  status?: 'deleting_auth' | null;
+  status?: 'reserved' | 'deleting_auth' | null;
+  generation?: number | null;
   reason?: string;
 }
 
 export interface AccountDeleteDeps {
-  reserveAdminDeletion: (userId: string) => Promise<AdminDeletionReservationResult>;
-  markAdminDeletionInFlight: (userId: string) => Promise<AdminDeletionInFlightResult>;
-  releaseAdminDeletionReservation: (userId: string) => Promise<void>;
-  finalizeAdminDeletionReservation: (userId: string) => Promise<void>;
+  reserveAccountDeletion: (userId: string) => Promise<AccountDeletionReservationResult>;
+  markAccountDeletionInFlight: (
+    userId: string,
+    executionToken: string
+  ) => Promise<AccountDeletionInFlightResult>;
+  releaseAccountDeletionReservation: (userId: string, executionToken: string) => Promise<void>;
+  finalizeAccountDeletionReservation: (userId: string, executionToken: string) => Promise<void>;
   listUserStoragePaths: (bucket: 'venue-media' | 'report-media', userId: string) => Promise<string[]>;
   removeStoragePaths: (bucket: 'venue-media' | 'report-media', paths: string[]) => Promise<{ failedPaths: string[] }>;
   enqueueOwnedMediaDeletions?: (userId: string) => Promise<{ queuedCount: number }>;
@@ -271,6 +277,8 @@ export type AccountDeleteOutcome =
         | 'UNAUTHENTICATED'
         | 'VALIDATION_ERROR'
         | 'SOLE_ADMIN_BLOCKED'
+        | 'ACCOUNT_DELETION_IN_PROGRESS'
+        | 'ACCOUNT_DELETION_CONFLICT'
         | 'PARTIAL_STORAGE_CLEANUP';
       message: string;
       retryable: boolean;
@@ -278,18 +286,28 @@ export type AccountDeleteOutcome =
     };
 
 /**
- * Executes account deletion in a strict recovery-safe order:
+ * Executes account deletion in a strict recovery-safe, per-execution fenced order:
  * 1. Verify authenticated caller + explicit "DELETE" confirmation.
- * 2. Atomically reserve an admin deletion slot at the database level (enforcing A - R > 1
- *    under a PostgreSQL advisory transaction lock; no-op for non-admins and banned admins).
- * 3. Delete user-owned Storage blobs under `{uid}/` in both buckets, enqueue M8 R2 deletions,
- *    clear dangling DB media references, and delete push tokens BEFORE removing auth.users.
- *    Any definitive failure before auth deletion releases a pre-delete ('reserved') slot.
- * 4. Atomically promote the reservation to 'deleting_auth' (re-verifying lease & A - R > 1).
- * 5. Delete auth.users (cascades profiles, notifications, preferences, votes, confirmations,
- *    and admin_deletion_reservations; ON DELETE SET NULL detaches community content).
- *    If auth deletion fails ambiguously, the 'deleting_auth' reservation is retained fail-closed.
- * 6. Finalize the reservation idempotently after confirmed auth deletion.
+ * 2. Atomically reserve a fenced deletion slot (`executionToken`, `generation`) in PostgreSQL
+ *    for EVERY account (active admins, banned admins, moderators, and ordinary users):
+ *    - Active admins require >= 1 other available active admin (`SOLE_ADMIN_BLOCKED`).
+ *    - Overlapping pre-delete requests for the same account fail closed (`ACCOUNT_DELETION_IN_PROGRESS`)
+ *      before any cleanup side effects occur.
+ *    - Retries encountering a non-expiring `'deleting_auth'` row rotate `executionToken` while
+ *      preserving `'deleting_auth'` and re-verifying admin availability.
+ * 3. Pre-delete cleanup (Storage blobs under `{uid}/`, M8 R2 outbox enqueue, dangling DB media
+ *    references, device push tokens):
+ *    - Partial-cleanup semantics: individual storage removals, outbox inserts (`23505` /
+ *      `deletion_status = 'deleted'`), ref scrubbing, and push-token deletes are idempotent on retry.
+ *    - Any definitive failure before `markAccountDeletionInFlight` releases ONLY this execution's
+ *      fenced `'reserved'` slot (`releaseAccountDeletionReservation(userId, executionToken)`).
+ * 4. Atomically promote `(userId, executionToken)` to non-expiring `'deleting_auth'` via
+ *    `markAccountDeletionInFlight()` immediately before Auth deletion. Expired or superseded
+ *    executions fail closed (`ACCOUNT_DELETION_CONFLICT`) before touching `auth.users`.
+ * 5. Delete `auth.users` (cascades `profiles` and `account_deletion_reservations`; `BEFORE DELETE`
+ *    trigger on `profiles` enforces the last-admin invariant even at commit time). If Auth deletion
+ *    fails ambiguously, `'deleting_auth'` is retained fail-closed and never released.
+ * 6. Finalize `(userId, executionToken)` idempotently after confirmed Auth deletion.
  */
 export async function executeAccountDeletion(
   deps: AccountDeleteDeps,
@@ -316,26 +334,44 @@ export async function executeAccountDeletion(
     };
   }
 
-  // Atomic sole-admin protection: serialized at PostgreSQL level so concurrent admin
-  // deletions can never leave the platform with zero active non-banned admins.
-  const reservation = await deps.reserveAdminDeletion(caller.id);
+  // Atomic per-execution fenced deletion reservation serialized at the PostgreSQL layer.
+  const reservation = await deps.reserveAccountDeletion(caller.id);
   if (!reservation.allowed) {
-    return {
-      ok: false,
-      status: 409,
-      code: 'SOLE_ADMIN_BLOCKED',
-      message: 'Assign another active admin before deleting the sole admin account.',
-      retryable: false,
-    };
+    if (reservation.reason === 'deletion_already_in_progress') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ACCOUNT_DELETION_IN_PROGRESS',
+        message: 'An account deletion request is already in progress. Please wait a moment and retry.',
+        retryable: true,
+      };
+    }
+    if (reservation.reason === 'sole_admin_blocked') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SOLE_ADMIN_BLOCKED',
+        message: 'Assign another active admin before deleting the sole admin account.',
+        retryable: false,
+      };
+    }
+    throw new Error(
+      `ACCOUNT_DELETION_RESERVATION_DENIED:${reservation.reason ?? 'UNKNOWN'}`
+    );
   }
 
-  const holdsAdminReservation = reservation.reserved === true;
-  const canReleasePreDelete = holdsAdminReservation && reservation.status !== 'deleting_auth';
+  const executionToken = reservation.executionToken ?? null;
+  const holdsReservation = reservation.reserved === true;
+  if (holdsReservation && !executionToken) {
+    throw new Error('ACCOUNT_DELETION_RESERVATION_MISSING_TOKEN');
+  }
+  const canReleasePreDelete =
+    holdsReservation && executionToken !== null && reservation.status !== 'deleting_auth';
 
   const releaseReservationSafely = async (): Promise<void> => {
-    if (!canReleasePreDelete) return;
+    if (!canReleasePreDelete || !executionToken) return;
     try {
-      await deps.releaseAdminDeletionReservation(caller.id);
+      await deps.releaseAccountDeletionReservation(caller.id, executionToken);
     } catch {
       // Preserve the primary failure outcome; pre-delete 'reserved' leases also expire via TTL.
     }
@@ -421,20 +457,30 @@ export async function executeAccountDeletion(
 
     await deps.deleteUserPushTokens(caller.id);
 
-    // Unconditionally verify and promote deletion state immediately before auth deletion.
-    // For active admins this atomically verifies the reservation lease + (A - R) > 1 and
-    // transitions to 'deleting_auth'; for non-admins/banned admins it also catches mid-cleanup
-    // promotion or unban races fail-closed.
-    const inFlight = await deps.markAdminDeletionInFlight(caller.id);
-    if (!inFlight.updated) {
-      await releaseReservationSafely();
-      return {
-        ok: false,
-        status: 409,
-        code: 'SOLE_ADMIN_BLOCKED',
-        message: 'Assign another active admin before deleting the sole admin account.',
-        retryable: false,
-      };
+    // Promote this fenced execution to non-expiring 'deleting_auth' immediately before auth deletion.
+    // Only skipped when profile was already absent (idempotent post-delete retry).
+    if (holdsReservation && executionToken) {
+      const inFlight = await deps.markAccountDeletionInFlight(caller.id, executionToken);
+      if (!inFlight.updated) {
+        if (inFlight.reason === 'sole_admin_blocked') {
+          await releaseReservationSafely();
+          return {
+            ok: false,
+            status: 409,
+            code: 'SOLE_ADMIN_BLOCKED',
+            message: 'Assign another active admin before deleting the sole admin account.',
+            retryable: false,
+          };
+        }
+        // Reservation expired or superseded by a newer execution_token: never release the newer owner.
+        return {
+          ok: false,
+          status: 409,
+          code: 'ACCOUNT_DELETION_CONFLICT',
+          message: 'Account deletion reservation expired or was superseded. Please retry.',
+          retryable: true,
+        };
+      }
     }
   } catch (err) {
     await releaseReservationSafely();
@@ -445,9 +491,9 @@ export async function executeAccountDeletion(
   // intentionally DO NOT release the 'deleting_auth' reservation.
   const authResult = await deps.deleteAuthUser(caller.id);
 
-  if (holdsAdminReservation) {
+  if (holdsReservation && executionToken) {
     try {
-      await deps.finalizeAdminDeletionReservation(caller.id);
+      await deps.finalizeAccountDeletionReservation(caller.id, executionToken);
     } catch {
       // Auth user is already deleted and profiles ON DELETE CASCADE removes the reservation row.
     }

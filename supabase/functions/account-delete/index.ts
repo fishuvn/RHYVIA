@@ -145,8 +145,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
   try {
     const outcome = await executeAccountDeletion(
       {
-        reserveAdminDeletion: async (userId) => {
-          const { data, error } = await adminClient.rpc('reserve_admin_account_deletion', {
+        reserveAccountDeletion: async (userId) => {
+          const { data, error } = await adminClient.rpc('reserve_account_deletion', {
             p_user_id: userId,
           });
           if (error) throw error;
@@ -155,53 +155,73 @@ Deno.serve(async (req: Request): Promise<Response> => {
                 allowed?: boolean;
                 reserved?: boolean;
                 idempotent?: boolean;
+                execution_token?: string | null;
+                generation?: number | string | null;
                 reservation_status?: 'reserved' | 'deleting_auth' | null;
                 reason?: string;
               }
             | null
             | undefined;
           if (!row || typeof row.allowed !== 'boolean' || typeof row.reserved !== 'boolean') {
-            throw new Error('ADMIN_DELETION_RESERVATION_INVALID_RESPONSE');
+            throw new Error('ACCOUNT_DELETION_RESERVATION_INVALID_RESPONSE');
           }
+          if (row.reserved && (typeof row.execution_token !== 'string' || !row.execution_token)) {
+            throw new Error('ACCOUNT_DELETION_RESERVATION_MISSING_TOKEN');
+          }
+          const parsedGen =
+            row.generation === null || row.generation === undefined
+              ? null
+              : Number(row.generation);
           return {
             allowed: row.allowed,
             reserved: row.reserved,
             idempotent: Boolean(row.idempotent),
+            executionToken: row.execution_token ?? null,
+            generation: Number.isFinite(parsedGen) ? parsedGen : null,
             status: row.reservation_status ?? null,
             reason: row.reason,
           };
         },
-        markAdminDeletionInFlight: async (userId) => {
-          const { data, error } = await adminClient.rpc('mark_admin_deletion_in_flight', {
+        markAccountDeletionInFlight: async (userId, executionToken) => {
+          const { data, error } = await adminClient.rpc('mark_account_deletion_in_flight', {
             p_user_id: userId,
+            p_execution_token: executionToken,
           });
           if (error) throw error;
           const row = (Array.isArray(data) ? data[0] : data) as
             | {
                 updated?: boolean;
-                reservation_status?: 'deleting_auth' | null;
+                reservation_status?: 'reserved' | 'deleting_auth' | null;
+                generation?: number | string | null;
                 reason?: string;
               }
             | null
             | undefined;
           if (!row || typeof row.updated !== 'boolean') {
-            throw new Error('ADMIN_DELETION_IN_FLIGHT_INVALID_RESPONSE');
+            throw new Error('ACCOUNT_DELETION_IN_FLIGHT_INVALID_RESPONSE');
           }
+          const parsedGen =
+            row.generation === null || row.generation === undefined
+              ? null
+              : Number(row.generation);
           return {
             updated: row.updated,
             status: row.reservation_status ?? null,
+            generation: Number.isFinite(parsedGen) ? parsedGen : null,
             reason: row.reason,
           };
         },
-        releaseAdminDeletionReservation: async (userId) => {
-          const { error } = await adminClient.rpc('release_admin_account_deletion_reservation', {
+        releaseAccountDeletionReservation: async (userId, executionToken) => {
+          const { error } = await adminClient.rpc('release_account_deletion_reservation', {
             p_user_id: userId,
+            p_execution_token: executionToken,
           });
           if (error) throw error;
         },
-        finalizeAdminDeletionReservation: async (userId) => {
-          const { error } = await adminClient.rpc('finalize_admin_account_deletion_reservation', {
+        finalizeAccountDeletionReservation: async (userId, executionToken) => {
+          const { error } = await adminClient.rpc('finalize_account_deletion_reservation', {
             p_user_id: userId,
+            p_execution_token: executionToken,
           });
           if (error) throw error;
         },
@@ -340,7 +360,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
         deleteAuthUser: async (userId) => {
           const { error } = await adminClient.auth.admin.deleteUser(userId);
           if (error) {
-            if (error.status === 404 || error.message.toLowerCase().includes('not found')) {
+            const errorCode =
+              typeof (error as { code?: unknown }).code === 'string'
+                ? (error as { code: string }).code
+                : '';
+            if (error.status === 404 || errorCode === 'user_not_found') {
               return { deleted: true, alreadyGone: true };
             }
             throw error;
