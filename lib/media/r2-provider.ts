@@ -15,6 +15,7 @@ import {
 const R2_REGION = 'auto';
 const R2_SERVICE = 's3';
 const UNSIGNED_PAYLOAD = 'UNSIGNED-PAYLOAD';
+const MAX_CANCEL_WAIT_MS = 25;
 
 const encoder = new TextEncoder();
 
@@ -117,13 +118,57 @@ function isAbortError(err: unknown): boolean {
   return false;
 }
 
-async function safeCancelBody(response: Response): Promise<void> {
-  if (!response.body || response.bodyUsed) return;
+function boundedCancel(
+  cancelFn: () => Promise<unknown>,
+  signal?: AbortSignal,
+  maxWaitMs = MAX_CANCEL_WAIT_MS
+): Promise<void> {
+  let cancelPromise: Promise<unknown>;
   try {
-    await response.body.cancel();
+    cancelPromise = cancelFn();
   } catch {
-    // Ignore cancellation errors on already-closed or errored streams.
+    return Promise.resolve();
   }
+  // Always attach a rejection handler so late/async cancel rejections never trigger
+  // unhandledRejection even after the bounded wait settles.
+  const settledCancel = Promise.resolve(cancelPromise).then(
+    () => undefined,
+    () => undefined
+  );
+
+  const waitMs = Math.max(0, Math.floor(maxWaitMs));
+  if (signal?.aborted || waitMs === 0) {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+
+    signal?.addEventListener('abort', finish, { once: true });
+    timer = setTimeout(finish, waitMs);
+    void settledCancel.then(finish);
+  });
+}
+
+async function safeCancelBody(
+  response: Response,
+  signal?: AbortSignal,
+  maxWaitMs = MAX_CANCEL_WAIT_MS
+): Promise<void> {
+  const body = response.body;
+  if (!body || response.bodyUsed) return;
+  await boundedCancel(() => body.cancel(), signal, maxWaitMs);
 }
 
 function parseStrictContentLength(raw: string | null): number | null {
@@ -137,10 +182,11 @@ function parseStrictContentLength(raw: string | null): number | null {
 async function readBoundedResponseBody(
   response: Response,
   maxBytes: number,
-  signal: AbortSignal
+  signal: AbortSignal,
+  getRemainingCancelMs: () => number
 ): Promise<Uint8Array> {
   if (signal.aborted) {
-    await safeCancelBody(response);
+    await safeCancelBody(response, signal, 0);
     throw createAbortError();
   }
 
@@ -163,7 +209,7 @@ async function readBoundedResponseBody(
     if (rejectCurrent) {
       rejectCurrent(abortErr);
     }
-    void reader.cancel(abortErr).catch(() => {});
+    void boundedCancel(() => reader.cancel(abortErr), signal, 0);
   };
   signal.addEventListener('abort', onAbort, { once: true });
 
@@ -202,7 +248,7 @@ async function readBoundedResponseBody(
       }
       const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
       if (totalBytes + chunk.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
+        await boundedCancel(() => reader.cancel(), signal, getRemainingCancelMs());
         throw new MediaProviderError(
           'PAYLOAD_TOO_LARGE',
           `Stored object exceeds maximum allowed byte ceiling (${maxBytes}).`,
@@ -389,8 +435,8 @@ export class CloudflareR2Provider implements MediaStorageProvider {
   async headObject(objectKey: string): Promise<StorageObjectHead | null> {
     assertSafeKey(objectKey);
     return this.signedFetch('HEAD', objectKey, {
-      consumeResponse: async (res) => {
-        await safeCancelBody(res);
+      consumeResponse: async (res, signal, getRemainingCancelMs) => {
+        await safeCancelBody(res, signal, getRemainingCancelMs());
         if (res.status === 404) return null;
         if (!res.ok) {
           throw this.classifyHttpError('HEAD', res.status);
@@ -414,19 +460,19 @@ export class CloudflareR2Provider implements MediaStorageProvider {
     }
 
     return this.signedFetch('GET', objectKey, {
-      consumeResponse: async (res, signal) => {
+      consumeResponse: async (res, signal, getRemainingCancelMs) => {
         if (res.status === 404) {
-          await safeCancelBody(res);
+          await safeCancelBody(res, signal, getRemainingCancelMs());
           return null;
         }
         if (!res.ok) {
-          await safeCancelBody(res);
+          await safeCancelBody(res, signal, getRemainingCancelMs());
           throw this.classifyHttpError('GET', res.status);
         }
 
         const declaredLength = parseStrictContentLength(res.headers.get('content-length'));
         if (declaredLength !== null && declaredLength > maxBytes) {
-          await safeCancelBody(res);
+          await safeCancelBody(res, signal, getRemainingCancelMs());
           throw new MediaProviderError(
             'PAYLOAD_TOO_LARGE',
             `Stored object exceeds maximum allowed byte ceiling (${maxBytes}).`,
@@ -434,7 +480,7 @@ export class CloudflareR2Provider implements MediaStorageProvider {
           );
         }
 
-        return readBoundedResponseBody(res, maxBytes, signal);
+        return readBoundedResponseBody(res, maxBytes, signal, getRemainingCancelMs);
       },
     });
   }
@@ -447,8 +493,8 @@ export class CloudflareR2Provider implements MediaStorageProvider {
         'content-type': input.contentType,
         'cache-control': input.cacheControl,
       },
-      consumeResponse: async (res) => {
-        await safeCancelBody(res);
+      consumeResponse: async (res, signal, getRemainingCancelMs) => {
+        await safeCancelBody(res, signal, getRemainingCancelMs());
         if (!res.ok) {
           throw this.classifyHttpError('PUT', res.status);
         }
@@ -463,8 +509,8 @@ export class CloudflareR2Provider implements MediaStorageProvider {
   async deleteObject(objectKey: string): Promise<DeleteObjectResult> {
     assertSafeKey(objectKey);
     return this.signedFetch('DELETE', objectKey, {
-      consumeResponse: async (res) => {
-        await safeCancelBody(res);
+      consumeResponse: async (res, signal, getRemainingCancelMs) => {
+        await safeCancelBody(res, signal, getRemainingCancelMs());
         if (res.status === 404) {
           return { deleted: true, alreadyMissing: true };
         }
@@ -482,7 +528,11 @@ export class CloudflareR2Provider implements MediaStorageProvider {
     options: {
       body?: Uint8Array;
       extraHeaders?: Record<string, string>;
-      consumeResponse: (response: Response, signal: AbortSignal) => Promise<T>;
+      consumeResponse: (
+        response: Response,
+        signal: AbortSignal,
+        getRemainingCancelMs: () => number
+      ) => Promise<T>;
     }
   ): Promise<T> {
     const canonicalUri = encodeObjectPath(this.bucket, objectKey);
@@ -544,10 +594,14 @@ export class CloudflareR2Provider implements MediaStorageProvider {
 
       const controller = new AbortController();
       let timedOut = false;
+      const attemptTimeoutMs = Math.max(1, Math.floor(this.config.requestTimeoutMs));
+      const attemptDeadlineMs = Date.now() + attemptTimeoutMs;
+      const getRemainingCancelMs = () =>
+        Math.min(MAX_CANCEL_WAIT_MS, Math.max(0, attemptDeadlineMs - Date.now()));
       const timeoutHandle = setTimeout(() => {
         timedOut = true;
         controller.abort(createAbortError());
-      }, this.config.requestTimeoutMs);
+      }, attemptTimeoutMs);
 
       let shouldRetryAfterBackoff = false;
 
@@ -566,15 +620,15 @@ export class CloudflareR2Provider implements MediaStorageProvider {
           signal: controller.signal,
         });
 
-        // For PUT writes, only retry explicit pre-commit throttling/unavailability (429/503)
-        // to avoid unsafe retries on ambiguous 500/502/504 write outcomes.
+        // Never automatically retry PUT writes inside the provider: HTTP 429/503 from
+        // an edge gateway does not strictly prove non-commit, and blind provider retries
+        // bypass MediaService's pre-write deletion check (risking deleted-object resurrection).
+        // Callers receive a typed retryable MediaProviderError so they can re-verify DB state.
         const isRetryableStatus =
-          method === 'PUT'
-            ? response.status === 429 || response.status === 503
-            : response.status === 429 || response.status >= 500;
+          method !== 'PUT' && (response.status === 429 || response.status >= 500);
 
         if (isRetryableStatus && attempt < maxAttempts) {
-          await safeCancelBody(response);
+          await safeCancelBody(response, controller.signal, getRemainingCancelMs());
           this.logger('retryable_http_status', {
             method,
             status: response.status,
@@ -583,7 +637,7 @@ export class CloudflareR2Provider implements MediaStorageProvider {
           shouldRetryAfterBackoff = true;
         } else {
           // Keep the abort timeout active through complete response-body consumption.
-          return await options.consumeResponse(response, controller.signal);
+          return await options.consumeResponse(response, controller.signal, getRemainingCancelMs);
         }
       } catch (err) {
         // Non-transport provider errors (e.g. PAYLOAD_TOO_LARGE, AUTH_ERROR, NOT_FOUND,

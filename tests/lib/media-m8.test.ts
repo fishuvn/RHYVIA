@@ -1354,10 +1354,16 @@ describe('M8 MediaService Lifecycle & Shared Golden Contract Parity', () => {
     const clearRefsSpy = vi.fn().mockResolvedValue(undefined);
     const outcome = await executeAccountDeletion(
       {
-        reserveAdminDeletion: async () => ({ allowed: true, reserved: false, status: null }),
-        markAdminDeletionInFlight: async () => ({ updated: true, status: 'deleting_auth' }),
-        releaseAdminDeletionReservation: async () => {},
-        finalizeAdminDeletionReservation: async () => {},
+        reserveAccountDeletion: async () => ({
+          allowed: true,
+          reserved: true,
+          executionToken: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          generation: 1,
+          status: 'reserved',
+        }),
+        markAccountDeletionInFlight: async () => ({ updated: true, status: 'deleting_auth', generation: 1 }),
+        releaseAccountDeletionReservation: async () => {},
+        finalizeAccountDeletionReservation: async () => {},
         listUserStoragePaths: async () => [],
         removeStoragePaths: async () => ({ failedPaths: [] }),
         enqueueOwnedMediaDeletions: enqueueSpy,

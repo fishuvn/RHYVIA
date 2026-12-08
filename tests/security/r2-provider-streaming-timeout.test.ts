@@ -25,7 +25,7 @@ function makeConfig(overrides: Partial<CloudflareR2Config> = {}): CloudflareR2Co
   };
 }
 
-describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', () => {
+describe('Fix B — Cloudflare R2 Response-Body Timeout, Bounded Streaming & Bounded Cancellation', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -72,7 +72,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     const mockFetch: typeof fetch = async () => {
       const stalledStream = new ReadableStream<Uint8Array>({
         start(controller) {
-          // Deliver first chunk immediately, then stall indefinitely without closing.
           controller.enqueue(new Uint8Array([1, 2, 3, 4]));
         },
         cancel() {
@@ -112,7 +111,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
             cancelled = true;
           },
         },
-        // highWaterMark: 0 prevents ReadableStream constructor from eagerly pulling before read().
         { highWaterMark: 0 }
       );
       return new Response(stream, {
@@ -147,7 +145,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
       const stream = new ReadableStream<Uint8Array>({
         pull(controller) {
           chunksEmitted += 1;
-          // Each chunk is 400 bytes; maxBytes is 1000 -> chunk 3 pushes total to 1200 > 1000.
           if (chunksEmitted <= 10) {
             controller.enqueue(new Uint8Array(400).fill(chunksEmitted));
           } else {
@@ -174,9 +171,7 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
       httpStatus: 413,
     });
     expect(streamCancelled).toBe(true);
-    // Stream stopped promptly on overflow instead of buffering all 10 chunks (4000 bytes).
     expect(chunksEmitted).toBeLessThanOrEqual(4);
-    // Non-retryable PAYLOAD_TOO_LARGE must NEVER trigger retries.
     expect(fetchCalls).toBe(1);
   });
 
@@ -248,15 +243,171 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
       code: 'NETWORK_ERROR',
       retryable: true,
     });
-    // Safe read-only GET retried once before failing
     expect(calls).toBe(2);
     expect(logSpy).toHaveBeenCalledWith('network_error', { method: 'GET', attempt: 1 });
     expect(logSpy).toHaveBeenCalledWith('network_error', { method: 'GET', attempt: 2 });
   });
 
+  it('Finding 3 regression: never hangs when stream.cancel() never settles across Content-Length overflow, streaming overflow, retryable 503, pre-aborted entry, rejecting cancel, and abort during cancel', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const makeHangingCancelStream = (initialChunk?: Uint8Array) => {
+        let cancelCalled = false;
+        const stream = new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              if (initialChunk) controller.enqueue(initialChunk);
+            },
+            pull() {},
+            cancel() {
+              cancelCalled = true;
+              return new Promise<void>(() => {});
+            },
+          },
+          { highWaterMark: 0 }
+        );
+        return { stream, wasCancelled: () => cancelCalled };
+      };
+
+      // 1. Oversized Content-Length + never-settling cancel() -> settles promptly with PAYLOAD_TOO_LARGE
+      const s1 = makeHangingCancelStream();
+      const p1 = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 120, maxRetries: 0 }), {
+        fetchImpl: async () =>
+          new Response(s1.stream, { status: 200, headers: { 'content-length': '99999' } }),
+        sleepImpl: async () => {},
+        logger: vi.fn(),
+      });
+      const t1 = Date.now();
+      await expect(p1.getObjectBytes(VALID_OBJECT_KEY, 100)).rejects.toMatchObject({
+        code: 'PAYLOAD_TOO_LARGE',
+        retryable: false,
+        httpStatus: 413,
+      });
+      expect(Date.now() - t1).toBeLessThan(120);
+      expect(s1.wasCancelled()).toBe(true);
+
+      // 2. Oversized streaming chunk + never-settling reader.cancel() -> settles promptly with PAYLOAD_TOO_LARGE
+      const s2 = makeHangingCancelStream(new Uint8Array(250));
+      const p2 = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 120, maxRetries: 0 }), {
+        fetchImpl: async () => new Response(s2.stream, { status: 200 }),
+        sleepImpl: async () => {},
+        logger: vi.fn(),
+      });
+      const t2 = Date.now();
+      await expect(p2.getObjectBytes(VALID_OBJECT_KEY, 100)).rejects.toMatchObject({
+        code: 'PAYLOAD_TOO_LARGE',
+        retryable: false,
+        httpStatus: 413,
+      });
+      expect(Date.now() - t2).toBeLessThan(120);
+      expect(s2.wasCancelled()).toBe(true);
+
+      // 3. Retryable HTTP 503 with unread never-settling cancel body -> cancels boundedly and succeeds on retry
+      const s3 = makeHangingCancelStream();
+      let calls3 = 0;
+      const p3 = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 120, maxRetries: 1 }), {
+        fetchImpl: async () => {
+          calls3 += 1;
+          if (calls3 === 1) return new Response(s3.stream, { status: 503 });
+          return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+        },
+        sleepImpl: async () => {},
+        logger: vi.fn(),
+      });
+      expect(await p3.getObjectBytes(VALID_OBJECT_KEY, 100)).toEqual(new Uint8Array([1, 2, 3]));
+      expect(calls3).toBe(2);
+      expect(s3.wasCancelled()).toBe(true);
+
+      // 4. Timeout before body consumption begins (fetch resolves right after abort fires) + hanging cancel
+      const s4 = makeHangingCancelStream();
+      const p4 = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 25, maxRetries: 0 }), {
+        fetchImpl: async () => {
+          await new Promise((r) => setTimeout(r, 40));
+          return new Response(s4.stream, { status: 200 });
+        },
+        sleepImpl: async () => {},
+        logger: vi.fn(),
+      });
+      const t4 = Date.now();
+      await expect(p4.getObjectBytes(VALID_OBJECT_KEY, 100)).rejects.toMatchObject({
+        code: 'TIMEOUT',
+        retryable: true,
+      });
+      expect(Date.now() - t4).toBeLessThan(150);
+
+      // 5. Rejecting cancel() (both async rejection and delayed post-budget rejection) -> preserves PAYLOAD_TOO_LARGE & zero unhandledRejection
+      const rejectStream = new ReadableStream<Uint8Array>(
+        {
+          pull() {},
+          cancel() {
+            return Promise.reject(new Error('CANCEL_STREAM_BOOM'));
+          },
+        },
+        { highWaterMark: 0 }
+      );
+      const p5 = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 120, maxRetries: 0 }), {
+        fetchImpl: async () =>
+          new Response(rejectStream, { status: 200, headers: { 'content-length': '5000' } }),
+        sleepImpl: async () => {},
+        logger: vi.fn(),
+      });
+      await expect(p5.getObjectBytes(VALID_OBJECT_KEY, 100)).rejects.toMatchObject({
+        code: 'PAYLOAD_TOO_LARGE',
+        retryable: false,
+      });
+
+      const delayedRejectStream = new ReadableStream<Uint8Array>(
+        {
+          pull() {},
+          cancel() {
+            return new Promise<void>((_resolve, reject) => {
+              setTimeout(() => reject(new Error('LATE_CANCEL_REJECT')), 40);
+            });
+          },
+        },
+        { highWaterMark: 0 }
+      );
+      const p5b = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 120, maxRetries: 0 }), {
+        fetchImpl: async () =>
+          new Response(delayedRejectStream, { status: 200, headers: { 'content-length': '5000' } }),
+        sleepImpl: async () => {},
+        logger: vi.fn(),
+      });
+      await expect(p5b.getObjectBytes(VALID_OBJECT_KEY, 100)).rejects.toMatchObject({
+        code: 'PAYLOAD_TOO_LARGE',
+        retryable: false,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+
+      // 6. Abort firing DURING cancellation (requestTimeoutMs shorter than MAX_CANCEL_WAIT_MS)
+      const s6 = makeHangingCancelStream();
+      const p6 = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 10, maxRetries: 0 }), {
+        fetchImpl: async () =>
+          new Response(s6.stream, { status: 200, headers: { 'content-length': '99999' } }),
+        sleepImpl: async () => {},
+        logger: vi.fn(),
+      });
+      const t6 = Date.now();
+      await expect(p6.getObjectBytes(VALID_OBJECT_KEY, 100)).rejects.toMatchObject({
+        code: 'PAYLOAD_TOO_LARGE',
+        retryable: false,
+        httpStatus: 413,
+      });
+      expect(Date.now() - t6).toBeLessThan(150);
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('reads valid multi-chunk stream within maxBytes accurately and preserves exact buffer length', async () => {
     const mockFetch: typeof fetch = async (_url, init) => {
-      // Verify SigV4 Authorization header is intact
       const headers = init?.headers as Record<string, string>;
       expect(headers.Authorization).toContain('AWS4-HMAC-SHA256');
       expect(headers['x-amz-content-sha256']).toHaveLength(64);
@@ -303,10 +454,9 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     });
   });
 
-  it('clears timeout timers on every exit path (success, 404, HTTP error, PAYLOAD_TOO_LARGE, stream error, timeout)', async () => {
+  it('clears timeout timers on every exit path (success, 404, HTTP error, PAYLOAD_TOO_LARGE, stream error, timeout, hanging cancel)', async () => {
     vi.useFakeTimers();
 
-    // 1. Success
     const okProvider = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 10_000 }), {
       fetchImpl: async () => new Response(new Uint8Array([9, 8, 7]), { status: 200 }),
       sleepImpl: async () => {},
@@ -315,7 +465,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     expect(await okProvider.getObjectBytes(VALID_OBJECT_KEY, 100)).toEqual(new Uint8Array([9, 8, 7]));
     expect(vi.getTimerCount()).toBe(0);
 
-    // 2. 404
     const notFoundProvider = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 10_000 }), {
       fetchImpl: async () => new Response(null, { status: 404 }),
       sleepImpl: async () => {},
@@ -324,7 +473,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     expect(await notFoundProvider.getObjectBytes(VALID_OBJECT_KEY, 100)).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
 
-    // 3. HTTP 403
     const authErrProvider = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 10_000 }), {
       fetchImpl: async () => new Response('denied', { status: 403 }),
       sleepImpl: async () => {},
@@ -335,7 +483,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     );
     expect(vi.getTimerCount()).toBe(0);
 
-    // 4. PAYLOAD_TOO_LARGE
     const bigProvider = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 10_000 }), {
       fetchImpl: async () =>
         new Response(new Uint8Array(50), { status: 200, headers: { 'content-length': '50' } }),
@@ -347,7 +494,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     });
     expect(vi.getTimerCount()).toBe(0);
 
-    // 5. Stream error
     const errStreamProvider = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 10_000 }), {
       fetchImpl: async () =>
         new Response(
@@ -366,7 +512,6 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     });
     expect(vi.getTimerCount()).toBe(0);
 
-    // 6. Timeout during stalled body read
     let notifyFetchStarted!: () => void;
     const fetchStarted = new Promise<void>((resolve) => {
       notifyFetchStarted = resolve;
@@ -392,12 +537,43 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     await vi.advanceTimersByTimeAsync(120);
     await assertion;
     expect(vi.getTimerCount()).toBe(0);
+
+    // Hanging cancel() timer also cleans up to 0 timers
+    let notifyHangFetch!: () => void;
+    const hangFetchStarted = new Promise<void>((resolve) => {
+      notifyHangFetch = resolve;
+    });
+    const hangCancelProvider = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 500 }), {
+      fetchImpl: async () => {
+        notifyHangFetch();
+        return new Response(
+          new ReadableStream(
+            {
+              pull() {},
+              cancel() {
+                return new Promise<void>(() => {});
+              },
+            },
+            { highWaterMark: 0 }
+          ),
+          { status: 200, headers: { 'content-length': '99999' } }
+        );
+      },
+      sleepImpl: async () => {},
+      logger: vi.fn(),
+    });
+    const hangPending = hangCancelProvider.getObjectBytes(VALID_OBJECT_KEY, 100);
+    const hangAssert = expect(hangPending).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+    await hangFetchStarted;
+    await vi.advanceTimersByTimeAsync(30);
+    await hangAssert;
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('does not blindly retry ambiguous PUT timeouts/500s, retries explicit 503 PUT, and never leaks credentials', async () => {
+  it('never automatically retries PUT writes (429/500/502/503/504/timeout), retries safe GET timeouts, clamps negative maxRetries, and never leaks credentials', async () => {
     const logSpy = vi.fn();
 
-    // 1. Ambiguous PUT network/timeout error -> strictly 1 attempt (no unsafe duplicate write retry)
+    // 1. Ambiguous PUT network/timeout error -> strictly 1 attempt
     let putTimeoutCalls = 0;
     const putTimeoutProvider = new CloudflareR2Provider(
       makeConfig({ requestTimeoutMs: 5000, maxRetries: 2 }),
@@ -423,83 +599,19 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     ).rejects.toMatchObject({ code: 'TIMEOUT', retryable: true });
     expect(putTimeoutCalls).toBe(1);
 
-    // 2. Ambiguous PUT HTTP 500 -> strictly 1 attempt
-    let put500Calls = 0;
-    const put500Provider = new CloudflareR2Provider(
-      makeConfig({ requestTimeoutMs: 5000, maxRetries: 2 }),
-      {
-        fetchImpl: async () => {
-          put500Calls += 1;
-          return new Response('internal', { status: 500 });
-        },
-        sleepImpl: async () => {},
-        logger: logSpy,
-      }
-    );
-    await expect(
-      put500Provider.putObject({
-        objectKey: VALID_OBJECT_KEY,
-        body: new Uint8Array([1, 2, 3]),
-        contentType: 'image/webp',
-        cacheControl: 'public, max-age=31536000, immutable',
-      })
-    ).rejects.toMatchObject({ code: 'PROVIDER_ERROR', httpStatus: 500 });
-    expect(put500Calls).toBe(1);
-
-    // 3. Explicit PUT HTTP 503 -> safe pre-commit retry succeeds on attempt 2
-    let put503Calls = 0;
-    const put503Provider = new CloudflareR2Provider(
-      makeConfig({ requestTimeoutMs: 5000, maxRetries: 2 }),
-      {
-        fetchImpl: async () => {
-          put503Calls += 1;
-          if (put503Calls === 1) return new Response('unavailable', { status: 503 });
-          return new Response(null, { status: 200, headers: { etag: '"abc123"' } });
-        },
-        sleepImpl: async () => {},
-        logger: logSpy,
-      }
-    );
-    const putRes = await put503Provider.putObject({
-      objectKey: VALID_OBJECT_KEY,
-      body: new Uint8Array([1, 2, 3]),
-      contentType: 'image/webp',
-      cacheControl: 'public, max-age=31536000, immutable',
-    });
-    expect(put503Calls).toBe(2);
-    expect(putRes).toEqual({ etag: '"abc123"', byteSize: 3 });
-
-    // 4. Explicit PUT HTTP 429 -> safe pre-commit retry succeeds on attempt 2
-    let put429Calls = 0;
-    const put429Provider = new CloudflareR2Provider(
-      makeConfig({ requestTimeoutMs: 5000, maxRetries: 2 }),
-      {
-        fetchImpl: async () => {
-          put429Calls += 1;
-          if (put429Calls === 1) return new Response('rate limited', { status: 429 });
-          return new Response(null, { status: 200, headers: { etag: '"def456"' } });
-        },
-        sleepImpl: async () => {},
-        logger: logSpy,
-      }
-    );
-    expect(
-      await put429Provider.putObject({
-        objectKey: VALID_OBJECT_KEY,
-        body: new Uint8Array([4, 5]),
-        contentType: 'image/webp',
-        cacheControl: 'public, max-age=31536000, immutable',
-      })
-    ).toEqual({ etag: '"def456"', byteSize: 2 });
-    expect(put429Calls).toBe(2);
-
-    // 5. Ambiguous PUT HTTP 502 and 504 -> strictly 1 attempt each (no unsafe duplicate write retry)
-    for (const status of [502, 504]) {
+    // 2. PUT HTTP 429/500/502/503/504 -> strictly 1 attempt each (caller must re-verify DB state before retrying)
+    for (const [status, expectedCode] of [
+      [429, 'RATE_LIMITED'],
+      [500, 'PROVIDER_ERROR'],
+      [502, 'PROVIDER_ERROR'],
+      [503, 'PROVIDER_ERROR'],
+      [504, 'PROVIDER_ERROR'],
+    ] as const) {
       let calls = 0;
       const p = new CloudflareR2Provider(makeConfig({ requestTimeoutMs: 5000, maxRetries: 2 }), {
         fetchImpl: async () => {
           calls += 1;
-          return new Response('gateway', { status });
+          return new Response('upstream', { status });
         },
         sleepImpl: async () => {},
         logger: logSpy,
@@ -511,11 +623,11 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
           contentType: 'image/webp',
           cacheControl: 'public, max-age=31536000, immutable',
         })
-      ).rejects.toMatchObject({ code: 'PROVIDER_ERROR', httpStatus: status });
+      ).rejects.toMatchObject({ code: expectedCode, retryable: true, httpStatus: status });
       expect(calls).toBe(1);
     }
 
-    // 6. GET retries safely after a mid-body timeout on attempt 1 and succeeds on attempt 2
+    // 3. GET retries safely after a mid-body timeout on attempt 1 and succeeds on attempt 2
     let getRetryCalls = 0;
     const getRetryProvider = new CloudflareR2Provider(
       makeConfig({ requestTimeoutMs: 35, maxRetries: 1 }),
@@ -543,7 +655,7 @@ describe('Fix B — Cloudflare R2 Response-Body Timeout & Bounded Streaming', ()
     );
     expect(getRetryCalls).toBe(2);
 
-    // 7. Negative maxRetries is clamped safely to 1 attempt (never skips loop)
+    // 4. Negative maxRetries is clamped safely to 1 attempt (never skips loop)
     let clampedCalls = 0;
     const clampedProvider = new CloudflareR2Provider(
       makeConfig({ requestTimeoutMs: 5000, maxRetries: -3 }),
