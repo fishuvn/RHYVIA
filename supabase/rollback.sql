@@ -25,8 +25,12 @@ BEGIN;
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 
 -- -----------------------------------------------------------------------------
--- 2. Drop all application RPCs (core + M0 mobile readiness + notifications + M8 media + Gate E2.1 Shield)
+-- 2. Drop all application RPCs (core + M0 mobile readiness + notifications + M8 media + Gate E2.1 Shield + Gate E atomic admin delete)
 -- -----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.finalize_admin_account_deletion_reservation(uuid);
+DROP FUNCTION IF EXISTS public.release_admin_account_deletion_reservation(uuid);
+DROP FUNCTION IF EXISTS public.mark_admin_deletion_in_flight(uuid);
+DROP FUNCTION IF EXISTS public.reserve_admin_account_deletion(uuid, integer);
 DROP FUNCTION IF EXISTS public.cabinet_has_open_high_report(uuid);
 DROP FUNCTION IF EXISTS public.venue_open_report_count(uuid);
 DROP FUNCTION IF EXISTS public.get_public_venue_revisions(uuid, integer);
@@ -63,6 +67,7 @@ DROP FUNCTION IF EXISTS public.search_nearby_venues(double precision, double pre
 -- 3. Drop RLS helper functions (after policies are removed with tables or explicitly)
 -- -----------------------------------------------------------------------------
 -- Break circular & cross-module FKs (drop triggers referencing media columns first)
+DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_mutation ON public.profiles;
 DROP TRIGGER IF EXISTS trg_profiles_guard_avatar_media ON public.profiles;
 DROP TRIGGER IF EXISTS trg_venue_photos_guard_media_attach ON public.venue_photos;
 DROP TRIGGER IF EXISTS trg_problem_reports_guard_media_attach ON public.problem_reports;
@@ -81,6 +86,9 @@ ALTER TABLE IF EXISTS public.problem_reports
 -- -----------------------------------------------------------------------------
 -- 4. Drop tables in strict reverse dependency order
 -- -----------------------------------------------------------------------------
+-- Atomic admin deletion guard (Gate E)
+DROP TABLE IF EXISTS public.admin_deletion_reservations;
+
 -- Media infrastructure (M8)
 DROP TABLE IF EXISTS public.media_deletion_outbox;
 DROP TABLE IF EXISTS public.media_objects;
@@ -133,6 +141,7 @@ DROP FUNCTION IF EXISTS public.is_mod_or_admin();
 DROP FUNCTION IF EXISTS public.is_not_banned();
 DROP FUNCTION IF EXISTS public.current_user_role();
 
+DROP FUNCTION IF EXISTS public.guard_last_active_admin_mutation();
 DROP FUNCTION IF EXISTS public.enqueue_media_deletion_on_entity_delete();
 DROP FUNCTION IF EXISTS public.guard_entity_media_attach();
 DROP FUNCTION IF EXISTS public.notify_on_profile_security_change();

@@ -321,8 +321,10 @@ describe('Gate E1 Backend Security & Governance Remediations', () => {
       const deleteAuthUser = vi.fn();
       const outcome = await executeAccountDeletion(
         {
-          getProfileRole: async () => ({ role: 'user', is_banned: false }),
-          countOtherActiveAdmins: async () => 1,
+          reserveAdminDeletion: async () => ({ allowed: true, reserved: false, status: null }),
+          markAdminDeletionInFlight: async () => ({ updated: true, status: 'deleting_auth' }),
+          releaseAdminDeletionReservation: async () => {},
+          finalizeAdminDeletionReservation: async () => {},
           listUserStoragePaths: async () => [],
           removeStoragePaths: async () => ({ failedPaths: [] }),
           enqueueOwnedMediaDeletions: async () => ({ queuedCount: 0 }),

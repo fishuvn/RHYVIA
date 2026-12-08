@@ -145,24 +145,65 @@ Deno.serve(async (req: Request): Promise<Response> => {
   try {
     const outcome = await executeAccountDeletion(
       {
-        getProfileRole: async (userId) => {
-          const { data, error } = await adminClient
-            .from('profiles')
-            .select('role, is_banned')
-            .eq('id', userId)
-            .maybeSingle<{ role: 'user' | 'moderator' | 'admin'; is_banned: boolean }>();
+        reserveAdminDeletion: async (userId) => {
+          const { data, error } = await adminClient.rpc('reserve_admin_account_deletion', {
+            p_user_id: userId,
+          });
           if (error) throw error;
-          return data ?? null;
+          const row = (Array.isArray(data) ? data[0] : data) as
+            | {
+                allowed?: boolean;
+                reserved?: boolean;
+                idempotent?: boolean;
+                reservation_status?: 'reserved' | 'deleting_auth' | null;
+                reason?: string;
+              }
+            | null
+            | undefined;
+          if (!row || typeof row.allowed !== 'boolean' || typeof row.reserved !== 'boolean') {
+            throw new Error('ADMIN_DELETION_RESERVATION_INVALID_RESPONSE');
+          }
+          return {
+            allowed: row.allowed,
+            reserved: row.reserved,
+            idempotent: Boolean(row.idempotent),
+            status: row.reservation_status ?? null,
+            reason: row.reason,
+          };
         },
-        countOtherActiveAdmins: async (excludeUserId) => {
-          const { count, error } = await adminClient
-            .from('profiles')
-            .select('id', { count: 'exact', head: true })
-            .eq('role', 'admin')
-            .eq('is_banned', false)
-            .neq('id', excludeUserId);
+        markAdminDeletionInFlight: async (userId) => {
+          const { data, error } = await adminClient.rpc('mark_admin_deletion_in_flight', {
+            p_user_id: userId,
+          });
           if (error) throw error;
-          return count ?? 0;
+          const row = (Array.isArray(data) ? data[0] : data) as
+            | {
+                updated?: boolean;
+                reservation_status?: 'deleting_auth' | null;
+                reason?: string;
+              }
+            | null
+            | undefined;
+          if (!row || typeof row.updated !== 'boolean') {
+            throw new Error('ADMIN_DELETION_IN_FLIGHT_INVALID_RESPONSE');
+          }
+          return {
+            updated: row.updated,
+            status: row.reservation_status ?? null,
+            reason: row.reason,
+          };
+        },
+        releaseAdminDeletionReservation: async (userId) => {
+          const { error } = await adminClient.rpc('release_admin_account_deletion_reservation', {
+            p_user_id: userId,
+          });
+          if (error) throw error;
+        },
+        finalizeAdminDeletionReservation: async (userId) => {
+          const { error } = await adminClient.rpc('finalize_admin_account_deletion_reservation', {
+            p_user_id: userId,
+          });
+          if (error) throw error;
         },
         listUserStoragePaths: (bucket, userId) => listAllUserFiles(adminClient, bucket, userId),
         removeStoragePaths: async (bucket, paths) => {

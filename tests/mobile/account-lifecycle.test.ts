@@ -21,8 +21,10 @@ import {
 
 function makeDeleteDeps(overrides: Partial<AccountDeleteDeps> = {}): AccountDeleteDeps {
   return {
-    getProfileRole: vi.fn().mockResolvedValue({ role: 'user', is_banned: false }),
-    countOtherActiveAdmins: vi.fn().mockResolvedValue(1),
+    reserveAdminDeletion: vi.fn().mockResolvedValue({ allowed: true, reserved: false, status: null }),
+    markAdminDeletionInFlight: vi.fn().mockResolvedValue({ updated: true, status: 'deleting_auth' }),
+    releaseAdminDeletionReservation: vi.fn().mockResolvedValue(undefined),
+    finalizeAdminDeletionReservation: vi.fn().mockResolvedValue(undefined),
     listUserStoragePaths: vi.fn().mockResolvedValue([]),
     removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
     deleteUserPushTokens: vi.fn().mockResolvedValue(undefined),
@@ -52,8 +54,12 @@ describe('Account deletion & data export lifecycle (CAP-1)', () => {
 
   it('blocks deleting the sole remaining active admin', async () => {
     const deps = makeDeleteDeps({
-      getProfileRole: vi.fn().mockResolvedValue({ role: 'admin', is_banned: false }),
-      countOtherActiveAdmins: vi.fn().mockResolvedValue(0),
+      reserveAdminDeletion: vi.fn().mockResolvedValue({
+        allowed: false,
+        reserved: false,
+        status: null,
+        reason: 'sole_admin_blocked',
+      }),
     });
 
     const outcome = await executeAccountDeletion(deps, caller, { confirmation: 'DELETE' });
@@ -140,7 +146,12 @@ describe('Account deletion & data export lifecycle (CAP-1)', () => {
 
   it('handles idempotent retry cleanly if auth user is already gone', async () => {
     const deps = makeDeleteDeps({
-      getProfileRole: vi.fn().mockResolvedValue(null),
+      reserveAdminDeletion: vi.fn().mockResolvedValue({
+        allowed: true,
+        reserved: false,
+        status: null,
+        reason: 'not_active_admin',
+      }),
       deleteAuthUser: vi.fn().mockResolvedValue({ deleted: true, alreadyGone: true }),
     });
 
@@ -334,7 +345,12 @@ describe('Gate E A3.1 — Account export PostgREST cap & lifecycle edge cases', 
   it('allows banned users and banned admins to self-delete, and handles malformed payload inputs in scrubVenueChangeRequestPhotoPayload', async () => {
     const bannedUserOutcome = await executeAccountDeletion(
       makeDeleteDeps({
-        getProfileRole: vi.fn().mockResolvedValue({ role: 'user', is_banned: true }),
+        reserveAdminDeletion: vi.fn().mockResolvedValue({
+          allowed: true,
+          reserved: false,
+          status: null,
+          reason: 'not_active_admin',
+        }),
       }),
       { id: 'u-banned-1', email: 'banned@example.com' },
       { confirmation: 'DELETE' }
@@ -343,8 +359,12 @@ describe('Gate E A3.1 — Account export PostgREST cap & lifecycle edge cases', 
 
     const bannedAdminOutcome = await executeAccountDeletion(
       makeDeleteDeps({
-        getProfileRole: vi.fn().mockResolvedValue({ role: 'admin', is_banned: true }),
-        countOtherActiveAdmins: vi.fn().mockResolvedValue(0),
+        reserveAdminDeletion: vi.fn().mockResolvedValue({
+          allowed: true,
+          reserved: false,
+          status: null,
+          reason: 'not_active_admin',
+        }),
       }),
       { id: 'u-banned-admin', email: 'badmin@example.com' },
       { confirmation: 'DELETE' }

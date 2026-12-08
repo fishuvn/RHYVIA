@@ -249,6 +249,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       '202612040002_gate_e2_3_outbox_bucket_scoping.sql',
       '202612040003_gate_e_media_deletion_auth_hardening.sql',
       '202612050001_gate_e_a3_public_privacy_hardening.sql',
+      '202612080001_gate_e_atomic_admin_delete_reservation.sql',
     ]);
   });
 
@@ -441,10 +442,15 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
       'consume_rate_limit',
       'claim_media_deletion_jobs',
       'complete_media_deletion_job',
+      'reserve_admin_account_deletion',
+      'mark_admin_deletion_in_flight',
+      'release_admin_account_deletion_reservation',
+      'finalize_admin_account_deletion_reservation',
     ];
     const internalTriggerFns = [
       'enforce_write_rate_limit',
       'guard_entity_media_attach',
+      'guard_last_active_admin_mutation',
       'guard_problem_report_media_update',
       'handle_new_user',
       'notify_on_forum_post',
@@ -522,7 +528,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     }
 
     // 3. Service-role-only RPCs & internal triggers MUST revoke PUBLIC, anon, authenticated and grant ONLY service_role
-    const grantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql')}\n${readSql('supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql')}`;
+    const grantSources = `${hardeningSql}\n${readSql('supabase/migrations/202612020003_m8_media_infrastructure.sql')}\n${readSql('supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql')}\n${readSql('supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql')}`;
     for (const fn of [...serviceOnlyRpcs, ...internalTriggerFns]) {
       expect(
         grantSources,
@@ -603,7 +609,7 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     }
 
     // 8. Paired rollback must never re-grant anon/authenticated on service-only RPCs
-    const allDownRevokes = `${hardeningDown}\n${readSql('supabase/rollbacks/20261202_m8_media_infrastructure_down.sql')}`;
+    const allDownRevokes = `${hardeningDown}\n${readSql('supabase/rollbacks/20261202_m8_media_infrastructure_down.sql')}\n${readSql('supabase/rollbacks/20261208_gate_e_atomic_admin_delete_reservation_down.sql')}`;
     for (const fn of serviceOnlyRpcs) {
       expect(allDownRevokes).toMatch(
         new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\([^)]*\\) FROM PUBLIC,\\s*anon,\\s*authenticated;`, 'i')
@@ -755,5 +761,33 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(a3PrivDown).not.toMatch(/GRANT SELECT ON TABLE public\.media_objects TO anon/i);
     expect(postRestoreAcls).toMatch(/GRANT SELECT ON TABLE public\.media_objects TO authenticated;/i);
     expect(postRestoreAcls).toContain("has_table_privilege('anon', 'public.media_objects', 'SELECT')");
+
+    // Gate E Atomic Admin Deletion Protection (202612080001)
+    const atomicAdmin = readSql('supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql');
+    const atomicAdminDown = readSql('supabase/rollbacks/20261208_gate_e_atomic_admin_delete_reservation_down.sql');
+    expect(atomicAdmin).toMatch(/CREATE TABLE IF NOT EXISTS\s+public\.admin_deletion_reservations\b/i);
+    expect(atomicAdmin).toMatch(/ALTER TABLE\s+public\.admin_deletion_reservations\s+ENABLE ROW LEVEL SECURITY/i);
+    expect(atomicAdmin).not.toMatch(/CREATE POLICY.*ON\s+public\.admin_deletion_reservations/i);
+    expect(atomicAdmin).toMatch(/REVOKE ALL ON TABLE public\.admin_deletion_reservations FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    expect(atomicAdmin).toContain("pg_advisory_xact_lock(hashtextextended('rhyvia:admin_deletion_guard', 0))");
+    expect(atomicAdmin).toContain('REFERENCES public.profiles(id) ON DELETE CASCADE');
+    expect(atomicAdmin).toContain("status IN ('reserved', 'deleting_auth')");
+    expect(atomicAdminDown).toMatch(/DROP TABLE IF EXISTS\s+public\.admin_deletion_reservations\b/i);
+    expect(fullRollback).toMatch(/DROP TABLE IF EXISTS\s+public\.admin_deletion_reservations\b/i);
+    expect(postRestoreAcls).toMatch(/REVOKE ALL ON TABLE public\.admin_deletion_reservations FROM PUBLIC,\s*anon,\s*authenticated;/i);
+    for (const fn of [
+      'reserve_admin_account_deletion',
+      'mark_admin_deletion_in_flight',
+      'release_admin_account_deletion_reservation',
+      'finalize_admin_account_deletion_reservation',
+      'guard_last_active_admin_mutation',
+    ]) {
+      expect(atomicAdminDown).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
+      expect(fullRollback).toMatch(new RegExp(`DROP FUNCTION IF EXISTS\\s+public\\.${fn}\\b`, 'i'));
+      expect(postRestoreAcls).toContain(`'${fn}'`);
+    }
+    expect(atomicAdmin).toMatch(/CREATE TRIGGER trg_profiles_guard_last_active_admin_mutation/i);
+    expect(atomicAdminDown).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_mutation/i);
+    expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_mutation/i);
   });
 });

@@ -23,7 +23,7 @@
  *        complete_notification_delivery, and consume_rate_limit succeed
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -78,6 +78,48 @@ function psql(sql, { expectFail = false, db = 'postgres' } = {}) {
     }
     throw new Error(`psql failed:\n${details}`);
   }
+}
+
+function psqlAsync(sql, { db = 'postgres' } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'docker',
+      [
+        'exec',
+        '-i',
+        CONTAINER,
+        'psql',
+        '-q',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-U',
+        'postgres',
+        '-d',
+        db,
+        '-t',
+        '-A',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(`async psql exited with ${code}:\n${stderr}\n${stdout}`));
+        return;
+      }
+      resolve(stdout.trim());
+    });
+    child.stdin.write(`SET client_min_messages = warning;\n${sql}`);
+    child.stdin.end();
+  });
 }
 
 async function waitForPostgres() {
@@ -217,15 +259,20 @@ try {
     'complete_notification_delivery',
     'enqueue_media_deletion_on_entity_delete',
     'enqueue_notification',
+    'finalize_admin_account_deletion_reservation',
     'consume_rate_limit',
     'enforce_write_rate_limit',
     'guard_entity_media_attach',
+    'guard_last_active_admin_mutation',
     'guard_problem_report_media_update',
     'handle_new_user',
+    'mark_admin_deletion_in_flight',
     'notify_on_forum_post',
     'notify_on_problem_report_update',
     'notify_on_profile_security_change',
     'notify_on_venue_change_decision',
+    'release_admin_account_deletion_reservation',
+    'reserve_admin_account_deletion',
     'sync_approved_venue_photos',
     'sync_thread_reply_stats',
     'validate_venue_photo_cabinet',
@@ -338,6 +385,10 @@ try {
     `SELECT public.consume_rate_limit('${USER_A}'::uuid, 'create_reply', 60, 10);`,
     "SELECT * FROM public.claim_media_deletion_jobs(10, 60, 'cloudflare_r2', ARRAY['rhyvia-media-staging']);",
     `SELECT * FROM public.complete_media_deletion_job('${USER_A}'::uuid, true, NULL);`,
+    `SELECT * FROM public.reserve_admin_account_deletion('${USER_A}'::uuid, 900);`,
+    `SELECT * FROM public.mark_admin_deletion_in_flight('${USER_A}'::uuid);`,
+    `SELECT * FROM public.release_admin_account_deletion_reservation('${USER_A}'::uuid);`,
+    `SELECT * FROM public.finalize_admin_account_deletion_reservation('${USER_A}'::uuid);`,
   ];
 
   for (const role of ['anon', 'authenticated']) {
@@ -381,6 +432,10 @@ try {
         GRANT EXECUTE ON FUNCTION public.consume_rate_limit(uuid, text, integer, integer) TO anon, authenticated;
         GRANT EXECUTE ON FUNCTION public.claim_media_deletion_jobs(integer, integer, text, text[]) TO anon, authenticated;
         GRANT EXECUTE ON FUNCTION public.complete_media_deletion_job(uuid, boolean, text) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.reserve_admin_account_deletion(uuid, integer) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.mark_admin_deletion_in_flight(uuid) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.release_admin_account_deletion_reservation(uuid) TO anon, authenticated;
+        GRANT EXECUTE ON FUNCTION public.finalize_admin_account_deletion_reservation(uuid) TO anon, authenticated;
         SET LOCAL ROLE ${role};
         SET LOCAL request.jwt.claim.sub = '${USER_A}';
         ${stmt}
@@ -391,7 +446,7 @@ try {
       assert.match(err, /FORBIDDEN/i, `Internal guard must reject ${role} with FORBIDDEN for: ${stmt}`);
     }
   }
-  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 6 service-only RPCs.');
+  console.log('[pg-security] PASS: Defense-in-depth internal role guards verified on all 10 service-only RPCs.');
 
   // -------------------------------------------------------------------------
   // 4. Positive tests: anon reads, authenticated triggers/RPCs, mod/admin, service_role
@@ -924,6 +979,198 @@ try {
   console.log('[pg-security] PASS: Gate E2.3.1 / E2.3.5 fail-closed outbox claiming, completion guards, invalid-scope rejections & paused rollback verified.');
 
   // -------------------------------------------------------------------------
+  // 4d-2. Fix A: Real PostgreSQL Atomic Admin Deletion Concurrency & Lifecycle
+  // -------------------------------------------------------------------------
+  console.log('[pg-security] Testing Fix A atomic admin deletion concurrency & lifecycle against real Postgres...');
+
+  // Verify anon & authenticated have ZERO table access on admin_deletion_reservations
+  for (const role of ['anon', 'authenticated']) {
+    const tblErr = psql(
+      `BEGIN; SET LOCAL ROLE ${role}; ${role === 'authenticated' ? `SET LOCAL request.jwt.claim.sub = '${ADMIN_U}';` : ''} SELECT count(*) FROM public.admin_deletion_reservations; ROLLBACK;`,
+      { expectFail: true }
+    );
+    assert.match(tblErr, /permission denied/i, `${role} must be denied SELECT on public.admin_deletion_reservations`);
+  }
+
+  // 1) Sole active admin (ADMIN_U; BANNED_ADMIN is banned) -> blocked fail-closed
+  const soloRes = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${ADMIN_U}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(soloRes.allowed, false, 'Solo active admin must be blocked');
+  assert.equal(soloRes.reason, 'sole_admin_blocked');
+
+  // 2) Banned admin and normal user bypass reservation cleanly
+  const bannedAdminRes = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${BANNED_ADMIN}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(bannedAdminRes.allowed, true);
+  assert.equal(bannedAdminRes.reserved, false);
+  assert.equal(bannedAdminRes.reason, 'not_active_admin');
+
+  const normalUserRes = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${USER_A}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(normalUserRes.allowed, true);
+  assert.equal(normalUserRes.reserved, false);
+
+  // 3) True concurrent PostgreSQL race with 2 active admins (ADMIN_U + ADMIN_2):
+  //    Two parallel psql sessions acquire pg_advisory_xact_lock simultaneously!
+  const ADMIN_2 = '44444444-4444-4444-8444-444444444402';
+  const ADMIN_3 = '44444444-4444-4444-8444-444444444403';
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+      ('${ADMIN_2}', 'admin2@test.local', '{"display_name":"Admin 2"}');
+    UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${ADMIN_2}';
+  `);
+
+  const [race2A, race2B] = await Promise.all([
+    psqlAsync(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${ADMIN_U}'::uuid, 900) t;
+      SELECT pg_sleep(0.35);
+      COMMIT;
+    `),
+    psqlAsync(`
+      BEGIN;
+      SET LOCAL ROLE service_role;
+      SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${ADMIN_2}'::uuid, 900) t;
+      COMMIT;
+    `),
+  ]);
+  const race2Results = [
+    JSON.parse(race2A.split('\n')[0]),
+    JSON.parse(race2B.split('\n')[0]),
+  ];
+  assert.equal(
+    race2Results.filter((r) => r.allowed === true).length,
+    1,
+    `Expected strictly 1 allowed in 2-admin concurrent PG race, got ${JSON.stringify(race2Results)}`
+  );
+  assert.equal(
+    race2Results.filter((r) => r.allowed === false && r.reason === 'sole_admin_blocked').length,
+    1,
+    `Expected strictly 1 sole_admin_blocked in 2-admin concurrent PG race, got ${JSON.stringify(race2Results)}`
+  );
+  const winner2 = race2Results[0].allowed ? ADMIN_U : ADMIN_2;
+  const loser2 = winner2 === ADMIN_U ? ADMIN_2 : ADMIN_U;
+
+  // 4) Idempotent retry by the SAME winning admin succeeds without double-counting
+  const idempSame = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${winner2}'::uuid, 900) t; COMMIT;`)
+  );
+  assert.equal(idempSame.allowed, true);
+  assert.equal(idempSame.reserved, true);
+  assert.equal(idempSame.idempotent, true);
+
+  // 5) Definitive pre-delete failure releases 'reserved' slot -> other admin can now reserve
+  const releasedPre = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.release_admin_account_deletion_reservation('${winner2}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(releasedPre.released, true);
+  assert.equal(releasedPre.reason, 'released');
+
+  const otherAfterRelease = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${loser2}'::uuid, 900) t; COMMIT;`)
+  );
+  assert.equal(otherAfterRelease.allowed, true);
+  assert.equal(otherAfterRelease.reserved, true);
+
+  // 6) In-flight transition ('deleting_auth') is RETAINED on release() and NEVER auto-expired
+  const inFlightRes = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_admin_deletion_in_flight('${loser2}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(inFlightRes.updated, true);
+  assert.equal(inFlightRes.reservation_status, 'deleting_auth');
+
+  const releaseBlocked = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.release_admin_account_deletion_reservation('${loser2}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(releaseBlocked.released, false);
+  assert.equal(releaseBlocked.reason, 'in_flight_retained');
+
+  // Force expires_at into the past and confirm 'deleting_auth' is NOT expired and still blocks winner2!
+  psql(`UPDATE public.admin_deletion_reservations SET expires_at = now() - interval '1 hour' WHERE user_id = '${loser2}';`);
+  const stillBlockedByInFlight = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${winner2}'::uuid, 900) t; COMMIT;`)
+  );
+  assert.equal(stillBlockedByInFlight.allowed, false);
+  assert.equal(stillBlockedByInFlight.reason, 'sole_admin_blocked');
+
+  // 6b) Concurrent admin ban/demotion MUST be blocked while another admin holds an in-flight deletion reservation!
+  const banWhileDeletingErr = psql(
+    `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${loser2}';
+     SELECT public.set_user_ban('${winner2}'::uuid, true, false);
+     ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(banWhileDeletingErr, /SOLE_ADMIN_BLOCKED/i, 'Banning the last unreserved active admin while another admin is deleting must fail with SOLE_ADMIN_BLOCKED');
+
+  const demoteWhileDeletingErr = psql(
+    `BEGIN; SET LOCAL ROLE service_role;
+     UPDATE public.profiles SET role = 'user' WHERE id = '${winner2}';
+     ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(demoteWhileDeletingErr, /SOLE_ADMIN_BLOCKED/i, 'Demoting the last unreserved active admin while another admin is deleting must fail with SOLE_ADMIN_BLOCKED');
+
+  // Clean up loser2 via finalize_admin_account_deletion_reservation
+  const finalized = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT json_build_object('finalized', finalized) FROM public.finalize_admin_account_deletion_reservation('${loser2}'::uuid); COMMIT;`)
+  );
+  assert.equal(finalized.finalized, true);
+
+  // 6c) Stale 'reserved' lease DOES auto-expire, causing mark_admin_deletion_in_flight to fail closed
+  const staleReserve = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${winner2}'::uuid, 60) t; COMMIT;`)
+  );
+  assert.equal(staleReserve.allowed, true);
+  psql(`UPDATE public.admin_deletion_reservations SET expires_at = now() - interval '5 minutes' WHERE user_id = '${winner2}';`);
+  const lostLeaseInFlight = JSON.parse(
+    psql(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.mark_admin_deletion_in_flight('${winner2}'::uuid) t; COMMIT;`)
+  );
+  assert.equal(lostLeaseInFlight.updated, false);
+  assert.equal(lostLeaseInFlight.reason, 'reservation_missing_or_expired');
+
+  // 7) 3 active admins concurrent PG race -> strictly 2 allowed, 1 blocked
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+      ('${ADMIN_3}', 'admin3@test.local', '{"display_name":"Admin 3"}');
+    UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${ADMIN_3}';
+  `);
+  const race3Raw = await Promise.all(
+    [ADMIN_U, ADMIN_2, ADMIN_3].map((uid, idx) =>
+      psqlAsync(`
+        BEGIN;
+        SET LOCAL ROLE service_role;
+        SELECT row_to_json(t) FROM public.reserve_admin_account_deletion('${uid}'::uuid, 900) t;
+        ${idx === 0 ? 'SELECT pg_sleep(0.25);' : ''}
+        COMMIT;
+      `)
+    )
+  );
+  const race3Results = race3Raw.map((out) => JSON.parse(out.split('\n')[0]));
+  assert.equal(race3Results.filter((r) => r.allowed === true).length, 2, `Expected 2 allowed in 3-admin race, got ${JSON.stringify(race3Results)}`);
+  assert.equal(race3Results.filter((r) => r.allowed === false && r.reason === 'sole_admin_blocked').length, 1);
+
+  // Deleting ADMIN_2 and ADMIN_3 cascades their reservations automatically via profiles ON DELETE CASCADE
+  psql(`DELETE FROM auth.users WHERE id IN ('${ADMIN_2}', '${ADMIN_3}');`);
+  const remainingReservations = psql(`SELECT count(*) FROM public.admin_deletion_reservations WHERE user_id IN ('${ADMIN_2}', '${ADMIN_3}');`);
+  assert.equal(Number(remainingReservations), 0, 'Deleting auth.users must cascade-remove admin_deletion_reservations');
+  psql(`BEGIN; SET LOCAL ROLE service_role; SELECT * FROM public.finalize_admin_account_deletion_reservation('${ADMIN_U}'::uuid); COMMIT;`);
+
+  // 8) Paired down-migration (idempotent on double-run) + forward re-apply test for 202612080001
+  const down20261208 = fs.readFileSync(path.join(ROOT, 'supabase/rollbacks/20261208_gate_e_atomic_admin_delete_reservation_down.sql'), 'utf8');
+  psql(down20261208);
+  psql(down20261208); // second execution must also succeed idempotently
+  const tableAfterDown = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'admin_deletion_reservations';`);
+  assert.equal(Number(tableAfterDown), 0, 'Paired 20261208 down-migration must drop admin_deletion_reservations');
+  psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql'), 'utf8'));
+  const tableAfterReapply = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'admin_deletion_reservations' AND rowsecurity = true;`);
+  assert.equal(Number(tableAfterReapply), 1, 'Forward re-apply of 202612080001 must restore admin_deletion_reservations with RLS enabled');
+  console.log('[pg-security] PASS: Fix A real PostgreSQL concurrency, ban/demotion guard, stale-lease expiry, reservation lifecycle, ON DELETE CASCADE, and idempotent rollback verified.');
+
+  // -------------------------------------------------------------------------
   // 4e. Gate E2.3.5 NEW-H2 + Gate E2.4.2 M0-DR-B1 & M0-SEC-L1:
   //     Disposable Supabase-compatible pg_dump -> pg_restore onto target WITH
   //     pre-existing ALTER DEFAULT PRIVILEGES + simulated platform public.rls_auto_enable()
@@ -1046,7 +1293,11 @@ try {
         'auth_mo_del', has_table_privilege('authenticated', 'public.media_objects', 'DELETE'),
         'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
         'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
-        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER')
+        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER'),
+        'anon_adr_sel', has_table_privilege('anon', 'public.admin_deletion_reservations', 'SELECT'),
+        'anon_adr_ins', has_table_privilege('anon', 'public.admin_deletion_reservations', 'INSERT'),
+        'auth_adr_sel', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'SELECT'),
+        'auth_adr_ins', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'INSERT')
       );
       `,
       { db: 'source_sb' }
@@ -1092,6 +1343,10 @@ try {
       auth_mo_trn: false,
       auth_mo_ref: false,
       auth_mo_trg: false,
+      anon_adr_sel: false,
+      anon_adr_ins: false,
+      auth_adr_sel: false,
+      auth_adr_ins: false,
     },
     'M0-SEC-L1 pre-restore sanity: source_sb table privileges must match live posture'
   );
@@ -1255,7 +1510,11 @@ try {
         'auth_mo_del', has_table_privilege('authenticated', 'public.media_objects', 'DELETE'),
         'auth_mo_trn', has_table_privilege('authenticated', 'public.media_objects', 'TRUNCATE'),
         'auth_mo_ref', has_table_privilege('authenticated', 'public.media_objects', 'REFERENCES'),
-        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER')
+        'auth_mo_trg', has_table_privilege('authenticated', 'public.media_objects', 'TRIGGER'),
+        'anon_adr_sel', has_table_privilege('anon', 'public.admin_deletion_reservations', 'SELECT'),
+        'anon_adr_ins', has_table_privilege('anon', 'public.admin_deletion_reservations', 'INSERT'),
+        'auth_adr_sel', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'SELECT'),
+        'auth_adr_ins', has_table_privilege('authenticated', 'public.admin_deletion_reservations', 'INSERT')
       );
       `,
       { db: 'restore_verify' }
@@ -1323,9 +1582,9 @@ try {
     `SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('spatial_ref_sys') AND rowsecurity = false;`,
     { db: 'restore_verify' }
   );
-  assert.equal(Number(restoredRlsOffAfterDump), 0, 'NEW-H2: all 24 restored tables must retain RLS enabled');
+  assert.equal(Number(restoredRlsOffAfterDump), 0, 'NEW-H2: all restored tables must retain RLS enabled');
   psql('DROP DATABASE restore_verify; DROP DATABASE source_sb;');
-  console.log(`[pg-security] PASS: Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 disposable Supabase-default-privileges pg_dump/pg_restore + post_restore_reapply_acls.sql verified (${expectedClassified.size}/${expectedClassified.size} RHYVIA definers + untouched rls_auto_enable + table write revocations + 24/24 RLS).`);
+  console.log(`[pg-security] PASS: Gate E2.3.5 NEW-H2 + E2.4.2 M0-DR-B1/M0-SEC-L1 disposable Supabase-default-privileges pg_dump/pg_restore + post_restore_reapply_acls.sql verified (${expectedClassified.size}/${expectedClassified.size} RHYVIA definers + untouched rls_auto_enable + table write revocations + all-table RLS).`);
 
   // Verify F-DB03: full rollback.sql executes cleanly without FK dependency error,
   // and re-applying all migrations + seed restores full schema & RLS cleanly.
