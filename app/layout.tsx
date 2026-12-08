@@ -11,6 +11,7 @@ import {
 import { getCurrentUserWithProfile } from '@/lib/supabase/server';
 import { THEME_INIT_SCRIPT } from '@/lib/theme';
 import { ThemeProvider } from '@/components/theme/ThemeProvider';
+import { NavigationIntentProvider } from '@/components/layout/NavigationIntentProvider';
 import { Navbar } from '@/components/layout/Navbar';
 import { Footer } from '@/components/layout/Footer';
 import { RouteTransition } from '@/components/layout/RouteTransition';
@@ -92,16 +93,18 @@ export default async function RootLayout({
           >
             Skip to main content
           </a>
-          <SystemBanners
-            supabaseConfigured={supabaseReady}
-            isBanned={Boolean(profile?.is_banned)}
-            maintenance={suppressMaintenanceBanner ? INACTIVE_MAINTENANCE_STATE : maintenance}
-          />
-          <Navbar profile={profile} />
-          <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">
-            <RouteTransition>{children}</RouteTransition>
-          </main>
-          <Footer />
+          <NavigationIntentProvider>
+            <SystemBanners
+              supabaseConfigured={supabaseReady}
+              isBanned={Boolean(profile?.is_banned)}
+              maintenance={suppressMaintenanceBanner ? INACTIVE_MAINTENANCE_STATE : maintenance}
+            />
+            <Navbar profile={profile} />
+            <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">
+              <RouteTransition>{children}</RouteTransition>
+            </main>
+            <Footer />
+          </NavigationIntentProvider>
         </ThemeProvider>
       </body>
     </html>

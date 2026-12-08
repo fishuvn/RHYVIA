@@ -2,6 +2,7 @@
 
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
+import { CACHE_TAGS, invalidatePublicTags } from '@/lib/cache/public-cache';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
 import {
   checkWritePermission,
@@ -85,6 +86,7 @@ export async function approveChangeRequestAction(input: {
     );
   }
 
+  invalidatePublicTags([CACHE_TAGS.VENUES, CACHE_TAGS.HOME, CACHE_TAGS.FORUM_COMPOSER]);
   revalidatePath('/mod');
   revalidatePath('/map');
   revalidatePath('/');
@@ -152,6 +154,8 @@ export async function updateProblemReportModAction(input: {
   const supabase = await createServerSupabaseClient();
   if (!supabase) return fail('UNCONFIGURED', 'Supabase is not configured.');
 
+  let reportMutated = false;
+
   const { error } = await supabase
     .from('problem_reports')
     .update({
@@ -175,6 +179,7 @@ export async function updateProblemReportModAction(input: {
       'Could not update problem report.'
     );
   }
+  reportMutated = true;
 
   if (parsed.data.cabinetId) {
     let targetCondition = parsed.data.cabinetCondition;
@@ -207,6 +212,12 @@ export async function updateProblemReportModAction(input: {
         .eq('id', parsed.data.cabinetId);
 
       if (cabErr) {
+        if (reportMutated) {
+          invalidatePublicTags([CACHE_TAGS.VENUES, CACHE_TAGS.HOME]);
+          revalidatePath('/mod');
+          revalidatePath('/map');
+          revalidatePath('/');
+        }
         return mapSupabaseActionError(
           'updateProblemReportModAction:cabinet',
           cabErr,
@@ -216,6 +227,7 @@ export async function updateProblemReportModAction(input: {
     }
   }
 
+  invalidatePublicTags([CACHE_TAGS.VENUES, CACHE_TAGS.HOME]);
   revalidatePath('/mod');
   revalidatePath('/map');
   revalidatePath('/');
@@ -259,6 +271,7 @@ export async function resolveContentFlagAction(input: {
   }
 
   const nowIso = new Date().toISOString();
+  let targetMutated = false;
 
   if (parsed.data.hideTarget) {
     let targetErr: { code?: string | null; message?: string | null } | null = null;
@@ -295,6 +308,7 @@ export async function resolveContentFlagAction(input: {
         'Failed to hide flagged content. Flag remains open.'
       );
     }
+    targetMutated = true;
   }
 
   const { error } = await supabase
@@ -307,9 +321,29 @@ export async function resolveContentFlagAction(input: {
     .eq('id', flagRow.id);
 
   if (error) {
+    if (targetMutated) {
+      invalidatePublicTags([
+        CACHE_TAGS.FORUM_THREADS,
+        CACHE_TAGS.FORUM_ALL,
+        CACHE_TAGS.HOME,
+        CACHE_TAGS.VENUES,
+      ]);
+      revalidatePath('/mod');
+      revalidatePath('/forum');
+      revalidatePath('/map');
+      revalidatePath('/');
+    }
     return mapSupabaseActionError('resolveContentFlagAction:update', error, 'Could not resolve flag.');
   }
 
+  if (targetMutated) {
+    invalidatePublicTags([
+      CACHE_TAGS.FORUM_THREADS,
+      CACHE_TAGS.FORUM_ALL,
+      CACHE_TAGS.HOME,
+      CACHE_TAGS.VENUES,
+    ]);
+  }
   revalidatePath('/mod');
   revalidatePath('/forum');
   revalidatePath('/map');
@@ -346,6 +380,7 @@ export async function upsertSongAction(input: unknown): Promise<ActionResult<{ i
   };
 
   let songId: string;
+  let songMutated = false;
 
   if (parsed.data.id) {
     const { data: updated, error: updErr } = await supabase
@@ -362,6 +397,7 @@ export async function upsertSongAction(input: unknown): Promise<ActionResult<{ i
       return fail('NOT_FOUND', 'Song not found.');
     }
     songId = updated.id;
+    songMutated = true;
   } else {
     const { data: inserted, error: insErr } = await supabase
       .from('songs')
@@ -373,6 +409,7 @@ export async function upsertSongAction(input: unknown): Promise<ActionResult<{ i
       return mapSupabaseActionError('upsertSongAction:insert', insErr, 'Could not save song.');
     }
     songId = inserted.id;
+    songMutated = true;
   }
 
   if (parsed.data.charts.length > 0) {
@@ -392,6 +429,12 @@ export async function upsertSongAction(input: unknown): Promise<ActionResult<{ i
       .upsert(chartRows, { onConflict: 'song_id,chart_type,difficulty' });
 
     if (chartErr) {
+      if (songMutated) {
+        invalidatePublicTags([CACHE_TAGS.SONGS, CACHE_TAGS.HOME]);
+        revalidatePath('/songs');
+        revalidatePath('/mod');
+        revalidatePath('/');
+      }
       return mapSupabaseActionError(
         'upsertSongAction:charts',
         chartErr,
@@ -400,8 +443,10 @@ export async function upsertSongAction(input: unknown): Promise<ActionResult<{ i
     }
   }
 
+  invalidatePublicTags([CACHE_TAGS.SONGS, CACHE_TAGS.HOME]);
   revalidatePath('/songs');
   revalidatePath('/mod');
+  revalidatePath('/');
   return ok({ id: songId });
 }
 
@@ -614,8 +659,12 @@ export async function bulkImportSongsAction(input: {
     }
   }
 
-  revalidatePath('/songs');
-  revalidatePath('/mod');
+  if (importedCount > 0) {
+    invalidatePublicTags([CACHE_TAGS.SONGS, CACHE_TAGS.HOME]);
+    revalidatePath('/songs');
+    revalidatePath('/mod');
+    revalidatePath('/');
+  }
 
   return ok({
     importedCount,
@@ -659,9 +708,19 @@ export async function upsertGameAction(input: unknown): Promise<ActionResult<{ i
     return mapSupabaseActionError('upsertGameAction', error, 'Could not save rhythm game.');
   }
 
+  invalidatePublicTags([
+    CACHE_TAGS.GAMES,
+    CACHE_TAGS.HOME,
+    CACHE_TAGS.SONGS,
+    CACHE_TAGS.VENUES,
+    CACHE_TAGS.FORUM_COMPOSER,
+    CACHE_TAGS.FORUM_THREADS,
+    CACHE_TAGS.FORUM_ALL,
+  ]);
   revalidatePath('/mod');
   revalidatePath('/map');
   revalidatePath('/songs');
+  revalidatePath('/forum');
   revalidatePath('/');
   return ok({ id: data.id });
 }
@@ -742,6 +801,16 @@ export async function setUserBanAction(input: {
     return mapSupabaseActionError('setUserBanAction', error, 'Could not update user suspension.');
   }
 
+  if (parsed.data.hideForumContent) {
+    invalidatePublicTags([
+      CACHE_TAGS.FORUM_THREADS,
+      CACHE_TAGS.FORUM_ALL,
+      CACHE_TAGS.HOME,
+      CACHE_TAGS.VENUES,
+    ]);
+    revalidatePath('/');
+    revalidatePath('/map');
+  }
   revalidatePath('/mod');
   revalidatePath('/forum');
   return ok({ updated: true });

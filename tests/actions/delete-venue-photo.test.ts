@@ -1,12 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockRevalidatePath = vi.fn();
+const mockUpdateTag = vi.fn();
 const mockGetCurrentUserWithProfile = vi.fn();
 const mockCreateServerSupabaseClient = vi.fn();
 const mockCreateConfiguredMediaService = vi.fn();
 
 vi.mock('next/cache', () => ({
   revalidatePath: (...args: unknown[]) => mockRevalidatePath(...args),
+  updateTag: (...args: unknown[]) => mockUpdateTag(...args),
+  revalidateTag: vi.fn(),
+  unstable_cache: <T extends (...args: unknown[]) => unknown>(fn: T) => fn,
 }));
 
 vi.mock('@/lib/supabase/server', () => ({
@@ -150,5 +154,58 @@ describe('deleteVenuePhotoAction orphan-object fix', () => {
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe('FORBIDDEN');
     expect(dbDeleteEqSpy).not.toHaveBeenCalled();
+  });
+
+  it('invalidates authoritative DB venue slug and CACHE_TAGS.VENUES even when caller passes a spoofed slug', async () => {
+    const VENUE_ID = '22222222-2222-4222-8222-222222222222';
+    mockGetCurrentUserWithProfile.mockResolvedValue({
+      profile: { id: OWNER_ID, role: 'user', is_banned: false },
+    });
+
+    mockCreateServerSupabaseClient.mockResolvedValue({
+      from: (table: string) => {
+        if (table === 'venue_photos') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    id: PHOTO_ID,
+                    venue_id: VENUE_ID,
+                    uploaded_by: OWNER_ID,
+                    media_url: 'https://cdn.example.com/photo.jpg',
+                    media_id: null,
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+            delete: () => ({
+              eq: async () => ({ error: null }),
+            }),
+          };
+        }
+        if (table === 'venues') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: { slug: 'round1-shibuya' },
+                  error: null,
+                }),
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected table ${table}`);
+      },
+    });
+
+    const res = await deleteVenuePhotoAction(PHOTO_ID, '../../spoofed-slug');
+    expect(res).toEqual({ ok: true, data: { deleted: true, deletionStatus: 'deleted' } });
+    expect(mockUpdateTag).toHaveBeenCalledWith('venues');
+    expect(mockUpdateTag).toHaveBeenCalledWith('venue:round1-shibuya');
+    expect(mockRevalidatePath).toHaveBeenCalledWith('/venues/round1-shibuya');
+    expect(mockRevalidatePath).not.toHaveBeenCalledWith('/venues/../../spoofed-slug');
   });
 });

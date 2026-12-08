@@ -127,7 +127,16 @@ export function ResetPasswordForm({
         >
           {message}
         </div>
-        <Link href="/auth/login" className={buttonLinkClasses('primary', 'lg', 'w-full')}>
+        <Link
+          href="/auth/login"
+          onClick={(event) => {
+            if (typeof window !== 'undefined' && process.env.NODE_ENV !== 'test') {
+              event.preventDefault();
+              window.location.assign('/auth/login');
+            }
+          }}
+          className={buttonLinkClasses('primary', 'lg', 'w-full')}
+        >
           Continue to Sign In
         </Link>
       </div>

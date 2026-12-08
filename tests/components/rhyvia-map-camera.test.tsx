@@ -44,6 +44,7 @@ interface MockMapInstance {
 }
 
 let activeMockMap: MockMapInstance | null = null;
+let latestMapConstructorOptions: Record<string, unknown> | null = null;
 
 function createMockMapInstance(): MockMapInstance {
   const layers = new Set<string>();
@@ -111,8 +112,18 @@ function createMockMapInstance(): MockMapInstance {
 
 vi.mock('maplibre-gl', () => {
   class MockMap {
-    constructor() {
+    constructor(options: Record<string, unknown>) {
+      latestMapConstructorOptions = options;
       activeMockMap = createMockMapInstance();
+      if (Array.isArray(options.center) && options.center.length === 2) {
+        activeMockMap.currentCenter = {
+          lng: Number(options.center[0]),
+          lat: Number(options.center[1]),
+        };
+      }
+      if (typeof options.zoom === 'number') {
+        activeMockMap.currentZoom = options.zoom;
+      }
       return activeMockMap as unknown as MockMap;
     }
   }
@@ -261,6 +272,7 @@ describe('RhyviaMap live camera transitions and click deduplication', () => {
 
   beforeEach(() => {
     activeMockMap = null;
+    latestMapConstructorOptions = null;
     mockReducedMotion(false);
     HTMLCanvasElement.prototype.getContext = vi.fn(() => ({} as WebGLRenderingContext)) as unknown as typeof HTMLCanvasElement.prototype.getContext;
   });
@@ -608,6 +620,158 @@ describe('RhyviaMap live camera transitions and click deduplication', () => {
       });
       expect(onViewportChange).toHaveBeenCalledTimes(1);
       expect(onViewportChange.mock.calls[0][0]).toMatchObject({ userInitiated: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('passes resolveInitialCamera and initialCenter/initialZoom directly into new maplibregl.Map without world-zoom flash and emits wrapped center', async () => {
+    vi.useFakeTimers();
+    try {
+      const onViewportChange = vi.fn();
+      const resolveInitialCamera = vi.fn(() => ({
+        center: [139.6987, 35.6619] as [number, number],
+        zoom: 13.5,
+      }));
+
+      const { unmount } = render(
+        <RhyviaMap
+          markers={[SAMPLE_VENUE_MARKER]}
+          selectedMarkerId={null}
+          onSelectMarker={vi.fn()}
+          onViewportChange={onViewportChange}
+          userLocation={null}
+          flyToTarget={null}
+          initialCenter={[2.3522, 48.8566]}
+          initialZoom={11}
+          resolveInitialCamera={resolveInitialCamera}
+        />
+      );
+
+      await vi.waitFor(() => expect(activeMockMap).not.toBeNull());
+      expect(resolveInitialCamera).toHaveBeenCalledTimes(1);
+      expect(latestMapConstructorOptions).toMatchObject({
+        center: [139.6987, 35.6619],
+        zoom: 13.5,
+      });
+
+      // Emit initial load with unwrapped longitude (e.g., 500 -> 140) -> snapshot includes wrapped center
+      activeMockMap!.currentCenter = { lat: 35.6619, lng: 499.6987 };
+      activeMockMap!.currentZoom = 13.5;
+      act(() => {
+        activeMockMap!.emit('load');
+      });
+
+      expect(onViewportChange).toHaveBeenCalledTimes(1);
+      const loadSnapshot = onViewportChange.mock.calls[0][0] as {
+        center?: { lat: number; lng: number };
+        zoom: number;
+        userInitiated: boolean;
+      };
+      expect(loadSnapshot.zoom).toBe(13.5);
+      expect(loadSnapshot.userInitiated).toBe(false);
+      expect(loadSnapshot.center?.lat).toBeCloseTo(35.6619, 4);
+      expect(loadSnapshot.center?.lng).toBeCloseTo(139.6987, 4);
+
+      // Subsequent moveend also emits wrapped center
+      onViewportChange.mockClear();
+      activeMockMap!.currentCenter = { lat: 34.6937, lng: -224.4977 };
+      activeMockMap!.currentZoom = 12;
+      act(() => {
+        activeMockMap!.emit('moveend', {});
+        vi.advanceTimersByTime(250);
+      });
+      expect(onViewportChange).toHaveBeenCalledTimes(1);
+      const moveSnapshot = onViewportChange.mock.calls[0][0] as {
+        center?: { lat: number; lng: number };
+        zoom: number;
+        userInitiated: boolean;
+      };
+      expect(moveSnapshot.zoom).toBe(12);
+      expect(moveSnapshot.userInitiated).toBe(true);
+      expect(moveSnapshot.center?.lat).toBeCloseTo(34.6937, 4);
+      expect(moveSnapshot.center?.lng).toBeCloseTo(135.5023, 4);
+
+      unmount();
+
+      // Fallback to initialCenter/initialZoom when resolveInitialCamera returns null
+      activeMockMap = null;
+      latestMapConstructorOptions = null;
+      render(
+        <RhyviaMap
+          markers={[SAMPLE_VENUE_MARKER]}
+          selectedMarkerId={null}
+          onSelectMarker={vi.fn()}
+          userLocation={null}
+          flyToTarget={null}
+          initialCenter={[2.3522, 48.8566]}
+          initialZoom={11}
+          resolveInitialCamera={() => null}
+        />
+      );
+
+      await vi.waitFor(() => expect(activeMockMap).not.toBeNull());
+      expect(latestMapConstructorOptions).toMatchObject({
+        center: [2.3522, 48.8566],
+        zoom: 11,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('emits normalized mapInstance bounds, zoom, and center on the 2000ms fallback timer instead of FALLBACK_WORLD_BOUNDS', async () => {
+    vi.useFakeTimers();
+    try {
+      const onViewportChange = vi.fn();
+
+      render(
+        <RhyviaMap
+          markers={[SAMPLE_VENUE_MARKER]}
+          selectedMarkerId={null}
+          onSelectMarker={vi.fn()}
+          onViewportChange={onViewportChange}
+          userLocation={null}
+          flyToTarget={null}
+          resolveInitialCamera={() => ({
+            center: [139.6987, 35.6619],
+            zoom: 13.5,
+          })}
+        />
+      );
+
+      await vi.waitFor(() => expect(activeMockMap).not.toBeNull());
+      activeMockMap!.getBounds.mockReturnValue({
+        getSouth: () => 35.61,
+        getNorth: () => 35.72,
+        getWest: () => 139.62,
+        getEast: () => 139.78,
+      });
+      activeMockMap!.currentCenter = { lat: 35.6619, lng: 139.6987 };
+      activeMockMap!.currentZoom = 13.5;
+
+      // Do not fire map 'load'; let the 2000ms initialBoundsTimer trigger
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+
+      expect(onViewportChange).toHaveBeenCalledTimes(1);
+      const fallbackSnapshot = onViewportChange.mock.calls[0][0] as {
+        bounds: { minLat: number; minLng: number; maxLat: number; maxLng: number };
+        zoom: number;
+        center?: { lat: number; lng: number };
+        userInitiated: boolean;
+      };
+      expect(fallbackSnapshot.bounds.minLat).toBeCloseTo(35.61, 4);
+      expect(fallbackSnapshot.bounds.minLng).toBeCloseTo(139.62, 4);
+      expect(fallbackSnapshot.bounds.maxLat).toBeCloseTo(35.72, 4);
+      expect(fallbackSnapshot.bounds.maxLng).toBeCloseTo(139.78, 4);
+      expect(fallbackSnapshot.zoom).toBe(13.5);
+      expect(fallbackSnapshot.center).toEqual({
+        lat: 35.6619,
+        lng: 139.6987,
+      });
+      expect(fallbackSnapshot.userInitiated).toBe(false);
     } finally {
       vi.useRealTimers();
     }

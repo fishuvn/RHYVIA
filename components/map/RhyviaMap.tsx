@@ -34,6 +34,7 @@ export interface MapFlyToTarget {
 export interface MapViewportSnapshot {
   bounds: ViewportBounds;
   zoom: number;
+  center?: { lat: number; lng: number };
   userInitiated: boolean;
 }
 
@@ -44,6 +45,9 @@ export interface RhyviaMapProps {
   onViewportChange?: (viewport: MapViewportSnapshot) => void;
   userLocation: UserGpsLocation | null;
   flyToTarget: MapFlyToTarget | null;
+  initialCenter?: [number, number];
+  initialZoom?: number;
+  resolveInitialCamera?: () => { center: [number, number]; zoom: number } | null;
   className?: string;
 }
 
@@ -228,6 +232,18 @@ function normalizeMapBounds(map: MapLibreMap): ViewportBounds {
   };
 }
 
+function readNormalizedCenter(map: MapLibreMap): { lat: number; lng: number } | undefined {
+  if (typeof map.getCenter !== 'function') return undefined;
+  const c = map.getCenter();
+  if (!c || !Number.isFinite(c.lat) || !Number.isFinite(c.lng)) return undefined;
+  const lng =
+    c.lng >= -180 && c.lng <= 180 ? (Object.is(c.lng, -0) ? 0 : c.lng) : wrapLongitude(c.lng);
+  return {
+    lat: clampLat(c.lat),
+    lng,
+  };
+}
+
 function buildAccuracyCircleGeoJson(
   location: UserGpsLocation | null
 ): GeoJSON.FeatureCollection<GeoJSON.Polygon> {
@@ -306,6 +322,9 @@ export function RhyviaMap({
   onViewportChange,
   userLocation,
   flyToTarget,
+  initialCenter,
+  initialZoom,
+  resolveInitialCamera,
   className,
 }: RhyviaMapProps) {
   const { resolvedTheme } = useTheme();
@@ -321,6 +340,9 @@ export function RhyviaMap({
   const selectedMarkerIdRef = useRef<string | null>(selectedMarkerId);
   const onSelectMarkerRef = useRef(onSelectMarker);
   const onViewportChangeRef = useRef(onViewportChange);
+  const initialCenterRef = useRef<[number, number] | undefined>(initialCenter);
+  const initialZoomRef = useRef<number | undefined>(initialZoom);
+  const resolveInitialCameraRef = useRef(resolveInitialCamera);
 
   const [mapReady, setMapReady] = useState(false);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
@@ -367,17 +389,40 @@ export function RhyviaMap({
     let mapInstance: MapLibreMap | null = null;
     let resizeObserver: ResizeObserver | null = null;
 
-    const emitViewport = (bounds: ViewportBounds, zoom: number, userInitiated: boolean) => {
+    const emitViewport = (
+      bounds: ViewportBounds,
+      zoom: number,
+      userInitiated: boolean,
+      center?: { lat: number; lng: number }
+    ) => {
       emittedInitialBounds = true;
       if (initialBoundsTimer) {
         clearTimeout(initialBoundsTimer);
         initialBoundsTimer = null;
       }
-      onViewportChangeRef.current?.({ bounds, zoom, userInitiated });
+      onViewportChangeRef.current?.({
+        bounds,
+        zoom,
+        ...(center ? { center } : {}),
+        userInitiated,
+      });
     };
 
     initialBoundsTimer = setTimeout(() => {
       if (!cancelled && !emittedInitialBounds) {
+        if (mapInstance) {
+          try {
+            const bounds = normalizeMapBounds(mapInstance);
+            const rawZoom =
+              typeof mapInstance.getZoom === 'function' ? mapInstance.getZoom() : DEFAULT_ZOOM;
+            const zoom = Number.isFinite(rawZoom) ? rawZoom : DEFAULT_ZOOM;
+            const center = readNormalizedCenter(mapInstance);
+            emitViewport(bounds, zoom, false, center);
+            return;
+          } catch {
+            // Fall through to default world bounds if mapInstance bounds are unavailable
+          }
+        }
         emitViewport(FALLBACK_WORLD_BOUNDS, DEFAULT_ZOOM, false);
       }
     }, 2000);
@@ -400,11 +445,30 @@ export function RhyviaMap({
         const initialStyleUrl = getMapStyleUrlForTheme(resolvedThemeRef.current);
         currentStyleUrlRef.current = initialStyleUrl;
 
+        const resolvedCamera = resolveInitialCameraRef.current?.() ?? null;
+        const candidateCenter = resolvedCamera?.center ?? initialCenterRef.current;
+        const candidateZoom = resolvedCamera?.zoom ?? initialZoomRef.current;
+
+        const resolvedCenter: [number, number] =
+          candidateCenter &&
+          Number.isFinite(candidateCenter[0]) &&
+          Number.isFinite(candidateCenter[1])
+            ? [
+                Math.min(Math.max(candidateCenter[0], -180), 180),
+                Math.min(Math.max(candidateCenter[1], -85), 85),
+              ]
+            : DEFAULT_CENTER;
+
+        const resolvedZoom =
+          typeof candidateZoom === 'number' && Number.isFinite(candidateZoom)
+            ? Math.min(Math.max(candidateZoom, 1), 19)
+            : DEFAULT_ZOOM;
+
         mapInstance = new maplibregl.Map({
           container,
           style: initialStyleUrl,
-          center: DEFAULT_CENTER,
-          zoom: DEFAULT_ZOOM,
+          center: resolvedCenter,
+          zoom: resolvedZoom,
           minZoom: 1,
           maxZoom: 19,
           attributionControl: { compact: true },
@@ -692,7 +756,12 @@ export function RhyviaMap({
 
           setMapReady(true);
           mapInstance.resize();
-          emitViewport(normalizeMapBounds(mapInstance), mapInstance.getZoom(), false);
+          emitViewport(
+            normalizeMapBounds(mapInstance),
+            mapInstance.getZoom(),
+            false,
+            readNormalizedCenter(mapInstance)
+          );
         });
 
         mapInstance.on('movestart', () => {
@@ -712,7 +781,8 @@ export function RhyviaMap({
               emitViewport(
                 normalizeMapBounds(mapInstance),
                 mapInstance.getZoom(),
-                !wasProgrammatic
+                !wasProgrammatic,
+                readNormalizedCenter(mapInstance)
               );
             }
           }, MOVEEND_DEBOUNCE_MS);

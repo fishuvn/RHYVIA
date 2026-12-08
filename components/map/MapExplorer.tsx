@@ -39,7 +39,11 @@ import { Badge } from '@/components/ui/Badge';
 import { Button, buttonLinkClasses } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import type { ActiveGameOption, MapVenueItem } from '@/lib/data/venues';
-import { haversineDistanceKm, type ViewportBounds } from '@/lib/geo/bounds';
+import {
+  haversineDistanceKm,
+  wrapLongitude,
+  type ViewportBounds,
+} from '@/lib/geo/bounds';
 import type { VenueStatus } from '@/lib/types/database';
 import {
   clusterVenues,
@@ -57,6 +61,13 @@ import {
   formatFreshnessTimestamp,
   hasMeaningfulBoundsShift,
 } from '@/lib/venues/map-discovery';
+import {
+  quantizeBoundsForPublicApi,
+  readMapSessionState,
+  writeMapSessionState,
+  type MapCameraProvenance,
+  type PersistedMapCamera,
+} from '@/lib/venues/map-session-state';
 import { cn, countryCodeToName } from '@/lib/utils';
 
 export interface MapExplorerInitialFilters {
@@ -68,6 +79,7 @@ export interface MapExplorerInitialFilters {
   autoNearby: boolean;
   query: string;
   radiusKm: number;
+  hasExplicitFilterParams?: boolean;
 }
 
 export interface MapExplorerProps {
@@ -94,6 +106,7 @@ const RADIUS_OPTIONS = [5, 15, 50, 100] as const;
 const MIN_CABINET_OPTIONS = [0, 2, 5, 10] as const;
 const VENUE_DETAIL_MIN_ZOOM = 14.5;
 const CLUSTER_MEMBER_MIN_ZOOM = 15;
+const GPS_PRIVACY_GUARD_KM = 2;
 const STATUS_FILTER_OPTIONS: ReadonlyArray<{
   value: VenueStatus | 'all' | null;
   label: string;
@@ -103,6 +116,88 @@ const STATUS_FILTER_OPTIONS: ReadonlyArray<{
   { value: 'temporarily_closed', label: 'Temporarily closed' },
   { value: 'all', label: 'Include closed' },
 ];
+
+function normalizeRadiusKm(value: number): 5 | 15 | 50 | 100 {
+  return value === 5 || value === 15 || value === 50 || value === 100 ? value : 15;
+}
+
+function deriveCameraFromSnapshot(snapshot: {
+  bounds: ViewportBounds;
+  zoom: number;
+  center?: { lat: number; lng: number };
+}): PersistedMapCamera | null {
+  if (!Number.isFinite(snapshot.zoom)) return null;
+  const zoom = Math.min(Math.max(snapshot.zoom, 1), 19);
+
+  if (
+    snapshot.center &&
+    Number.isFinite(snapshot.center.lat) &&
+    Number.isFinite(snapshot.center.lng)
+  ) {
+    const wrappedLng =
+      snapshot.center.lng >= -180 && snapshot.center.lng <= 180
+        ? snapshot.center.lng
+        : wrapLongitude(snapshot.center.lng);
+    return {
+      center: [
+        Object.is(wrappedLng, -0) ? 0 : Math.min(Math.max(wrappedLng, -180), 180),
+        Math.min(Math.max(snapshot.center.lat, -85), 85),
+      ],
+      zoom,
+    };
+  }
+
+  const { minLat, maxLat, minLng, maxLng } = snapshot.bounds;
+  if (
+    !Number.isFinite(minLat) ||
+    !Number.isFinite(maxLat) ||
+    !Number.isFinite(minLng) ||
+    !Number.isFinite(maxLng)
+  ) {
+    return null;
+  }
+
+  const lat = Math.min(Math.max((minLat + maxLat) / 2, -85), 85);
+  const wMin = wrapLongitude(minLng);
+  const wMax = wrapLongitude(maxLng);
+  const rawLng =
+    wMin > wMax
+      ? wrapLongitude(wMin + (180 - wMin + (wMax + 180)) / 2)
+      : wrapLongitude((wMin + wMax) / 2);
+  const lng = Math.min(Math.max(rawLng, -180), 180);
+
+  return {
+    center: [lng, lat],
+    zoom,
+  };
+}
+
+function isNearGpsLocation(
+  center: { lat: number; lng: number },
+  gps: UserGpsLocation | null
+): boolean {
+  if (!gps) return false;
+  if (
+    !Number.isFinite(center.lat) ||
+    !Number.isFinite(center.lng) ||
+    !Number.isFinite(gps.lat) ||
+    !Number.isFinite(gps.lng)
+  ) {
+    return false;
+  }
+  return haversineDistanceKm(center, { lat: gps.lat, lng: gps.lng }) < GPS_PRIVACY_GUARD_KM;
+}
+
+function shouldBlockCameraForGpsPrivacy(
+  camera: PersistedMapCamera,
+  provenance: MapCameraProvenance,
+  gps: UserGpsLocation | null
+): boolean {
+  if (provenance === 'place' || provenance === 'venue') {
+    return false;
+  }
+  return isNearGpsLocation({ lat: camera.center[1], lng: camera.center[0] }, gps);
+}
 
 function geolocationErrorMessage(error: GeolocationPositionError): string {
   switch (error.code) {
@@ -129,7 +224,9 @@ export function MapExplorer({
   const [statusFilter, setStatusFilter] = useState<VenueStatus | 'all' | null>(
     initialFilters.status ?? null
   );
-  const [radiusKm, setRadiusKm] = useState<number>(initialFilters.radiusKm);
+  const [radiusKm, setRadiusKm] = useState<5 | 15 | 50 | 100>(() =>
+    normalizeRadiusKm(initialFilters.radiusKm)
+  );
   const [keywordFilter, setKeywordFilter] = useState<string>(initialFilters.query);
 
   // Place/city search autocomplete state
@@ -153,6 +250,7 @@ export function MapExplorer({
   const [liveViewport, setLiveViewport] = useState<{
     bounds: ViewportBounds;
     zoom: number;
+    center?: { lat: number; lng: number };
   } | null>(null);
   const [searchedViewport, setSearchedViewport] = useState<{
     bounds: ViewportBounds;
@@ -160,6 +258,7 @@ export function MapExplorer({
   } | null>(null);
   const [areaDirty, setAreaDirty] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const [cameraRevision, setCameraRevision] = useState(0);
 
   // Venue dataset, truncation, freshness & error states
   const [venues, setVenues] = useState<MapVenueItem[]>([]);
@@ -183,8 +282,17 @@ export function MapExplorer({
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const searchedViewportRef = useRef<{ bounds: ViewportBounds; zoom: number } | null>(null);
   const searchModeRef = useRef<'bounds' | 'nearby'>(searchMode);
+  const userLocationRef = useRef<UserGpsLocation | null>(userLocation);
   const venuesRef = useRef<MapVenueItem[]>(venues);
   const venueListItemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
+  const storageHydratedRef = useRef(false);
+  const hasUserInteractedRef = useRef(false);
+  const lastSafeCameraRef = useRef<PersistedMapCamera | null>(null);
+  const cameraProvenanceRef = useRef<MapCameraProvenance>('default');
+
+  const markUserInteraction = useCallback(() => {
+    hasUserInteractedRef.current = true;
+  }, []);
 
   useEffect(() => {
     if (!selectedVenueId) return;
@@ -206,6 +314,10 @@ export function MapExplorer({
   }, [searchMode]);
 
   useEffect(() => {
+    userLocationRef.current = userLocation;
+  }, [userLocation]);
+
+  useEffect(() => {
     venuesRef.current = venues;
   }, [venues]);
 
@@ -223,6 +335,111 @@ export function MapExplorer({
     () => selectedGames.map((slug) => gameNameBySlug.get(slug.toLowerCase()) ?? slug),
     [selectedGames, gameNameBySlug]
   );
+
+  const resolveInitialCamera = useCallback((): PersistedMapCamera | null => {
+    if (initialFilters.autoNearby) {
+      return null;
+    }
+    const saved = readMapSessionState();
+    if (!saved?.camera) {
+      return null;
+    }
+    cameraProvenanceRef.current = 'restored';
+    lastSafeCameraRef.current = saved.camera;
+    return saved.camera;
+  }, [initialFilters.autoNearby]);
+
+  // Hydrate non-PII filters & selectedVenueId once on client mount without SSR mismatch
+  useEffect(() => {
+    let cancelled = false;
+    const saved = readMapSessionState();
+
+    if (saved?.camera && lastSafeCameraRef.current === null) {
+      lastSafeCameraRef.current = saved.camera;
+      if (!initialFilters.autoNearby && cameraProvenanceRef.current === 'default') {
+        cameraProvenanceRef.current = 'restored';
+      }
+    }
+
+    const shouldRestoreFilters = Boolean(
+      saved && !initialFilters.hasExplicitFilterParams && !initialFilters.autoNearby
+    );
+    const shouldRestoreVenue = Boolean(
+      saved &&
+        !initialFilters.hasExplicitFilterParams &&
+        !initialFilters.autoNearby &&
+        saved.selectedVenueId
+    );
+
+    if (!shouldRestoreFilters && !shouldRestoreVenue) {
+      storageHydratedRef.current = true;
+      return;
+    }
+
+    const validGameSlugs = new Set(games.map((g) => g.slug.toLowerCase()));
+
+    queueMicrotask(() => {
+      if (cancelled || !saved) return;
+      if (shouldRestoreFilters) {
+        const validSavedGames = saved.filters.games.filter((slug) =>
+          validGameSlugs.has(slug.toLowerCase())
+        );
+        setSelectedGames(validSavedGames);
+        setVerifiedOnly(saved.filters.verifiedOnly);
+        setWorkingOnly(saved.filters.workingOnly);
+        setMinCabinets(saved.filters.minCabinets);
+        setStatusFilter(saved.filters.status);
+        setRadiusKm(saved.filters.radiusKm);
+        setKeywordFilter(saved.filters.query);
+        setActivePlaceLabel(saved.filters.activePlaceLabel);
+        if (saved.filters.query) {
+          setSearchInput(saved.filters.query);
+        } else if (saved.filters.activePlaceLabel) {
+          setSearchInput(saved.filters.activePlaceLabel);
+        }
+      }
+      if (shouldRestoreVenue && saved.selectedVenueId) {
+        setSelectedVenueId(saved.selectedVenueId);
+      }
+      storageHydratedRef.current = true;
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // Run only once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist non-PII map continuity state (NEVER persists GPS/location/nearby coordinates)
+  useEffect(() => {
+    if (!storageHydratedRef.current || !hasUserInteractedRef.current) return;
+    writeMapSessionState({
+      camera: lastSafeCameraRef.current,
+      filters: {
+        games: selectedGames,
+        verifiedOnly,
+        workingOnly,
+        minCabinets,
+        status: statusFilter,
+        query: keywordFilter,
+        activePlaceLabel,
+        radiusKm,
+      },
+      selectedVenueId,
+    });
+  }, [
+    selectedGames,
+    verifiedOnly,
+    workingOnly,
+    minCabinets,
+    statusFilter,
+    keywordFilter,
+    activePlaceLabel,
+    radiusKm,
+    selectedVenueId,
+    cameraRevision,
+  ]);
 
   const triggerFlyTo = useCallback(
     (
@@ -245,7 +462,37 @@ export function MapExplorer({
   // Handle debounced map viewport updates: auto-load initial viewport or programmatic jumps,
   // prompt "Search this area" after meaningful manual pans without firing redundant requests.
   const handleViewportChange = useCallback((snapshot: MapViewportSnapshot) => {
-    setLiveViewport({ bounds: snapshot.bounds, zoom: snapshot.zoom });
+    setLiveViewport({
+      bounds: snapshot.bounds,
+      zoom: snapshot.zoom,
+      center: snapshot.center,
+    });
+
+    if (snapshot.userInitiated) {
+      cameraProvenanceRef.current = 'user';
+    }
+
+    const provenance = cameraProvenanceRef.current;
+    const isPersistableProvenance =
+      provenance === 'place' ||
+      provenance === 'venue' ||
+      (provenance === 'user' && snapshot.userInitiated);
+    const canPersistCamera =
+      searchModeRef.current !== 'nearby' &&
+      provenance !== 'gps' &&
+      isPersistableProvenance;
+
+    if (canPersistCamera) {
+      const safeCamera = deriveCameraFromSnapshot(snapshot);
+      if (
+        safeCamera &&
+        !shouldBlockCameraForGpsPrivacy(safeCamera, provenance, userLocationRef.current)
+      ) {
+        lastSafeCameraRef.current = safeCamera;
+        hasUserInteractedRef.current = true;
+        setCameraRevision((rev) => rev + 1);
+      }
+    }
 
     const prevSearched = searchedViewportRef.current;
     if (!prevSearched) {
@@ -279,10 +526,25 @@ export function MapExplorer({
   // Commit current map viewport as the searched area
   const handleSearchThisArea = useCallback(() => {
     if (!liveViewport) return;
+    cameraProvenanceRef.current = 'user';
+    searchModeRef.current = 'bounds';
     setSearchMode('bounds');
     setSearchedViewport({ bounds: liveViewport.bounds, zoom: liveViewport.zoom });
     setAreaDirty(false);
     setSelectedClusterId(null);
+    const safeCamera = deriveCameraFromSnapshot(liveViewport);
+    if (
+      safeCamera &&
+      !shouldBlockCameraForGpsPrivacy(
+        safeCamera,
+        cameraProvenanceRef.current,
+        userLocationRef.current
+      )
+    ) {
+      lastSafeCameraRef.current = safeCamera;
+      hasUserInteractedRef.current = true;
+      setCameraRevision((rev) => rev + 1);
+    }
     setRefreshNonce((n) => n + 1);
   }, [liveViewport]);
 
@@ -322,7 +584,11 @@ export function MapExplorer({
           return;
         }
 
-        setUserLocation({ lat, lng, accuracyMeters });
+        const nextLocation: UserGpsLocation = { lat, lng, accuracyMeters };
+        cameraProvenanceRef.current = 'gps';
+        searchModeRef.current = 'nearby';
+        userLocationRef.current = nextLocation;
+        setUserLocation(nextLocation);
         setLocationStatus('ready');
         setLocationError(null);
         setSearchMode('nearby');
@@ -350,6 +616,8 @@ export function MapExplorer({
       locateMeOnce();
       return;
     }
+    cameraProvenanceRef.current = 'gps';
+    searchModeRef.current = 'nearby';
     setSearchMode('nearby');
     setAreaDirty(false);
     const zoomForRadius =
@@ -358,6 +626,8 @@ export function MapExplorer({
   }, [userLocation, locateMeOnce, radiusKm, triggerFlyTo]);
 
   const handleClearNearbyMode = useCallback(() => {
+    cameraProvenanceRef.current = 'default';
+    searchModeRef.current = 'bounds';
     setSearchMode('bounds');
     if (liveViewport) {
       setSearchedViewport({ bounds: liveViewport.bounds, zoom: liveViewport.zoom });
@@ -509,10 +779,11 @@ export function MapExplorer({
     }
 
     if (!searchedViewport) return null;
-    qs.set('minLat', String(searchedViewport.bounds.minLat));
-    qs.set('minLng', String(searchedViewport.bounds.minLng));
-    qs.set('maxLat', String(searchedViewport.bounds.maxLat));
-    qs.set('maxLng', String(searchedViewport.bounds.maxLng));
+    const quantizedBounds = quantizeBoundsForPublicApi(searchedViewport.bounds);
+    qs.set('minLat', String(quantizedBounds.minLat));
+    qs.set('minLng', String(quantizedBounds.minLng));
+    qs.set('maxLat', String(quantizedBounds.maxLat));
+    qs.set('maxLng', String(quantizedBounds.maxLng));
     return `/api/venues/bounds?${qs.toString()}`;
   }, [
     supabaseConfigured,
@@ -728,6 +999,7 @@ export function MapExplorer({
 
   const handleSelectMarker = useCallback(
     (marker: ClusterMarker | null) => {
+      markUserInteraction();
       if (!marker) {
         setSelectedVenueId(null);
         setSelectedClusterId(null);
@@ -737,30 +1009,37 @@ export function MapExplorer({
         setSelectedVenueId(null);
         setSelectedClusterId(marker.id);
       } else {
+        cameraProvenanceRef.current = 'venue';
         setSelectedClusterId(null);
         setSelectedVenueId(marker.venueId);
         triggerFlyTo(marker.lat, marker.lng, { minZoom: VENUE_DETAIL_MIN_ZOOM });
       }
     },
-    [triggerFlyTo]
+    [markUserInteraction, triggerFlyTo]
   );
 
   const handleZoomIntoCluster = useCallback(
     (cluster: GroupClusterMarker) => {
+      markUserInteraction();
+      cameraProvenanceRef.current = 'venue';
       const plan = computeClusterZoomPlan(cluster, liveViewport?.zoom ?? 10);
       setSelectedClusterId(null);
       triggerFlyTo(plan.lat, plan.lng, { zoom: plan.zoom, bounds: plan.bounds });
     },
-    [liveViewport?.zoom, triggerFlyTo]
+    [liveViewport?.zoom, markUserInteraction, triggerFlyTo]
   );
 
   const toggleGame = (slug: string) => {
+    markUserInteraction();
     setSelectedGames((prev) =>
       prev.includes(slug) ? prev.filter((item) => item !== slug) : [...prev, slug]
     );
   };
 
   const handleSelectSuggestion = (place: GeocodeSuggestion) => {
+    markUserInteraction();
+    cameraProvenanceRef.current = 'place';
+    searchModeRef.current = 'bounds';
     setSearchMode('bounds');
     setSearchInput(place.label);
     setActivePlaceLabel(place.label);
@@ -771,11 +1050,13 @@ export function MapExplorer({
   };
 
   const handleApplyKeywordFilter = () => {
+    markUserInteraction();
     setKeywordFilter(searchInput.trim());
     setSuggestionsOpen(false);
   };
 
   const handleClearSearch = () => {
+    markUserInteraction();
     setSearchInput('');
     setKeywordFilter('');
     setActivePlaceLabel(null);
@@ -784,6 +1065,7 @@ export function MapExplorer({
   };
 
   const handleResetFilters = () => {
+    markUserInteraction();
     setSelectedGames([]);
     setVerifiedOnly(false);
     setWorkingOnly(false);
@@ -792,9 +1074,12 @@ export function MapExplorer({
     setKeywordFilter('');
     setSearchInput('');
     setActivePlaceLabel(null);
+    setSelectedVenueId(null);
   };
 
   const handleSelectVenueFromList = (venue: MapVenueItem) => {
+    markUserInteraction();
+    cameraProvenanceRef.current = 'venue';
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
     triggerFlyTo(venue.lat, venue.lng, { minZoom: VENUE_DETAIL_MIN_ZOOM });
@@ -804,6 +1089,8 @@ export function MapExplorer({
   };
 
   const handleSelectVenueFromCluster = (venue: MapVenueItem) => {
+    markUserInteraction();
+    cameraProvenanceRef.current = 'venue';
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
     triggerFlyTo(venue.lat, venue.lng, { minZoom: CLUSTER_MEMBER_MIN_ZOOM });
@@ -1090,7 +1377,10 @@ export function MapExplorer({
                         key={km}
                         type="button"
                         aria-pressed={active}
-                        onClick={() => setRadiusKm(km)}
+                        onClick={() => {
+                          markUserInteraction();
+                          setRadiusKm(km);
+                        }}
                         className={cn(
                           'rounded px-2 py-1 font-mono text-xs font-medium tabular-nums transition-colors cursor-pointer',
                           active
@@ -1123,7 +1413,10 @@ export function MapExplorer({
               <button
                 type="button"
                 aria-pressed={verifiedOnly}
-                onClick={() => setVerifiedOnly((prev) => !prev)}
+                onClick={() => {
+                  markUserInteraction();
+                  setVerifiedOnly((prev) => !prev);
+                }}
                 className={cn(
                   'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer',
                   verifiedOnly
@@ -1138,7 +1431,10 @@ export function MapExplorer({
               <button
                 type="button"
                 aria-pressed={workingOnly}
-                onClick={() => setWorkingOnly((prev) => !prev)}
+                onClick={() => {
+                  markUserInteraction();
+                  setWorkingOnly((prev) => !prev);
+                }}
                 className={cn(
                   'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer',
                   workingOnly
@@ -1167,7 +1463,10 @@ export function MapExplorer({
                 <select
                   aria-label="Minimum cabinets"
                   value={minCabinets}
-                  onChange={(e) => setMinCabinets(Number(e.target.value))}
+                  onChange={(e) => {
+                    markUserInteraction();
+                    setMinCabinets(Number(e.target.value));
+                  }}
                   className="h-8 w-full rounded-md border border-line-strong bg-surface px-2 text-xs text-ink"
                 >
                   {MIN_CABINET_OPTIONS.map((count) => (
@@ -1184,6 +1483,7 @@ export function MapExplorer({
                   aria-label="Venue status"
                   value={statusFilter ?? ''}
                   onChange={(e) => {
+                    markUserInteraction();
                     const val = e.target.value;
                     setStatusFilter(val === '' ? null : (val as VenueStatus | 'all'));
                   }}
@@ -1277,7 +1577,10 @@ export function MapExplorer({
                 {minCabinets > 0 ? (
                   <button
                     type="button"
-                    onClick={() => setMinCabinets(0)}
+                    onClick={() => {
+                      markUserInteraction();
+                      setMinCabinets(0);
+                    }}
                     aria-label="Remove minimum cabinets filter"
                     className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-subtle px-2 py-0.5 text-[11px] font-medium text-ink cursor-pointer"
                   >
@@ -1288,7 +1591,10 @@ export function MapExplorer({
                 {statusFilter ? (
                   <button
                     type="button"
-                    onClick={() => setStatusFilter(null)}
+                    onClick={() => {
+                      markUserInteraction();
+                      setStatusFilter(null);
+                    }}
                     aria-label="Remove status filter"
                     className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-subtle px-2 py-0.5 text-[11px] font-medium text-ink cursor-pointer"
                   >
@@ -1650,6 +1956,7 @@ export function MapExplorer({
             onViewportChange={handleViewportChange}
             userLocation={userLocation}
             flyToTarget={flyToTarget}
+            resolveInitialCamera={resolveInitialCamera}
           />
         </div>
 
@@ -1729,7 +2036,10 @@ export function MapExplorer({
                 activeGameNames={activeGameNames}
                 hasUserLocation={userLocation !== null}
                 isStale={isStaleData}
-                onClose={() => setSelectedVenueId(null)}
+                onClose={() => {
+                  markUserInteraction();
+                  setSelectedVenueId(null);
+                }}
               />
             </div>
           </div>

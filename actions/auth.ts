@@ -1,8 +1,10 @@
 'use server';
 
+import { revalidatePath } from 'next/cache';
 import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { readMaintenanceState } from '@/lib/maintenance/server';
 import { DEFAULT_MAINTENANCE_MESSAGE } from '@/lib/maintenance/status';
@@ -11,6 +13,14 @@ import { buildPasswordRecoveryRedirectUrl } from '@/lib/auth/recovery';
 import { sanitizeNextPath } from '@/lib/auth/safe-next';
 import { fail, ok, type ActionResult } from '@/lib/errors';
 import { extractTrustedClientIp, verifyTurnstileToken } from '@/lib/security/turnstile';
+
+async function readPublicMaintenanceState() {
+  try {
+    return await readMaintenanceState(createPublicSupabaseClient());
+  } catch {
+    return await readMaintenanceState(null);
+  }
+}
 
 async function resolveActionClientIp(): Promise<string | undefined> {
   try {
@@ -83,6 +93,7 @@ export async function signInWithEmailAction(
   }
 
   const redirectTo = sanitizeNextPath(parsed.data.next, '/map');
+  revalidatePath('/', 'layout');
   redirect(redirectTo);
 }
 
@@ -120,7 +131,7 @@ export async function signUpWithEmailAction(
     return fail('UNCONFIGURED', 'Supabase authentication is not configured in this environment.');
   }
 
-  const maintenance = await readMaintenanceState(supabase);
+  const maintenance = await readPublicMaintenanceState();
   if (maintenance.active) {
     return fail('FORBIDDEN', maintenance.message ?? DEFAULT_MAINTENANCE_MESSAGE);
   }
@@ -149,6 +160,7 @@ export async function signUpWithEmailAction(
   }
 
   if (data.session) {
+    revalidatePath('/', 'layout');
     redirect(nextPath);
   }
 
@@ -188,7 +200,7 @@ export async function requestPasswordResetAction(
     return fail('UNCONFIGURED', 'Supabase authentication is not configured in this environment.');
   }
 
-  const maintenance = await readMaintenanceState(supabase);
+  const maintenance = await readPublicMaintenanceState();
   if (maintenance.active) {
     return fail('FORBIDDEN', maintenance.message ?? DEFAULT_MAINTENANCE_MESSAGE);
   }
@@ -251,5 +263,6 @@ export async function signOutAction(): Promise<void> {
   if (supabase) {
     await supabase.auth.signOut();
   }
+  revalidatePath('/', 'layout');
   redirect('/');
 }

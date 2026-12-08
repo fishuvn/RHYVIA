@@ -6,6 +6,7 @@ import { LiveCommunityOverview } from '@/components/home/LiveCommunityOverview';
 import { getHomeDiscoveryData } from '@/lib/data/home';
 
 export const dynamic = 'force-dynamic';
+export const unstable_dynamicStaleTime = 30;
 
 export default async function HomePage() {
   const data = await getHomeDiscoveryData();

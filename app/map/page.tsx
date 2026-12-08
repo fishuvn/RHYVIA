@@ -13,6 +13,17 @@ export const metadata: Metadata = {
 type SearchParamRecord = Record<string, string | string[] | undefined>;
 
 const ALLOWED_RADII = new Set([5, 15, 50, 100]);
+const EXPLICIT_FILTER_PARAM_KEYS = [
+  'games',
+  'verified',
+  'verifiedOnly',
+  'working',
+  'workingOnly',
+  'minCabinets',
+  'status',
+  'q',
+  'radius',
+] as const;
 const ALLOWED_STATUSES = new Set<string>([
   'active',
   'temporarily_closed',
@@ -68,6 +79,9 @@ export default async function MapPage({
 
   const rawRadius = Number(firstParam(resolvedParams.radius));
   const radiusKm = ALLOWED_RADII.has(rawRadius) ? rawRadius : 15;
+  const autoNearby = parseTruthy(firstParam(resolvedParams.nearby));
+  const hasExplicitFilterParams =
+    EXPLICIT_FILTER_PARAM_KEYS.some((key) => resolvedParams[key] !== undefined) || autoNearby;
 
   const initialFilters = {
     games: parseInitialGames(resolvedParams.games),
@@ -79,9 +93,10 @@ export default async function MapPage({
       parseTruthy(firstParam(resolvedParams.workingOnly)),
     minCabinets: parseInitialMinCabinets(firstParam(resolvedParams.minCabinets)),
     status: parseInitialStatus(firstParam(resolvedParams.status)),
-    autoNearby: parseTruthy(firstParam(resolvedParams.nearby)),
+    autoNearby,
     query: firstParam(resolvedParams.q).trim().slice(0, 100),
     radiusKm,
+    hasExplicitFilterParams,
   };
 
   return (

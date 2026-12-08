@@ -1,4 +1,6 @@
-import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { CACHE_TAGS, cachedPublic } from '@/lib/cache/public-cache';
+import { isSupabaseConfigured } from '@/lib/env';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
 import { CANONICAL_RHYTHM_GAMES, type CanonicalGameItem } from '@/lib/data/games-catalog';
 
 export interface HomeThreadSummary {
@@ -49,18 +51,27 @@ export interface HomeDiscoveryData {
   featuredSong: HomeFeaturedSong | null;
 }
 
-export async function getHomeDiscoveryData(): Promise<HomeDiscoveryData> {
-  const supabase = await createServerSupabaseClient();
+const EMPTY_HOME_DATA: HomeDiscoveryData = {
+  games: [...CANONICAL_RHYTHM_GAMES],
+  venueCount: 0,
+  songCount: 0,
+  recentThreads: [],
+  recentReports: [],
+  featuredVenue: null,
+  featuredSong: null,
+};
+
+class HomeDiscoveryTransientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HomeDiscoveryTransientError';
+  }
+}
+
+async function loadHomeDiscoveryData(): Promise<HomeDiscoveryData> {
+  const supabase = createPublicSupabaseClient();
   if (!supabase) {
-    return {
-      games: [...CANONICAL_RHYTHM_GAMES],
-      venueCount: 0,
-      songCount: 0,
-      recentThreads: [],
-      recentReports: [],
-      featuredVenue: null,
-      featuredSong: null,
-    };
+    throw new HomeDiscoveryTransientError('Supabase client unavailable');
   }
 
   const [gamesRes, venueCountRes, songCountRes, threadsRes, reportsRes, latestVenueRes, latestSongRes] =
@@ -94,6 +105,20 @@ export async function getHomeDiscoveryData(): Promise<HomeDiscoveryData> {
         .limit(1)
         .maybeSingle(),
     ]);
+
+  const queryError =
+    gamesRes.error ??
+    venueCountRes.error ??
+    songCountRes.error ??
+    threadsRes.error ??
+    reportsRes.error ??
+    latestVenueRes.error ??
+    latestSongRes.error;
+  if (queryError) {
+    throw new HomeDiscoveryTransientError(
+      queryError.message ?? 'Home discovery query failed.'
+    );
+  }
 
   const games: CanonicalGameItem[] =
     gamesRes.data && gamesRes.data.length > 0 ? gamesRes.data : [...CANONICAL_RHYTHM_GAMES];
@@ -189,4 +214,30 @@ export async function getHomeDiscoveryData(): Promise<HomeDiscoveryData> {
     featuredVenue,
     featuredSong,
   };
+}
+
+const cachedHomeDiscoveryData = cachedPublic(
+  loadHomeDiscoveryData,
+  ['public:home-discovery'],
+  {
+    revalidate: 60,
+    tags: [
+      CACHE_TAGS.HOME,
+      CACHE_TAGS.GAMES,
+      CACHE_TAGS.VENUES,
+      CACHE_TAGS.SONGS,
+      CACHE_TAGS.FORUM_THREADS,
+    ],
+  }
+);
+
+export async function getHomeDiscoveryData(): Promise<HomeDiscoveryData> {
+  if (!isSupabaseConfigured()) {
+    return { ...EMPTY_HOME_DATA, games: [...CANONICAL_RHYTHM_GAMES] };
+  }
+  try {
+    return await cachedHomeDiscoveryData();
+  } catch {
+    return { ...EMPTY_HOME_DATA, games: [...CANONICAL_RHYTHM_GAMES] };
+  }
 }

@@ -5,7 +5,7 @@ import { ArrowLeft, CheckCircle2, Clock, ExternalLink, Globe, MapPin } from 'luc
 import { Badge } from '@/components/ui/Badge';
 import { buttonLinkClasses } from '@/components/ui/Button';
 import { VenueDetailClient } from '@/components/venues/VenueDetailClient';
-import { getVenueDetailBySlug } from '@/lib/data/venue-detail';
+import { getCachedPublicVenueDetail, getVenueDetailBySlug } from '@/lib/data/venue-detail';
 import { getCurrentUserWithProfile } from '@/lib/supabase/server';
 import { countryCodeToName } from '@/lib/utils';
 
@@ -17,7 +17,7 @@ export async function generateMetadata({
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
   const { slug } = await params;
-  const bundle = await getVenueDetailBySlug(slug);
+  const bundle = await getCachedPublicVenueDetail(slug);
   if (!bundle) {
     return { title: 'Venue Not Found' };
   }

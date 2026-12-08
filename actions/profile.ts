@@ -3,6 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
+import { CACHE_TAGS, invalidatePublicTags } from '@/lib/cache/public-cache';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
 import { resolveRequestOrigin } from '@/lib/auth/origin';
 import {
@@ -77,6 +78,17 @@ export async function updateProfileAction(
     return mapSupabaseActionError('updateProfileAction', error, 'Could not update profile.');
   }
 
+  const identityChanged =
+    parsed.data.username !== profile?.username ||
+    (parsed.data.displayName ?? null) !== (profile?.display_name ?? null);
+  if (identityChanged) {
+    invalidatePublicTags([
+      CACHE_TAGS.FORUM_THREADS,
+      CACHE_TAGS.FORUM_ALL,
+      CACHE_TAGS.VENUES,
+    ]);
+  }
+
   revalidatePath('/profile');
   revalidatePath('/', 'layout');
   return ok({ updated: true });
@@ -144,6 +156,7 @@ export async function signOutAllSessionsAction(): Promise<void> {
     }
     await supabase.auth.signOut({ scope: 'global' });
   }
+  revalidatePath('/', 'layout');
   redirect('/auth/login');
 }
 

@@ -18,6 +18,14 @@ export function isPrivateOrAccountPath(pathname: string): boolean {
   );
 }
 
+export function parseCookieNamesFromHeader(cookieHeader: string | null): string[] {
+  if (!cookieHeader) return [];
+  return cookieHeader
+    .split(';')
+    .map((part) => part.split('=')[0]?.trim() ?? '')
+    .filter(Boolean);
+}
+
 export function hasSupabaseAuthCookie(cookieNames: Iterable<string>): boolean {
   for (const name of cookieNames) {
     if (name.startsWith('sb-') && name.includes('-auth-token')) {
