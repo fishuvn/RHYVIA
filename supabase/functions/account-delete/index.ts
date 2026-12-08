@@ -8,6 +8,8 @@ import {
   enqueueMediaDeletionsIdempotently,
   evaluateAccountLifecycleOriginGuard,
   executeAccountDeletion,
+  isAuthUserNotFound,
+  isDeletionFinalized,
   scrubVenueChangeRequestPhotoPayload,
   type OwnedMediaRowForDeletion,
 } from '../_shared/account-lifecycle.ts';
@@ -219,11 +221,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
           if (error) throw error;
         },
         finalizeAccountDeletionReservation: async (userId, executionToken) => {
-          const { error } = await adminClient.rpc('finalize_account_deletion_reservation', {
+          const { data, error } = await adminClient.rpc('finalize_account_deletion_reservation', {
             p_user_id: userId,
             p_execution_token: executionToken,
           });
           if (error) throw error;
+          return isDeletionFinalized(data);
         },
         listUserStoragePaths: (bucket, userId) => listAllUserFiles(adminClient, bucket, userId),
         removeStoragePaths: async (bucket, paths) => {
@@ -360,11 +363,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         deleteAuthUser: async (userId) => {
           const { error } = await adminClient.auth.admin.deleteUser(userId);
           if (error) {
-            const errorCode =
-              typeof (error as { code?: unknown }).code === 'string'
-                ? (error as { code: string }).code
-                : '';
-            if (error.status === 404 || errorCode === 'user_not_found') {
+            if (isAuthUserNotFound(error)) {
               return { deleted: true, alreadyGone: true };
             }
             throw error;

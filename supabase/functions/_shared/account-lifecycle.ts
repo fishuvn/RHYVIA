@@ -244,6 +244,22 @@ export interface AccountDeletionInFlightResult {
   reason?: string;
 }
 
+/** Only an explicit Auth error code establishes that the account is already gone. */
+export function isAuthUserNotFound(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'user_not_found';
+}
+
+/** The finalize RPC returns exactly one row, including after a successful cascade. */
+export function isDeletionFinalized(data: unknown): boolean {
+  if (Array.isArray(data) && data.length !== 1) return false;
+  const row = Array.isArray(data) ? data[0] : data;
+  return (
+    typeof row === 'object' && row !== null &&
+    row.finalized === true &&
+    (row.reason === 'already_cleared' || row.reason === 'finalized')
+  );
+}
+
 export interface AccountDeleteDeps {
   reserveAccountDeletion: (userId: string) => Promise<AccountDeletionReservationResult>;
   markAccountDeletionInFlight: (
@@ -251,7 +267,7 @@ export interface AccountDeleteDeps {
     executionToken: string
   ) => Promise<AccountDeletionInFlightResult>;
   releaseAccountDeletionReservation: (userId: string, executionToken: string) => Promise<void>;
-  finalizeAccountDeletionReservation: (userId: string, executionToken: string) => Promise<void>;
+  finalizeAccountDeletionReservation: (userId: string, executionToken: string) => Promise<boolean>;
   listUserStoragePaths: (bucket: 'venue-media' | 'report-media', userId: string) => Promise<string[]>;
   removeStoragePaths: (bucket: 'venue-media' | 'report-media', paths: string[]) => Promise<{ failedPaths: string[] }>;
   enqueueOwnedMediaDeletions?: (userId: string) => Promise<{ queuedCount: number }>;
@@ -491,11 +507,19 @@ export async function executeAccountDeletion(
   // intentionally DO NOT release the 'deleting_auth' reservation.
   const authResult = await deps.deleteAuthUser(caller.id);
 
+  if (authResult.deleted !== true) throw new Error('ACCOUNT_DELETION_AUTH_UNCONFIRMED');
+
+  // Never release the in-flight fence on an ambiguous result or RPC failure.
   if (holdsReservation && executionToken) {
-    try {
-      await deps.finalizeAccountDeletionReservation(caller.id, executionToken);
-    } catch {
-      // Auth user is already deleted and profiles ON DELETE CASCADE removes the reservation row.
+    const finalized = await deps.finalizeAccountDeletionReservation(caller.id, executionToken);
+    if (finalized !== true) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ACCOUNT_DELETION_CONFLICT',
+        message: 'Account deletion could not be confirmed. Please retry.',
+        retryable: true,
+      };
     }
   }
 

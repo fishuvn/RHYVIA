@@ -132,5 +132,6 @@ Run read-only HTTP checks after an owner-approved staging deployment (zero destr
 ## 8. Vercel Deployment Branch Constraints
 
 - **Self-hosted typography:** `app/layout.tsx` loads Bricolage Grotesque, Public Sans, and JetBrains Mono from local variable `.woff2` assets in `app/fonts/` via `next/font/local` (zero build-time `next/font/google` network calls).
-- **Auto-deploy gating:** `vercel.json` sets `git.deploymentEnabled.staging = false`, and `rhyvia-staging` Dashboard settings govern which branch/commit deploys to `https://rhyvia-staging.vercel.app`. Always verify the deployed commit SHA before running staging smoke checks.
+- **Staging deployments** follow the `staging` branch on `rhyvia-staging`. Its ignored-build command skips other branches. Keep the staging branch's `vercel.json` free of the staging deployment block when integrating updates from `main`. Verify the live staging alias and commit SHA before smoke checks.
+- **Shared backend** changes require the separate release procedure in Section 6. A web deployment does not apply migrations or deploy Edge Functions.
 - `main` remains the Production branch and is never deployed by staging runs.

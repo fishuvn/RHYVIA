@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   executeAccountDeletion,
+  isAuthUserNotFound,
+  isDeletionFinalized,
   type AccountDeleteDeps,
   type AccountDeletionInFlightResult,
   type AccountDeletionReservationResult,
@@ -294,7 +296,7 @@ class FencedAccountDeletionStore {
         this.release(uid, token);
       },
       finalizeAccountDeletionReservation: async (uid, token) => {
-        this.finalize(uid, token);
+        return this.finalize(uid, token).finalized;
       },
       listUserStoragePaths: async () => [],
       removeStoragePaths: async () => ({ failedPaths: [] }),
@@ -637,7 +639,7 @@ describe('Fix A — Atomic Fenced Account Deletion & Last-Admin Invariant', () =
     expect(store.activeAdminCount()).toBe(1);
   });
 
-  it('releases pre-delete reservation on storage/outbox/clearRefs/push failures and isolates release/finalize errors', async () => {
+  it('releases pre-delete reservation on storage/outbox/clearRefs/push failures and propagates ambiguous finalization errors', async () => {
     const store = new FencedAccountDeletionStore([
       { id: ADMIN_1, role: 'admin', is_banned: false },
       { id: ADMIN_2, role: 'admin', is_banned: false },
@@ -669,8 +671,8 @@ describe('Fix A — Atomic Fenced Account Deletion & Last-Admin Invariant', () =
     ).rejects.toThrow('PUSH_DB_DOWN');
     expect(store.reservations.size).toBe(0);
 
-    // Finalize error never masks completed deletion
-    const okWithFinalizeErr = await executeAccountDeletion(
+    // A transport failure cannot confirm finalization, even after a cascade.
+    const pending = executeAccountDeletion(
       store.makeDeps({
         finalizeAccountDeletionReservation: async () => {
           throw new Error('FINALIZE_TRANSIENT');
@@ -679,7 +681,7 @@ describe('Fix A — Atomic Fenced Account Deletion & Last-Admin Invariant', () =
       { id: ADMIN_2, email: 'a2@rhyvia.app' },
       { confirmation: 'DELETE' }
     );
-    expect(okWithFinalizeErr.ok).toBe(true);
+    await expect(pending).rejects.toThrow('FINALIZE_TRANSIENT');
     expect(store.activeAdminCount()).toBe(1);
   });
 
@@ -700,7 +702,41 @@ describe('Fix A — Atomic Fenced Account Deletion & Last-Admin Invariant', () =
     ).rejects.toThrow('ACCOUNT_DELETION_RESERVATION_DENIED:unexpected_db_reason');
   });
 
-  it('wires account-delete Edge Function exclusively to the fenced PostgreSQL reservation RPCs and strict 404/user_not_found matching', () => {
+  it('distinguishes an absent Auth user from a missing endpoint', () => {
+    expect(isAuthUserNotFound({ status: 404 })).toBe(false);
+    expect(isAuthUserNotFound({ status: 404, code: 'route_not_found' })).toBe(false);
+    expect(isAuthUserNotFound({ status: 404, code: 'user_not_found' })).toBe(true);
+    expect(isAuthUserNotFound(null)).toBe(false);
+  });
+
+  it('accepts only explicit successful finalization results', () => {
+    const cleared = { finalized: true, reason: 'already_cleared' };
+    expect(isDeletionFinalized([cleared])).toBe(true);
+    expect(isDeletionFinalized({ finalized: true, reason: 'finalized' })).toBe(true);
+    for (const invalid of [null, [], {}, [cleared, cleared], { finalized: 'true' },
+      { finalized: true, reason: 'profile_still_exists' },
+      { finalized: false, reason: 'execution_token_mismatch' }]) {
+      expect(isDeletionFinalized(invalid)).toBe(false);
+    }
+  });
+
+  it('rejects already-gone claims when the profile still exists and preserves the fence', async () => {
+    const store = new FencedAccountDeletionStore([{ id: NORMAL_USER, role: 'user', is_banned: false }]);
+    const release = vi.fn();
+    const outcome = await executeAccountDeletion(
+      store.makeDeps({
+        deleteAuthUser: async () => ({ deleted: true, alreadyGone: true }),
+        releaseAccountDeletionReservation: release,
+      }),
+      { id: NORMAL_USER, email: 'user@example.com' },
+      { confirmation: 'DELETE' }
+    );
+    expect(outcome).toMatchObject({ ok: false, status: 409, code: 'ACCOUNT_DELETION_CONFLICT' });
+    expect(store.reservations.get(NORMAL_USER)?.status).toBe('deleting_auth');
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it('wires account-delete to the fenced RPCs and strict result checks', () => {
     const edgeFnSrc = fs.readFileSync(
       path.resolve(__dirname, '../../supabase/functions/account-delete/index.ts'),
       'utf8'
@@ -710,7 +746,8 @@ describe('Fix A — Atomic Fenced Account Deletion & Last-Admin Invariant', () =
     expect(edgeFnSrc).toContain("rpc('release_account_deletion_reservation'");
     expect(edgeFnSrc).toContain("rpc('finalize_account_deletion_reservation'");
     expect(edgeFnSrc).toContain('p_execution_token: executionToken');
-    expect(edgeFnSrc).toContain("error.status === 404 || errorCode === 'user_not_found'");
+    expect(edgeFnSrc).toContain('isAuthUserNotFound(error)');
+    expect(edgeFnSrc).toContain('return isDeletionFinalized(data)');
     expect(edgeFnSrc).not.toContain('countOtherActiveAdmins');
   });
 });

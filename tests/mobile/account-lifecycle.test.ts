@@ -34,7 +34,7 @@ function makeDeleteDeps(overrides: Partial<AccountDeleteDeps> = {}): AccountDele
       generation: 1,
     }),
     releaseAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
-    finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
+    finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(true),
     listUserStoragePaths: vi.fn().mockResolvedValue([]),
     removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
     deleteUserPushTokens: vi.fn().mockResolvedValue(undefined),

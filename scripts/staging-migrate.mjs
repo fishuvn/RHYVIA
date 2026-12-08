@@ -5,7 +5,7 @@
  * Safety invariants:
  * 1. NEVER loads .env, .env.local, or .env.production.
  * 2. Requires an explicit 20-character lowercase staging Supabase project ref.
- * 3. Rejects production origins (rhyvia.app), RHYVIA_PROD_PROJECT_REF,
+ * 3. Rejects production origins (rhyvia.fishu.io.vn), RHYVIA_PROD_PROJECT_REF,
  *    RHYVIA_BLOCKED_PROJECT_REFS, and unclassified local project refs.
  * 4. Displays the exact target ref + SQL file sequence before any write.
  * 5. Defaults to --dry-run. Non-dry-run execution requires interactive typed
@@ -19,7 +19,7 @@ import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-const ALLOWED_STAGING_ORIGIN = 'https://staging.rhyvia.app';
+const ALLOWED_STAGING_ORIGIN = 'https://rhyvia-staging.vercel.app';
 const SUPABASE_PROJECT_REF_PATTERN = /^[a-z]{20}$/;
 const UNCLASSIFIED_BLOCKED_REFS = new Set(['dfngybicrsbgbdwcefin']);
 
@@ -84,7 +84,7 @@ function parseArgs(argv) {
       opts.dryRun = false;
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node scripts/staging-migrate.mjs --project-ref <20-char-ref> [--operation migrate|rollback-m3|rollback-m0|reapply] [--origin https://staging.rhyvia.app] [--dry-run | --execute]'
+        'Usage: node scripts/staging-migrate.mjs --project-ref <20-char-ref> [--operation migrate|rollback-m3|rollback-m0|reapply] [--origin https://rhyvia-staging.vercel.app] [--dry-run | --execute]'
       );
       process.exit(0);
     } else {
@@ -214,7 +214,7 @@ async function main() {
   // (never silently connects using .env.local or hardcoded credentials).
   fail(
     'REMOTE_EXECUTION_REQUIRES_OPERATOR_SUPABASE_CLI',
-    `Target "${projectRef}" confirmed. Run authenticated Supabase CLI commands documented in docs/ops/STAGING_SETUP_GUIDE.md Section 9 with explicit --project-ref ${projectRef}.`
+    `Target "${projectRef}" confirmed. No remote changes made. Review docs/ops/STAGING_SETUP_GUIDE.md Section 6 before any shared database work.`
   );
 }
 

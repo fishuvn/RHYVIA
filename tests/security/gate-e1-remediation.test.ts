@@ -330,7 +330,7 @@ describe('Gate E1 Backend Security & Governance Remediations', () => {
           }),
           markAccountDeletionInFlight: async () => ({ updated: true, status: 'deleting_auth', generation: 1 }),
           releaseAccountDeletionReservation: async () => {},
-          finalizeAccountDeletionReservation: async () => {},
+          finalizeAccountDeletionReservation: async () => true,
           listUserStoragePaths: async () => [],
           removeStoragePaths: async () => ({ failedPaths: [] }),
           enqueueOwnedMediaDeletions: async () => ({ queuedCount: 0 }),

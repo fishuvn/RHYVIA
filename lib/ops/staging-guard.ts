@@ -12,7 +12,7 @@ export interface StagingGuardInput {
 
 export interface StagingExecutionPlan {
   projectRef: string;
-  origin: 'https://staging.rhyvia.app';
+  origin: 'https://rhyvia-staging.vercel.app';
   operation: StagingOperation;
   dryRun: boolean;
   sqlFiles: readonly string[];
@@ -32,7 +32,7 @@ export type StagingGuardErrorCode =
   | 'INVALID_OPERATION'
   | 'CONFIRMATION_MISMATCH';
 
-export const ALLOWED_STAGING_ORIGIN = 'https://staging.rhyvia.app' as const;
+export const ALLOWED_STAGING_ORIGIN = 'https://rhyvia-staging.vercel.app' as const;
 
 /**
  * Project refs observed in local developer configs whose cloud environment
