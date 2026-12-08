@@ -34,24 +34,39 @@ async function armNavTimingProbe(page: Page): Promise<void> {
     const win = window as unknown as {
       __rhyviaNavProbe?: {
         start: number;
+        clickAt: number | null;
         feedbackAt: number | null;
         progressBarAt: number | null;
         shellAt: number | null;
         observer: MutationObserver;
+        onClick: () => void;
       };
     };
 
     if (win.__rhyviaNavProbe?.observer) {
       win.__rhyviaNavProbe.observer.disconnect();
+      window.removeEventListener('click', win.__rhyviaNavProbe.onClick, true);
     }
 
     const state = {
       start: performance.now(),
+      clickAt: null as number | null,
       feedbackAt: null as number | null,
       progressBarAt: null as number | null,
       shellAt: null as number | null,
       observer: null as unknown as MutationObserver,
+      onClick: () => {},
     };
+
+    // Anchor timing at the actual browser click event (capture phase) rather than
+    // before Playwright CDP actionability/IPC overhead so click-to-feedback measures
+    // real client responsiveness deterministically on slower CI runners.
+    state.onClick = () => {
+      if (state.clickAt === null) {
+        state.clickAt = performance.now();
+      }
+    };
+    window.addEventListener('click', state.onClick, { capture: true, once: true });
 
     const inspect = () => {
       const now = performance.now();
@@ -101,10 +116,12 @@ async function readNavTimingProbe(page: Page): Promise<NavTimingProbeResult> {
     const win = window as unknown as {
       __rhyviaNavProbe?: {
         start: number;
+        clickAt: number | null;
         feedbackAt: number | null;
         progressBarAt: number | null;
         shellAt: number | null;
         observer: MutationObserver;
+        onClick: () => void;
       };
     };
     const probe = win.__rhyviaNavProbe;
@@ -112,15 +129,17 @@ async function readNavTimingProbe(page: Page): Promise<NavTimingProbeResult> {
       return { feedbackMs: null, progressBarMs: null, shellMs: null };
     }
     probe.observer.disconnect();
+    window.removeEventListener('click', probe.onClick, true);
+    const origin = probe.clickAt ?? probe.start;
     return {
       feedbackMs:
-        probe.feedbackAt !== null ? Number(Math.max(0, probe.feedbackAt - probe.start).toFixed(1)) : null,
+        probe.feedbackAt !== null ? Number(Math.max(0, probe.feedbackAt - origin).toFixed(1)) : null,
       progressBarMs:
         probe.progressBarAt !== null
-          ? Number(Math.max(0, probe.progressBarAt - probe.start).toFixed(1))
+          ? Number(Math.max(0, probe.progressBarAt - origin).toFixed(1))
           : null,
       shellMs:
-        probe.shellAt !== null ? Number(Math.max(0, probe.shellAt - probe.start).toFixed(1)) : null,
+        probe.shellAt !== null ? Number(Math.max(0, probe.shellAt - origin).toFixed(1)) : null,
     };
   });
 }

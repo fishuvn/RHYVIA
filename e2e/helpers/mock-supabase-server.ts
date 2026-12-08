@@ -1094,17 +1094,43 @@ async function allocateFreePort(): Promise<number> {
   });
 }
 
+interface ServerStartupDiagnostics {
+  stdoutChunks: string[];
+  stderrChunks: string[];
+  spawnError: string | null;
+  exitInfo: string | null;
+  lastHealthStatus: string;
+}
+
+function formatStartupDiagnostics(appUrl: string, diag: ServerStartupDiagnostics): string {
+  const stdoutText = diag.stdoutChunks.join('').trim() || '(empty)';
+  const stderrText = diag.stderrChunks.join('').trim() || '(empty)';
+  return [
+    `appUrl=${appUrl}`,
+    `spawnError=${diag.spawnError ?? 'none'}`,
+    `exit=${diag.exitInfo ?? 'still-running'}`,
+    `lastHealth=${diag.lastHealthStatus}`,
+    `stdout=${stdoutText.slice(-1500)}`,
+    `stderr=${stderrText.slice(-1500)}`,
+  ].join('\n');
+}
+
 async function waitForServerReady(
   appUrl: string,
   child: ChildProcess,
-  stderrChunks: string[],
+  diag: ServerStartupDiagnostics,
   timeoutMs = 30_000
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
+    if (diag.spawnError !== null) {
       throw new Error(
-        `Dedicated Next.js server exited prematurely with code ${child.exitCode}: ${stderrChunks.join('')}`
+        `Dedicated Next.js server failed to spawn:\n${formatStartupDiagnostics(appUrl, diag)}`
+      );
+    }
+    if (child.exitCode !== null || diag.exitInfo !== null) {
+      throw new Error(
+        `Dedicated Next.js server exited prematurely:\n${formatStartupDiagnostics(appUrl, diag)}`
       );
     }
     try {
@@ -1112,21 +1138,37 @@ async function waitForServerReady(
         cache: 'no-store',
         signal: AbortSignal.timeout(2_000),
       });
+      const bodyText = await res.text().catch(() => '');
+      diag.lastHealthStatus = `HTTP ${res.status} ${bodyText.slice(0, 400)}`;
       if (res.ok) {
-        return;
+        let dbStatus: string | undefined;
+        try {
+          const parsed = JSON.parse(bodyText) as { checks?: { database?: { status?: string } } };
+          dbStatus = parsed.checks?.database?.status;
+        } catch {
+          dbStatus = undefined;
+        }
+        if (dbStatus === 'ok') {
+          return;
+        }
       }
-    } catch {
-      // Retry until ready
+    } catch (err) {
+      diag.lastHealthStatus = `fetch error: ${err instanceof Error ? err.message : String(err)}`;
     }
     await sleep(150);
   }
   throw new Error(
-    `Timed out waiting for dedicated Next.js server at ${appUrl}: ${stderrChunks.join('')}`
+    `Timed out waiting for dedicated Next.js server:\n${formatStartupDiagnostics(appUrl, diag)}`
   );
 }
 
 async function stopChildProcess(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.killed) {
+  if (
+    child.exitCode !== null ||
+    child.signalCode !== null ||
+    child.killed ||
+    child.pid === undefined
+  ) {
     return;
   }
   await new Promise<void>((resolve) => {
@@ -1145,7 +1187,10 @@ async function stopChildProcess(child: ChildProcess): Promise<void> {
     });
 
     try {
-      child.kill('SIGTERM');
+      if (!child.kill('SIGTERM')) {
+        clearTimeout(timer);
+        resolve();
+      }
     } catch {
       clearTimeout(timer);
       resolve();
@@ -1163,7 +1208,13 @@ export async function startMockAppEnvironment(): Promise<MockAppEnvironment> {
   const appUrl = `http://127.0.0.1:${appPort}`;
 
   const nextBin = path.join(process.cwd(), 'node_modules', '.bin', 'next');
-  const stderrChunks: string[] = [];
+  const diag: ServerStartupDiagnostics = {
+    stdoutChunks: [],
+    stderrChunks: [],
+    spawnError: null,
+    exitInfo: null,
+    lastHealthStatus: 'not-attempted',
+  };
 
   const child = spawn(nextBin, ['start', '-H', '127.0.0.1', '-p', String(appPort)], {
     cwd: process.cwd(),
@@ -1177,12 +1228,33 @@ export async function startMockAppEnvironment(): Promise<MockAppEnvironment> {
     },
   });
 
+  let captureStartupLogs = true;
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    if (captureStartupLogs && diag.stdoutChunks.length < 64) {
+      diag.stdoutChunks.push(chunk.toString('utf8'));
+    }
+  });
+
   child.stderr?.on('data', (chunk: Buffer) => {
-    stderrChunks.push(chunk.toString('utf8'));
+    if (captureStartupLogs && diag.stderrChunks.length < 64) {
+      diag.stderrChunks.push(chunk.toString('utf8'));
+    }
+  });
+
+  child.once('error', (err: Error) => {
+    diag.spawnError = err.message;
+  });
+
+  child.once('exit', (code, signal) => {
+    diag.exitInfo = `code=${String(code)} signal=${String(signal)}`;
   });
 
   try {
-    await waitForServerReady(appUrl, child, stderrChunks);
+    await waitForServerReady(appUrl, child, diag);
+    captureStartupLogs = false;
+    diag.stdoutChunks.length = 0;
+    diag.stderrChunks.length = 0;
   } catch (err) {
     await stopChildProcess(child);
     await mock.close();

@@ -23,6 +23,7 @@ next-env.d.ts
 # Testing & coverage
 coverage/
 playwright-report/
+playwright-report-nav/
 test-results/
 
 # OS & Editor
