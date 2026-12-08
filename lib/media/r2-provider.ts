@@ -101,6 +101,149 @@ function assertSafeKey(objectKey: string): void {
   }
 }
 
+function createAbortError(): Error {
+  const err = new Error('Cloudflare R2 request timed out.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err: unknown): boolean {
+  if (err instanceof Error && err.name === 'AbortError') {
+    return true;
+  }
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
+    return true;
+  }
+  return false;
+}
+
+async function safeCancelBody(response: Response): Promise<void> {
+  if (!response.body || response.bodyUsed) return;
+  try {
+    await response.body.cancel();
+  } catch {
+    // Ignore cancellation errors on already-closed or errored streams.
+  }
+}
+
+function parseStrictContentLength(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+async function readBoundedResponseBody(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal
+): Promise<Uint8Array> {
+  if (signal.aborted) {
+    await safeCancelBody(response);
+    throw createAbortError();
+  }
+
+  const body = response.body;
+  if (!body) {
+    return new Uint8Array(0);
+  }
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  let activeReject: ((err: Error) => void) | null = null;
+  const onAbort = () => {
+    const abortErr = createAbortError();
+    const rejectCurrent = activeReject;
+    activeReject = null;
+    // Reject BEFORE cancelling the reader so reader.cancel()'s synchronous { done: true }
+    // resolution can never beat the abort rejection and return truncated bytes.
+    if (rejectCurrent) {
+      rejectCurrent(abortErr);
+    }
+    void reader.cancel(abortErr).catch(() => {});
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  const readNextChunk = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (signal.aborted) {
+      return Promise.reject(createAbortError());
+    }
+    return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+      activeReject = reject;
+      reader.read().then(
+        (result) => {
+          activeReject = null;
+          if (signal.aborted) {
+            reject(createAbortError());
+            return;
+          }
+          resolve(result);
+        },
+        (err) => {
+          activeReject = null;
+          reject(signal.aborted ? createAbortError() : err);
+        }
+      );
+    });
+  };
+
+  try {
+    while (true) {
+      const result = await readNextChunk();
+      if (result.done) {
+        break;
+      }
+      const value = result.value;
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      if (totalBytes + chunk.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new MediaProviderError(
+          'PAYLOAD_TOO_LARGE',
+          `Stored object exceeds maximum allowed byte ceiling (${maxBytes}).`,
+          { retryable: false, httpStatus: 413 }
+        );
+      }
+      chunks.push(chunk);
+      totalBytes += chunk.byteLength;
+    }
+    if (signal.aborted) {
+      throw createAbortError();
+    }
+  } finally {
+    activeReject = null;
+    signal.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock already released or stream cancelled/errored.
+    }
+  }
+
+  if (chunks.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (chunks.length === 1) {
+    const only = chunks[0];
+    return only.byteOffset === 0 && only.byteLength === only.buffer.byteLength
+      ? only
+      : only.slice();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
 export interface CloudflareR2AdapterDeps {
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
@@ -245,92 +388,108 @@ export class CloudflareR2Provider implements MediaStorageProvider {
 
   async headObject(objectKey: string): Promise<StorageObjectHead | null> {
     assertSafeKey(objectKey);
-    const res = await this.signedFetch('HEAD', objectKey);
-    if (res.status === 404) return null;
-    if (!res.ok) {
-      throw this.classifyHttpError('HEAD', res.status);
-    }
-    const rawLength = res.headers.get('content-length');
-    const contentLength = rawLength ? Number.parseInt(rawLength, 10) : 0;
-    return {
-      contentLength: Number.isFinite(contentLength) ? contentLength : 0,
-      contentType: res.headers.get('content-type'),
-      etag: res.headers.get('etag'),
-    };
+    return this.signedFetch('HEAD', objectKey, {
+      consumeResponse: async (res) => {
+        await safeCancelBody(res);
+        if (res.status === 404) return null;
+        if (!res.ok) {
+          throw this.classifyHttpError('HEAD', res.status);
+        }
+        const contentLength = parseStrictContentLength(res.headers.get('content-length')) ?? 0;
+        return {
+          contentLength,
+          contentType: res.headers.get('content-type'),
+          etag: res.headers.get('etag'),
+        };
+      },
+    });
   }
 
   async getObjectBytes(objectKey: string, maxBytes: number): Promise<Uint8Array | null> {
     assertSafeKey(objectKey);
-    const res = await this.signedFetch('GET', objectKey);
-    if (res.status === 404) return null;
-    if (!res.ok) {
-      throw this.classifyHttpError('GET', res.status);
+    if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+      throw new MediaProviderError('INVALID_INPUT', 'maxBytes must be a positive integer.', {
+        retryable: false,
+      });
     }
 
-    const contentLength = Number.parseInt(res.headers.get('content-length') ?? '0', 10);
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      throw new MediaProviderError(
-        'PAYLOAD_TOO_LARGE',
-        `Stored object exceeds maximum allowed byte ceiling (${maxBytes}).`,
-        { retryable: false, httpStatus: 413 }
-      );
-    }
+    return this.signedFetch('GET', objectKey, {
+      consumeResponse: async (res, signal) => {
+        if (res.status === 404) {
+          await safeCancelBody(res);
+          return null;
+        }
+        if (!res.ok) {
+          await safeCancelBody(res);
+          throw this.classifyHttpError('GET', res.status);
+        }
 
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.byteLength > maxBytes) {
-      throw new MediaProviderError(
-        'PAYLOAD_TOO_LARGE',
-        `Stored object exceeds maximum allowed byte ceiling (${maxBytes}).`,
-        { retryable: false, httpStatus: 413 }
-      );
-    }
-    return buf;
+        const declaredLength = parseStrictContentLength(res.headers.get('content-length'));
+        if (declaredLength !== null && declaredLength > maxBytes) {
+          await safeCancelBody(res);
+          throw new MediaProviderError(
+            'PAYLOAD_TOO_LARGE',
+            `Stored object exceeds maximum allowed byte ceiling (${maxBytes}).`,
+            { retryable: false, httpStatus: 413 }
+          );
+        }
+
+        return readBoundedResponseBody(res, maxBytes, signal);
+      },
+    });
   }
 
   async putObject(input: PutObjectRequest): Promise<{ etag: string | null; byteSize: number }> {
     assertSafeKey(input.objectKey);
-    const res = await this.signedFetch('PUT', input.objectKey, {
+    return this.signedFetch('PUT', input.objectKey, {
       body: input.body,
       extraHeaders: {
         'content-type': input.contentType,
         'cache-control': input.cacheControl,
       },
+      consumeResponse: async (res) => {
+        await safeCancelBody(res);
+        if (!res.ok) {
+          throw this.classifyHttpError('PUT', res.status);
+        }
+        return {
+          etag: res.headers.get('etag'),
+          byteSize: input.body.byteLength,
+        };
+      },
     });
-    if (!res.ok) {
-      throw this.classifyHttpError('PUT', res.status);
-    }
-    return {
-      etag: res.headers.get('etag'),
-      byteSize: input.body.byteLength,
-    };
   }
 
   async deleteObject(objectKey: string): Promise<DeleteObjectResult> {
     assertSafeKey(objectKey);
-    const res = await this.signedFetch('DELETE', objectKey);
-    if (res.status === 404) {
-      return { deleted: true, alreadyMissing: true };
-    }
-    if (res.status === 200 || res.status === 204) {
-      return { deleted: true, alreadyMissing: false };
-    }
-    throw this.classifyHttpError('DELETE', res.status);
+    return this.signedFetch('DELETE', objectKey, {
+      consumeResponse: async (res) => {
+        await safeCancelBody(res);
+        if (res.status === 404) {
+          return { deleted: true, alreadyMissing: true };
+        }
+        if (res.status === 200 || res.status === 204) {
+          return { deleted: true, alreadyMissing: false };
+        }
+        throw this.classifyHttpError('DELETE', res.status);
+      },
+    });
   }
 
-  private async signedFetch(
+  private async signedFetch<T>(
     method: 'HEAD' | 'GET' | 'PUT' | 'DELETE',
     objectKey: string,
-    options?: {
+    options: {
       body?: Uint8Array;
       extraHeaders?: Record<string, string>;
+      consumeResponse: (response: Response, signal: AbortSignal) => Promise<T>;
     }
-  ): Promise<Response> {
+  ): Promise<T> {
     const canonicalUri = encodeObjectPath(this.bucket, objectKey);
     const url = `${this.config.endpoint}${canonicalUri}`;
-    const payloadHash = options?.body ? await sha256Hex(options.body) : await sha256Hex('');
+    const payloadHash = options.body ? await sha256Hex(options.body) : await sha256Hex('');
 
-    let lastError: unknown;
-    const maxAttempts = 1 + this.config.maxRetries;
+    const maxAttempts = 1 + Math.max(0, Math.floor(this.config.maxRetries));
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const now = this.nowImpl();
@@ -342,7 +501,7 @@ export class CloudflareR2Provider implements MediaStorageProvider {
         ['x-amz-content-sha256', payloadHash],
         ['x-amz-date', amzDate],
       ];
-      if (options?.extraHeaders) {
+      if (options.extraHeaders) {
         for (const [k, v] of Object.entries(options.extraHeaders)) {
           headerEntries.push([k.toLowerCase(), v.trim()]);
         }
@@ -377,17 +536,23 @@ export class CloudflareR2Provider implements MediaStorageProvider {
         'x-amz-content-sha256': payloadHash,
         'x-amz-date': amzDate,
       };
-      if (options?.extraHeaders) {
+      if (options.extraHeaders) {
         for (const [k, v] of Object.entries(options.extraHeaders)) {
           requestHeaders[k] = v;
         }
       }
 
       const controller = new AbortController();
-      const timeoutHandle = setTimeout(() => controller.abort(), this.config.requestTimeoutMs);
+      let timedOut = false;
+      const timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        controller.abort(createAbortError());
+      }, this.config.requestTimeoutMs);
+
+      let shouldRetryAfterBackoff = false;
 
       try {
-        const bodyCopy = options?.body
+        const bodyCopy = options.body
           ? (() => {
               const copy = new Uint8Array(options.body.byteLength);
               copy.set(options.body);
@@ -400,41 +565,62 @@ export class CloudflareR2Provider implements MediaStorageProvider {
           body: bodyCopy,
           signal: controller.signal,
         });
-        clearTimeout(timeoutHandle);
 
-        if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts) {
+        // For PUT writes, only retry explicit pre-commit throttling/unavailability (429/503)
+        // to avoid unsafe retries on ambiguous 500/502/504 write outcomes.
+        const isRetryableStatus =
+          method === 'PUT'
+            ? response.status === 429 || response.status === 503
+            : response.status === 429 || response.status >= 500;
+
+        if (isRetryableStatus && attempt < maxAttempts) {
+          await safeCancelBody(response);
           this.logger('retryable_http_status', {
             method,
             status: response.status,
             attempt,
           });
-          await this.sleepImpl(100 * 2 ** (attempt - 1));
-          continue;
+          shouldRetryAfterBackoff = true;
+        } else {
+          // Keep the abort timeout active through complete response-body consumption.
+          return await options.consumeResponse(response, controller.signal);
         }
-        return response;
       } catch (err) {
-        clearTimeout(timeoutHandle);
-        lastError = err;
-        const isAbort = err instanceof Error && err.name === 'AbortError';
-        this.logger(isAbort ? 'request_timeout' : 'network_error', {
+        // Non-transport provider errors (e.g. PAYLOAD_TOO_LARGE, AUTH_ERROR, NOT_FOUND,
+        // or terminal HTTP errors from consumeResponse) must propagate immediately without retry.
+        if (err instanceof MediaProviderError) {
+          throw err;
+        }
+
+        const isTimeout = timedOut || controller.signal.aborted || isAbortError(err);
+        this.logger(isTimeout ? 'request_timeout' : 'network_error', {
           method,
           attempt,
         });
-        if (attempt < maxAttempts) {
-          await this.sleepImpl(100 * 2 ** (attempt - 1));
-          continue;
+
+        // Never blindly retry ambiguous PUT transport/timeout failures where R2 may have committed.
+        const canRetryTransport = method !== 'PUT';
+        if (canRetryTransport && attempt < maxAttempts) {
+          shouldRetryAfterBackoff = true;
+        } else {
+          throw new MediaProviderError(
+            isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+            isTimeout ? 'Cloudflare R2 request timed out.' : 'Cloudflare R2 network request failed.',
+            { retryable: true }
+          );
         }
-        throw new MediaProviderError(
-          isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
-          isAbort ? 'Cloudflare R2 request timed out.' : 'Cloudflare R2 network request failed.',
-          { retryable: true }
-        );
+      } finally {
+        clearTimeout(timeoutHandle);
+      }
+
+      if (shouldRetryAfterBackoff) {
+        await this.sleepImpl(100 * 2 ** (attempt - 1));
       }
     }
 
     throw new MediaProviderError(
       'NETWORK_ERROR',
-      lastError instanceof Error ? lastError.message : 'Cloudflare R2 request failed.',
+      'Cloudflare R2 network request failed.',
       { retryable: true }
     );
   }
