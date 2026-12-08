@@ -1,11 +1,12 @@
 'use client';
 
-import { useActionState, useState, useTransition } from 'react';
+import { useActionState, useRef, useState, useTransition } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
   FileText,
   KeyRound,
   Link2,
@@ -14,6 +15,7 @@ import {
   MapPin,
   MessageSquare,
   Shield,
+  Trash2,
   User,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
@@ -29,6 +31,11 @@ import {
   unlinkIdentityAction,
   updatePasswordAction,
 } from '@/actions/profile';
+import {
+  deleteAccountFromBrowser,
+  exportAccountDataFromBrowser,
+} from '@/lib/account/client';
+import { ACCOUNT_DELETE_CONFIRMATION } from '@/lib/mobile/account-lifecycle';
 import type { ProfileSummary } from '@/lib/types/database';
 import { cn, countryCodeToName, formatCalendarDate, formatRelativeTime } from '@/lib/utils';
 
@@ -117,6 +124,20 @@ export function ProfileWorkspace({
     null
   );
   const [isLinkPending, startLinkTransition] = useTransition();
+  const [exportingData, setExportingData] = useState(false);
+  const [exportFeedback, setExportFeedback] = useState<{
+    type: 'ok' | 'warn' | 'err';
+    text: string;
+  } | null>(null);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deleteConfirmation, setDeleteConfirmation] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteFeedback, setDeleteFeedback] = useState<{
+    type: 'err' | 'ok';
+    text: string;
+  } | null>(null);
+  const exportInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
 
   const totalPublished =
     changeRequests.length + reports.length + threads.length + replies.length;
@@ -147,6 +168,95 @@ export function ProfileWorkspace({
         setLinkFeedback({ type: 'err', text: res.message });
       }
     });
+  };
+
+  const handleExportAccountData = async () => {
+    if (exportInFlightRef.current || deleteInFlightRef.current) return;
+    exportInFlightRef.current = true;
+    setExportingData(true);
+    setExportFeedback(null);
+    try {
+      const result = await exportAccountDataFromBrowser();
+      if (!result.ok) {
+        setExportFeedback({ type: 'err', text: result.message });
+        return;
+      }
+
+      if (typeof URL.createObjectURL === 'function') {
+        const blob = new Blob([result.rawJson], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = result.filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => {
+          URL.revokeObjectURL(url);
+        }, 10_000);
+      }
+
+      if (result.truncatedTables.length > 0) {
+        setExportFeedback({
+          type: 'warn',
+          text: `Downloaded ${result.filename}. Per-table export safety limits were reached for: ${result.truncatedTables.join(', ')}.`,
+        });
+      } else {
+        setExportFeedback({
+          type: 'ok',
+          text: `Downloaded ${result.filename}. Raw push tokens are redacted from the export.`,
+        });
+      }
+    } finally {
+      exportInFlightRef.current = false;
+      setExportingData(false);
+    }
+  };
+
+  const handleDeleteAccount = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (deleteInFlightRef.current || exportInFlightRef.current) return;
+    if (deleteConfirmation !== ACCOUNT_DELETE_CONFIRMATION) {
+      setDeleteFeedback({
+        type: 'err',
+        text: `Type ${ACCOUNT_DELETE_CONFIRMATION} exactly to confirm permanent deletion.`,
+      });
+      return;
+    }
+
+    deleteInFlightRef.current = true;
+    setDeletingAccount(true);
+    setDeleteFeedback(null);
+    let deletedSuccessfully = false;
+    try {
+      const result = await deleteAccountFromBrowser(deleteConfirmation);
+      if (!result.ok) {
+        setDeleteFeedback({
+          type: 'err',
+          text: result.retryable
+            ? `${result.message} You can safely retry.`
+            : result.message,
+        });
+        return;
+      }
+
+      deletedSuccessfully = true;
+      setDeleteFeedback({
+        type: 'ok',
+        text: 'Your account has been permanently deleted. Signing you out...',
+      });
+      if (typeof window !== 'undefined' && process.env.NODE_ENV !== 'test') {
+        window.location.replace('/account/delete?deleted=1');
+      } else {
+        router.push('/account/delete?deleted=1');
+        router.refresh();
+      }
+    } finally {
+      if (!deletedSuccessfully) {
+        deleteInFlightRef.current = false;
+        setDeletingAccount(false);
+      }
+    }
   };
 
   const tabs: Array<{ key: ProfileTab; label: string; icon: typeof User; count?: number }> = [
@@ -362,6 +472,152 @@ export function ProfileWorkspace({
                   </Button>
                 </form>
               </div>
+            </div>
+          </Card>
+
+          <Card className="p-6 lg:col-span-12 space-y-6">
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <section aria-labelledby="account-export-heading" className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <Download className="h-4 w-4 text-cobalt" aria-hidden="true" />
+                  <h2 id="account-export-heading" className="text-base font-bold text-ink">
+                    Export My Data
+                  </h2>
+                </div>
+                <p className="text-xs leading-relaxed text-ink-secondary">
+                  Download a structured JSON copy of your account-owned RHYVIA records (raw device
+                  push tokens are redacted). Self-service exports are bounded per table for
+                  reliability; any truncated tables are flagged in the downloaded file.
+                </p>
+
+                {exportFeedback ? (
+                  <div
+                    role={exportFeedback.type === 'err' ? 'alert' : 'status'}
+                    className={cn(
+                      'rounded-lg border px-3.5 py-2.5 text-sm',
+                      exportFeedback.type === 'ok'
+                        ? 'border-working/30 bg-working-bg text-working'
+                        : exportFeedback.type === 'warn'
+                          ? 'border-minor/30 bg-minor-bg text-minor'
+                          : 'border-broken/30 bg-broken-bg text-broken'
+                    )}
+                  >
+                    {exportFeedback.text}
+                  </div>
+                ) : null}
+
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={exportingData || deletingAccount}
+                  onClick={handleExportAccountData}
+                >
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                  {exportingData ? 'Preparing export...' : 'Export My Data'}
+                </Button>
+              </section>
+
+              <section
+                aria-labelledby="account-delete-heading"
+                className="space-y-3 border-t border-line pt-6 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6"
+              >
+                <div className="flex items-center gap-2">
+                  <Trash2 className="h-4 w-4 text-broken" aria-hidden="true" />
+                  <h2 id="account-delete-heading" className="text-base font-bold text-ink">
+                    Delete Account
+                  </h2>
+                </div>
+                <p className="text-xs leading-relaxed text-ink-secondary">
+                  Permanently deletes your login credentials, profile, notification inbox,
+                  preferences, registered push tokens, forum votes, and cabinet confirmations.
+                  Public forum posts, venue proposals, revisions, and problem reports remain
+                  attributed to <strong>Deleted User</strong>. Uploaded Cloudflare R2 media
+                  references are detached immediately, object removal is queued asynchronously, and
+                  previously cached public CDN copies expire over time rather than instantaneously.
+                </p>
+                <p className="text-xs text-ink-muted">
+                  Review full details at{' '}
+                  <Link
+                    href="/account/delete"
+                    className="font-medium text-cobalt underline underline-offset-2"
+                  >
+                    Account Deletion &amp; Data Retention
+                  </Link>
+                  .
+                </p>
+
+                {deleteFeedback ? (
+                  <div
+                    role={deleteFeedback.type === 'err' ? 'alert' : 'status'}
+                    className={cn(
+                      'rounded-lg border px-3.5 py-2.5 text-sm',
+                      deleteFeedback.type === 'ok'
+                        ? 'border-working/30 bg-working-bg text-working'
+                        : 'border-broken/30 bg-broken-bg text-broken'
+                    )}
+                  >
+                    {deleteFeedback.text}
+                  </div>
+                ) : null}
+
+                {!showDeleteConfirm ? (
+                  <Button
+                    type="button"
+                    variant="danger"
+                    disabled={deletingAccount || exportingData}
+                    onClick={() => {
+                      setDeleteFeedback(null);
+                      setShowDeleteConfirm(true);
+                    }}
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    Delete Account
+                  </Button>
+                ) : (
+                  <form onSubmit={handleDeleteAccount} className="space-y-3 rounded-lg border border-broken/30 bg-broken-bg/40 p-4">
+                    <div>
+                      <FieldLabel htmlFor="delete-account-confirm">
+                        Type <code className="font-mono font-bold">{ACCOUNT_DELETE_CONFIRMATION}</code> to confirm permanent deletion
+                      </FieldLabel>
+                      <Input
+                        id="delete-account-confirm"
+                        name="deleteConfirmation"
+                        value={deleteConfirmation}
+                        onChange={(e) => setDeleteConfirmation(e.target.value)}
+                        autoComplete="off"
+                        placeholder={ACCOUNT_DELETE_CONFIRMATION}
+                        disabled={deletingAccount}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="submit"
+                        variant="danger"
+                        disabled={
+                          deletingAccount ||
+                          exportingData ||
+                          deleteConfirmation !== ACCOUNT_DELETE_CONFIRMATION
+                        }
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        {deletingAccount ? 'Deleting account...' : 'Confirm Permanent Deletion'}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={deletingAccount}
+                        onClick={() => {
+                          setShowDeleteConfirm(false);
+                          setDeleteConfirmation('');
+                          setDeleteFeedback(null);
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </form>
+                )}
+              </section>
             </div>
           </Card>
         </div>

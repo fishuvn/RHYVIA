@@ -1,4 +1,10 @@
 import { NextResponse } from 'next/server';
+import {
+  extractSafeErrorCode,
+  logOpsEvent,
+  REQUEST_ID_HEADER,
+  resolveRequestId,
+} from '@/lib/ops/observability';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,7 +17,7 @@ const RATE_LIMIT_MAX_REQUESTS = 30;
 const MAX_RATE_LIMIT_CLIENTS = 5000;
 const UPSTREAM_TIMEOUT_MS = 4000;
 const PHOTON_BASE_URL = 'https://photon.komoot.io/api/';
-const RHYVIA_USER_AGENT = 'RHYVIA/1.0 (https://github.com/fishuvn/maimap)';
+const RHYVIA_USER_AGENT = 'RHYVIA/1.0 (https://github.com/fishuvn/RHYVIA)';
 
 export interface GeocodeResult {
   label: string;
@@ -232,6 +238,7 @@ function isAbortError(error: unknown): boolean {
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
+  const requestId = resolveRequestId(request);
   const { searchParams } = new URL(request.url);
   const rawQuery = searchParams.get('q') ?? '';
   const query = rawQuery.trim();
@@ -241,7 +248,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       {
         error: `Query must be between ${MIN_QUERY_LENGTH} and ${MAX_QUERY_LENGTH} characters.`,
       },
-      { status: 400 }
+      { status: 400, headers: { 'Cache-Control': 'no-store', [REQUEST_ID_HEADER]: requestId } }
     );
   }
 
@@ -254,7 +261,9 @@ export async function GET(request: Request): Promise<NextResponse> {
       {
         status: 429,
         headers: {
+          'Cache-Control': 'no-store',
           'Retry-After': String(rateCheck.retryAfterSec),
+          [REQUEST_ID_HEADER]: requestId,
         },
       }
     );
@@ -269,6 +278,7 @@ export async function GET(request: Request): Promise<NextResponse> {
         status: 200,
         headers: {
           'Cache-Control': 'public, max-age=300',
+          [REQUEST_ID_HEADER]: requestId,
         },
       }
     );
@@ -290,9 +300,14 @@ export async function GET(request: Request): Promise<NextResponse> {
     });
 
     if (!upstreamResponse.ok) {
+      logOpsEvent('warn', 'api_geocode_upstream_error', {
+        requestId,
+        httpStatus: 502,
+        upstreamStatus: upstreamResponse.status,
+      });
       return NextResponse.json(
         { error: 'Geocoder upstream service returned an error.' },
-        { status: 502 }
+        { status: 502, headers: { 'Cache-Control': 'no-store', [REQUEST_ID_HEADER]: requestId } }
       );
     }
 
@@ -302,9 +317,13 @@ export async function GET(request: Request): Promise<NextResponse> {
       typeof payload !== 'object' ||
       !Array.isArray((payload as PhotonResponse).features)
     ) {
+      logOpsEvent('warn', 'api_geocode_invalid_payload', {
+        requestId,
+        httpStatus: 502,
+      });
       return NextResponse.json(
         { error: 'Geocoder returned an invalid payload.' },
-        { status: 502 }
+        { status: 502, headers: { 'Cache-Control': 'no-store', [REQUEST_ID_HEADER]: requestId } }
       );
     }
 
@@ -317,16 +336,29 @@ export async function GET(request: Request): Promise<NextResponse> {
         status: 200,
         headers: {
           'Cache-Control': 'public, max-age=300',
+          [REQUEST_ID_HEADER]: requestId,
         },
       }
     );
   } catch (error) {
     if (isAbortError(error)) {
-      return NextResponse.json({ error: 'Geocoder request timed out' }, { status: 504 });
+      logOpsEvent('warn', 'api_geocode_timeout', {
+        requestId,
+        httpStatus: 504,
+      });
+      return NextResponse.json(
+        { error: 'Geocoder request timed out' },
+        { status: 504, headers: { 'Cache-Control': 'no-store', [REQUEST_ID_HEADER]: requestId } }
+      );
     }
+    logOpsEvent('error', 'api_geocode_network_error', {
+      requestId,
+      httpStatus: 502,
+      errorCode: extractSafeErrorCode(error, 'GEOCODE_FETCH_ERROR'),
+    });
     return NextResponse.json(
       { error: 'Failed to reach geocoder service.' },
-      { status: 502 }
+      { status: 502, headers: { 'Cache-Control': 'no-store', [REQUEST_ID_HEADER]: requestId } }
     );
   } finally {
     clearTimeout(timeoutId);

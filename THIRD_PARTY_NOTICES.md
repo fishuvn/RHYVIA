@@ -27,7 +27,7 @@ RHYVIA's own eligible source code in this repository is licensed prospectively u
 
 ## 3. Fonts (SIL Open Font License 1.1)
 
-Loaded via `next/font/google` in `app/layout.tsx`:
+Self-hosted `.woff2` variable fonts loaded via `next/font/local` in `app/layout.tsx` (zero runtime requests to Google Fonts; full license text in `app/fonts/OFL-LICENSES.txt`):
 - **Bricolage Grotesque** — SIL Open Font License 1.1 (OFL-1.1)
 - **Public Sans** — SIL Open Font License 1.1 (OFL-1.1)
 - **JetBrains Mono** — SIL Open Font License 1.1 (OFL-1.1)

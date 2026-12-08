@@ -1,12 +1,27 @@
 import { NextResponse } from 'next/server';
-import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
 import { isSupabaseConfigured } from '@/lib/env';
+import {
+  MAINTENANCE_NO_STORE_CACHE_CONTROL,
+  parseMaintenanceRow,
+} from '@/lib/maintenance/status';
+import {
+  extractSafeErrorCode,
+  logOpsEvent,
+  REQUEST_ID_HEADER,
+  resolveRequestId,
+} from '@/lib/ops/observability';
+import {
+  hasSupabaseAuthCookie,
+  parseCookieNamesFromHeader,
+  PRIVATE_NO_STORE_CACHE_CONTROL,
+} from '@/lib/security/cache';
 
 export const dynamic = 'force-dynamic';
 
 export interface MobileMetaResponse {
   apiVersion: 1;
-  canonicalDomain: 'https://rhyvia.app';
+  canonicalDomain: 'https://rhyvia.fishu.io.vn';
   configured: boolean;
   minVersion: {
     androidVersionCode: number;
@@ -34,7 +49,7 @@ export interface MobileMetaResponse {
 
 const DEFAULT_META: Omit<MobileMetaResponse, 'configured'> = {
   apiVersion: 1,
-  canonicalDomain: 'https://rhyvia.app',
+  canonicalDomain: 'https://rhyvia.fishu.io.vn',
   minVersion: {
     androidVersionCode: 1,
     iosBuild: 1,
@@ -54,7 +69,7 @@ const DEFAULT_META: Omit<MobileMetaResponse, 'configured'> = {
   featureFlags: {
     notificationsEnabled: true,
     mobileModerationEnabled: true,
-    videoReportsEnabled: true,
+    videoReportsEnabled: false,
   },
   updatedAt: null,
 };
@@ -76,20 +91,55 @@ const CACHE_HEADERS = {
   'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=300',
 };
 
-export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
+const NO_STORE_HEADERS = {
+  'Cache-Control': MAINTENANCE_NO_STORE_CACHE_CONTROL,
+};
+
+function buildMetaHeaders(
+  requestId: string,
+  hasAuthCookie: boolean,
+  allowPublicCache: boolean
+): Record<string, string> {
+  if (hasAuthCookie) {
+    return {
+      'Cache-Control': PRIVATE_NO_STORE_CACHE_CONTROL,
+      Vary: 'Cookie',
+      [REQUEST_ID_HEADER]: requestId,
+    };
+  }
+  return {
+    ...(allowPublicCache ? CACHE_HEADERS : NO_STORE_HEADERS),
+    [REQUEST_ID_HEADER]: requestId,
+  };
+}
+
+export async function GET(request?: Request): Promise<NextResponse<MobileMetaResponse>> {
+  const requestId = resolveRequestId(request);
+  const hasAuthCookie = hasSupabaseAuthCookie(
+    parseCookieNamesFromHeader(request?.headers.get('cookie') ?? null)
+  );
+  const hasUnexpectedQueryParams = (() => {
+    if (!request?.url) return false;
+    if (request.url.includes('?')) return true;
+    try {
+      return new URL(request.url).search.length > 0;
+    } catch {
+      return true;
+    }
+  })();
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       { ...DEFAULT_META, configured: false },
-      { status: 200, headers: CACHE_HEADERS }
+      { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
     );
   }
 
   try {
-    const supabase = await createServerSupabaseClient();
+    const supabase = createPublicSupabaseClient();
     if (!supabase) {
       return NextResponse.json(
         { ...DEFAULT_META, configured: false },
-        { status: 200, headers: CACHE_HEADERS }
+        { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
       );
     }
 
@@ -102,16 +152,23 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
       .maybeSingle<AppConfigRow>();
 
     if (error || !data) {
+      if (error) {
+        logOpsEvent('warn', 'api_v1_meta_fallback', {
+          requestId,
+          errorCode: extractSafeErrorCode(error, 'META_QUERY_ERROR'),
+        });
+      }
       return NextResponse.json(
         { ...DEFAULT_META, configured: true },
-        { status: 200, headers: CACHE_HEADERS }
+        { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
       );
     }
 
+    const maintenance = parseMaintenanceRow(data);
     const flags = data.feature_flags ?? {};
     const payload: MobileMetaResponse = {
       apiVersion: 1,
-      canonicalDomain: 'https://rhyvia.app',
+      canonicalDomain: 'https://rhyvia.fishu.io.vn',
       configured: true,
       minVersion: {
         androidVersionCode: data.min_android_version_code,
@@ -121,10 +178,7 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
         androidVersionCode: data.recommended_android_version_code,
         iosBuild: data.recommended_ios_build,
       },
-      maintenance: {
-        active: Boolean(data.maintenance_active),
-        message: data.maintenance_message ?? null,
-      },
+      maintenance,
       mapStyles: {
         light: data.map_style_light_url || DEFAULT_META.mapStyles.light,
         dark: data.map_style_dark_url || DEFAULT_META.mapStyles.dark,
@@ -146,11 +200,22 @@ export async function GET(): Promise<NextResponse<MobileMetaResponse>> {
       updatedAt: data.updated_at ?? null,
     };
 
-    return NextResponse.json(payload, { status: 200, headers: CACHE_HEADERS });
-  } catch {
+    return NextResponse.json(payload, {
+      status: 200,
+      headers: buildMetaHeaders(
+        requestId,
+        hasAuthCookie,
+        !maintenance.active && !hasUnexpectedQueryParams
+      ),
+    });
+  } catch (err) {
+    logOpsEvent('warn', 'api_v1_meta_exception', {
+      requestId,
+      errorCode: extractSafeErrorCode(err, 'META_EXCEPTION'),
+    });
     return NextResponse.json(
       { ...DEFAULT_META, configured: true },
-      { status: 200, headers: CACHE_HEADERS }
+      { status: 200, headers: buildMetaHeaders(requestId, hasAuthCookie, false) }
     );
   }
 }

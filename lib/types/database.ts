@@ -42,6 +42,7 @@ export type Profile = {
   username: string;
   display_name: string | null;
   avatar_url: string | null;
+  avatar_media_id?: string | null;
   bio: string | null;
   home_country: string | null;
   role: UserRole;
@@ -55,6 +56,7 @@ export interface ProfileSummary {
   username: string;
   display_name: string | null;
   avatar_url: string | null;
+  avatar_media_id?: string | null;
   bio: string | null;
   home_country: string | null;
   role: UserRole;
@@ -123,7 +125,9 @@ export type VenuePhoto = {
   venue_id: string;
   cabinet_id: string | null;
   uploaded_by: string | null;
+  media_id?: string | null;
   media_url: string;
+  variants?: { thumb?: string; card?: string; detail?: string } | null;
   caption: string | null;
   photo_type: VenuePhotoType;
   is_cover: boolean;
@@ -675,6 +679,95 @@ export type Database = {
           Partial<Omit<SongChart, 'song_id' | 'difficulty' | 'level_display'>>,
         Partial<Omit<SongChart, 'id' | 'song_id'>>
       >;
+      media_objects: TableDef<
+        {
+          id: string;
+          owner_id: string | null;
+          provider: 'cloudflare_r2' | 'supabase_storage';
+          bucket: string;
+          object_key: string;
+          purpose: 'venue_photo' | 'avatar' | 'report_media';
+          visibility: 'public' | 'private';
+          mime_type: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/avif';
+          expected_byte_size: number;
+          byte_size: number | null;
+          width: number | null;
+          height: number | null;
+          orientation: number | null;
+          sha256_checksum: string | null;
+          exif_stripped: boolean;
+          variants: Record<string, string>;
+          status: 'pending_upload' | 'processing' | 'ready' | 'failed' | 'pending_delete' | 'deleted';
+          deletion_status: 'active' | 'queued' | 'deleted' | 'failed';
+          client_request_id: string | null;
+          entity_type: 'venue' | 'profile' | 'problem_report' | 'venue_change_request' | null;
+          entity_id: string | null;
+          upload_expires_at: string;
+          finalized_at: string | null;
+          deleted_at: string | null;
+          failure_code: string | null;
+          created_at: string;
+          updated_at: string;
+        },
+        {
+          id?: string;
+          owner_id?: string | null;
+          provider: 'cloudflare_r2' | 'supabase_storage';
+          bucket: string;
+          object_key: string;
+          purpose: 'venue_photo' | 'avatar' | 'report_media';
+          visibility: 'public' | 'private';
+          mime_type: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/avif';
+          expected_byte_size: number;
+          upload_expires_at: string;
+          client_request_id?: string | null;
+          entity_type?: 'venue' | 'profile' | 'problem_report' | 'venue_change_request' | null;
+          entity_id?: string | null;
+        }
+      >;
+      media_deletion_outbox: TableDef<
+        {
+          id: string;
+          media_object_id: string | null;
+          provider: 'cloudflare_r2' | 'supabase_storage';
+          bucket: string;
+          object_key: string;
+          reason:
+            | 'user_delete'
+            | 'mod_delete'
+            | 'replace'
+            | 'account_delete'
+            | 'entity_delete'
+            | 'expired_pending'
+            | 'failed_processing'
+            | 'migration_cleanup';
+          status: 'pending' | 'processing' | 'completed' | 'dead_letter';
+          attempts: number;
+          max_attempts: number;
+          next_attempt_at: string;
+          lease_expires_at: string | null;
+          last_error_code: string | null;
+          created_at: string;
+          updated_at: string;
+        },
+        {
+          media_object_id?: string | null;
+          provider: 'cloudflare_r2' | 'supabase_storage';
+          bucket: string;
+          object_key: string;
+          reason:
+            | 'user_delete'
+            | 'mod_delete'
+            | 'replace'
+            | 'account_delete'
+            | 'entity_delete'
+            | 'expired_pending'
+            | 'failed_processing'
+            | 'migration_cleanup';
+          status?: 'pending' | 'processing' | 'completed' | 'dead_letter';
+          last_error_code?: string | null;
+        }
+      >;
     };
     Views: Record<string, never>;
     Functions: {
@@ -717,6 +810,23 @@ export type Database = {
       search_songs: {
         Args: SearchSongsArgs;
         Returns: SearchSongRow[];
+      };
+      claim_media_deletion_jobs: {
+        Args: {
+          p_limit: number;
+          p_lease_seconds: number;
+          p_provider: 'cloudflare_r2' | 'supabase_storage';
+          p_allowed_buckets: string[];
+        };
+        Returns: Database['public']['Tables']['media_deletion_outbox']['Row'][];
+      };
+      complete_media_deletion_job: {
+        Args: {
+          p_job_id: string;
+          p_succeeded: boolean;
+          p_error_code?: string | null;
+        };
+        Returns: Database['public']['Tables']['media_deletion_outbox']['Row'];
       };
     };
     Enums: Record<string, never>;

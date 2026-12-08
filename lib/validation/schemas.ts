@@ -93,7 +93,7 @@ export const reportCategorySchema = z.enum([
   'other',
 ]);
 export const reportSeveritySchema = z.enum(['low', 'medium', 'high']);
-export const reportMediaTypeSchema = z.enum(['image', 'video']);
+export const reportMediaTypeSchema = z.enum(['image']);
 export const venuePhotoTypeSchema = z.enum(['cabinet', 'atmosphere', 'entrance', 'other']);
 
 export const venuePhotoProposalSchema = z

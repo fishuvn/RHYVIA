@@ -25,3 +25,7 @@ export const CANONICAL_RHYTHM_GAMES: readonly CanonicalGameItem[] = [
   { slug: 'groove-coaster', name: 'GROOVE COASTER', short_name: 'Groove Coaster', publisher: 'TAITO' },
   { slug: 'dancerush-stardom', name: 'DANCERUSH STARDOM', short_name: 'DANCERUSH', publisher: 'KONAMI' },
 ] as const;
+
+export const CANONICAL_GAME_SLUGS: ReadonlySet<string> = new Set(
+  CANONICAL_RHYTHM_GAMES.map((game) => game.slug)
+);

@@ -1,75 +1,35 @@
 'use client';
 
-import { createBrowserSupabaseClient } from '@/lib/supabase/client';
-import {
-  buildUserMediaStoragePath,
-  REPORT_MEDIA_BUCKET,
-  validateReportMediaFile,
-  validateVenuePhotoFile,
-  VENUE_MEDIA_BUCKET,
-  type ReportMediaKind,
-} from '@/lib/media/validation';
+import { uploadMediaWithM8Lifecycle } from '@/lib/media/client';
 
 export type MediaUploadResult =
-  | { ok: true; url: string; mediaType: ReportMediaKind; path: string }
+  | { ok: true; url: string; mediaId: string; mediaType: 'image' }
   | { ok: false; message: string };
 
-async function uploadToBucket(
-  bucket: string,
+/**
+ * Legacy direct Supabase Storage uploads have been retired (Gate E1 / F-B11).
+ * All web media uploads must use the M8 server-authorized R2 lifecycle with
+ * magic-byte validation, EXIF/GPS stripping, and per-user quotas.
+ */
+export async function uploadVenuePhotoFile(
   file: File,
-  ext: string,
-  kind: ReportMediaKind
+  venueId?: string | null
 ): Promise<MediaUploadResult> {
-  const supabase = createBrowserSupabaseClient();
-  if (!supabase) {
-    return { ok: false, message: 'Supabase storage is not configured in this environment.' };
-  }
-
-  const {
-    data: { user },
-    error: authErr,
-  } = await supabase.auth.getUser();
-
-  if (authErr || !user) {
-    return { ok: false, message: 'Sign in before uploading photos or videos.' };
-  }
-
-  const path = buildUserMediaStoragePath(user.id, ext);
-  const { error: uploadErr } = await supabase.storage.from(bucket).upload(path, file, {
-    contentType: file.type,
-    cacheControl: '3600',
-    upsert: false,
+  const res = await uploadMediaWithM8Lifecycle({
+    file,
+    purpose: 'venue_photo',
+    entityId: venueId ?? null,
   });
-
-  if (uploadErr) {
-    return {
-      ok: false,
-      message:
-        'Upload failed. Ensure migration 202611300001_media_attachments.sql has been applied in Supabase.',
-    };
+  if (!res.ok) {
+    return { ok: false, message: res.message };
   }
-
-  const { data: publicUrlData } = supabase.storage.from(bucket).getPublicUrl(path);
+  if (!res.media.canonicalUrl) {
+    return { ok: false, message: 'Uploaded venue photo did not return a public URL.' };
+  }
   return {
     ok: true,
-    url: publicUrlData.publicUrl,
-    mediaType: kind,
-    path,
+    url: res.media.canonicalUrl,
+    mediaId: res.media.mediaId,
+    mediaType: 'image',
   };
-}
-
-export async function uploadVenuePhotoFile(file: File): Promise<MediaUploadResult> {
-  const check = validateVenuePhotoFile(file);
-  if (!check.ok) {
-    return { ok: false, message: check.message };
-  }
-  return uploadToBucket(VENUE_MEDIA_BUCKET, file, check.ext, check.kind);
-}
-
-export async function uploadReportMediaFile(file: File): Promise<MediaUploadResult> {
-  const check = validateReportMediaFile(file);
-  if (!check.ok) {
-    return { ok: false, message: check.message };
-  }
-  return uploadToBucket(REPORT_MEDIA_BUCKET, file, check.ext, check.kind);
 }

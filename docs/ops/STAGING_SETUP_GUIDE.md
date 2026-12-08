@@ -1,178 +1,136 @@
 # RHYVIA Staging Environment Setup & Verification Runbook (`PRE-04` / `PRE-05`)
 
-> **Scope:** Cloud staging bring-up for `https://staging.rhyvia.app` and dedicated Supabase staging project `rhyvia-staging`.
-> **Strict Safety Rule:** Staging is 100% isolated from production. Never reuse production credentials, never copy production user data, and never run remote commands against an unclassified project reference (including `.env.local`'s `dfngybicrsbgbdwcefin.supabase.co` until its environment is independently confirmed).
+> **Scope:** Cloud staging operation on the existing Vercel staging project (`rhyvia-staging` -> `https://rhyvia-staging.vercel.app`) connected to RHYVIA's **single shared Supabase project** (`dfngybicrsbgbdwcefin`).
+> **Authoritative Domain Policy:**
+> - **Production:** `https://rhyvia.fishu.io.vn`
+> - **Staging:** `https://rhyvia-staging.vercel.app`
+> - **Local development:** `http://localhost:3000`
+> - The owner operates only `fishu.io.vn` (primary) and `fishutechno.id.vn` (secondary). Do **not** purchase, register, or introduce additional domains or DNS zones.
+> **Shared-Database Blast-Radius Rule:** RHYVIA uses **ONE** Supabase project (`dfngybicrsbgbdwcefin`) shared across Web, Android, and Apple (local, staging, and production). Do **not** create a second Supabase project. Every DDL change, migration, Auth edit, or data mutation affects production immediately and requires explicit owner approval plus a verified pre-migration encrypted backup. Never run destructive staging tests, `supabase db reset`, or `supabase/rollback.sql` against `dfngybicrsbgbdwcefin`.
 
-Machine-readable placeholder template: [`config/staging.env.template.json`](../../config/staging.env.template.json)
-Target safety guard CLI: [`scripts/staging-migrate.mjs`](../../scripts/staging-migrate.mjs)
-
----
-
-## 1. Dedicated Supabase Staging Project (`rhyvia-staging`)
-
-1. Sign in to the Supabase Dashboard and create a **new, dedicated project** named `rhyvia-staging` in the intended staging region (e.g. `ap-southeast-1` or `us-east-1`).
-2. Record the generated 20-character lowercase project ref (`<STAGING_PROJECT_REF>`). Confirm it is **different** from any production project ref and different from any unclassified local ref.
-3. Generate a staging-scoped personal/CI access token (`SUPABASE_ACCESS_TOKEN`) or log in interactively (`supabase login`) on an operator machine.
-4. Keep staging database data disposable (seeded canonical games/categories from `supabase/seed.sql` plus synthetic test venues only — zero real user PII).
+Historical baseline note: [`POST_PR11_STABILITY_BASELINE.md`](./POST_PR11_STABILITY_BASELINE.md) preserves the `2026-12-06T02:27Z` read-only snapshot prior to PR #13, PR #14, and the `2026-12-06` coordinated migration window.
 
 ---
 
-## 2. Vercel Staging Project / Environment (`https://staging.rhyvia.app`)
+## 1. Single-Project Supabase Architecture (`dfngybicrsbgbdwcefin`)
 
-1. Create a dedicated Vercel staging project or an isolated **Staging** environment attached to `fishuvn/RHYVIA` (do not attach `staging.rhyvia.app` to the Production environment or share Production env vars).
-2. Configure **Staging-scoped** environment variables only:
-   - `NEXT_PUBLIC_SITE_URL` = `https://staging.rhyvia.app`
-   - `NEXT_PUBLIC_SUPABASE_URL` = `https://<STAGING_PROJECT_REF>.supabase.co`
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` = `<STAGING_SUPABASE_ANON_KEY>`
+1. **Single Shared Project:** Use the existing Supabase project `dfngybicrsbgbdwcefin` (`ap-northeast-1`, PostgreSQL `17.12`). Do **not** provision a separate staging Supabase project or paid subscription.
+2. **Blast-Radius Controls:**
+   - All `public.*`, `auth.*`, `storage.*` schemas, Edge Functions, and Auth SMTP settings are project-wide across local, `https://rhyvia-staging.vercel.app`, and `https://rhyvia.fishu.io.vn`.
+   - **No destructive staging tests:** Never run `supabase db reset`, destructive rollback drills, or automated E2E/load signup tests against `dfngybicrsbgbdwcefin`.
+   - **Disposable test accounts only:** Manual staging Auth/account QA must use owner-controlled disposable test accounts (e.g., `+` aliases) and clean up only those disposable rows afterward; never alter real user data.
+   - **Owner approval required:** Every schema migration, Auth setting change, or Edge Function redeployment on `dfngybicrsbgbdwcefin` requires explicit owner approval and a verified encrypted backup first (see [`DISASTER_RECOVERY_RUNBOOK.md`](./DISASTER_RECOVERY_RUNBOOK.md)).
+   - **Isolated local drills:** Schema/RLS/rollback and DR verification run strictly against ephemeral local Docker containers (`npm run test:db-security`, `npm run test:dr-drill`).
+
+---
+
+## 2. Vercel Staging Project (`rhyvia-staging` -> `https://rhyvia-staging.vercel.app`)
+
+1. Use the existing **`rhyvia-staging`** Vercel project attached to `fishuvn/RHYVIA` (kept separate from the production `rhyvia` Vercel project).
+2. Configure **Production-scope** environment variables on `rhyvia-staging` for the staging alias `https://rhyvia-staging.vercel.app` (keys only — never commit secret values):
+   - `NEXT_PUBLIC_SITE_URL` = `https://rhyvia-staging.vercel.app`
+   - `NEXT_PUBLIC_SUPABASE_URL` = `https://dfngybicrsbgbdwcefin.supabase.co`
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` = `<SUPABASE_ANON_KEY_FOR_dfngybicrsbgbdwcefin>`
    - `NEXT_PUBLIC_MAP_STYLE_URL` = `https://tiles.openfreemap.org/styles/liberty` (optional override; defaults to OpenFreeMap Daylight/Night)
-3. Bind custom domain `staging.rhyvia.app` to the Staging environment only.
-
----
-
-## 3. DNS Requirements for `staging.rhyvia.app`
-
-Current observed baseline: `rhyvia.app` nameservers point to registrar parking (`apollo.dns-parking.com`, `athena.dns-parking.com`), and `staging.rhyvia.app` has no DNS records.
-
-1. Transfer authoritative DNS for `rhyvia.app` to the chosen DNS provider (e.g. Cloudflare DNS).
-2. Create the staging record only:
-   - **Type:** `CNAME`
-   - **Name:** `staging` (`staging.rhyvia.app`)
-   - **Target:** `<VERCEL_STAGING_CNAME_TARGET>` (typically `cname.vercel-dns.com` or project-specific Vercel CNAME)
-   - **Proxy / TLS:** DNS-only during initial Vercel TLS certificate issuance; verify HTTPS certificate covers `staging.rhyvia.app`.
-3. Confirm resolution before running Auth or API smoke tests:
+   - Turnstile verification (required on Vercel because `VERCEL=1` + `NODE_ENV=production` fails closed unless configured):
+     - `NEXT_PUBLIC_TURNSTILE_SITE_KEY`
+     - `CLOUDFLARE_TURNSTILE_SECRET_KEY`
+     - `CLOUDFLARE_TURNSTILE_ALLOWED_HOSTNAMES` = `rhyvia-staging.vercel.app`
+     - `RHYVIA_TURNSTILE_ENFORCE` = `true` (or explicit owner-approved staging override)
+3. Preserve **Vercel Authentication Protection** on unrelated Preview deployments; deploy only owner-approved commits to `rhyvia-staging` Production so `https://rhyvia-staging.vercel.app` serves verified builds without globally disabling Preview protection.
+4. No custom staging DNS zone or domain transfer is required for `https://rhyvia-staging.vercel.app`. Confirm endpoint resolution after an approved deployment:
    ```bash
-   dig +short CNAME staging.rhyvia.app
-   curl -fsSI https://staging.rhyvia.app/api/v1/meta
+   curl -fsSI https://rhyvia-staging.vercel.app/api/v1/meta
+   curl -fsSI https://rhyvia-staging.vercel.app/api/v1/health?strict=1
    ```
 
 ---
 
-## 4. Supabase Auth Redirect Allowlists (Staging)
+## 3. Shared Supabase Auth Redirect Allowlists & TinoMail SMTP (`dfngybicrsbgbdwcefin`)
 
-In Supabase Dashboard (`rhyvia-staging` -> **Authentication -> URL Configuration**):
+Because Supabase Auth URL configuration and SMTP are **project-wide** on `dfngybicrsbgbdwcefin`, do not remove production/local entries when maintaining staging entries, and do not modify Auth or SMTP settings without explicit owner approval.
 
-- **Site URL:** `https://staging.rhyvia.app`
-- **Additional Redirect URLs:**
-  - `https://staging.rhyvia.app/auth/callback`
-  - `https://staging.rhyvia.app/auth/reset-password`
-  - `rhyvia-staging://auth/callback`
-  - `rhyvia-dev://auth/callback`
+- **Exact Redirect URL Allowlist (no wildcard `*.vercel.app` patterns):**
+  - `https://rhyvia.fishu.io.vn/auth/callback`
+  - `https://rhyvia.fishu.io.vn/auth/reset-password`
+  - `https://rhyvia-staging.vercel.app/auth/callback`
+  - `https://rhyvia-staging.vercel.app/auth/reset-password`
   - `http://localhost:3000/auth/callback`
-- **Do NOT add** `https://rhyvia.app/**` or `rhyvia://**` (production) to the staging project.
+  - `http://localhost:3000/auth/reset-password`
+  - Mobile custom schemes (`rhyvia-staging://auth/callback`, `rhyvia-dev://auth/callback`, and production mobile scheme when mobile releases)
+- **Site URL:** `https://rhyvia-staging.vercel.app` during staging-only validation; switch to `https://rhyvia.fishu.io.vn` at owner-approved production cutover.
+- **Transactional SMTP (Existing TinoMail on `fishu.io.vn`):**
+  - Uses existing TinoMail SMTP (`smtp.tino.vn:587`, STARTTLS, sender `RHYVIA <noreply@fishu.io.vn>`).
+  - GoTrue enforces `30` emails/hour and a `60s` per-user cooldown across all environments sharing `dfngybicrsbgbdwcefin`. Never run automated signup/reset load tests against `dfngybicrsbgbdwcefin`; restrict manual email QA strictly to owner-controlled mailboxes so zero bounces hit `fishu.io.vn`.
+- **OAuth Providers (Shared Project):**
+  - Do **not** create separate staging OAuth applications without explicit owner approval.
+  - Current shared Auth provider state (`2026-12-06` read-only audit): Discord enabled (`external_discord_enabled: true`); Google disabled (`external_google_enabled: false`). Coordinate any OAuth callback/provider changes explicitly with the owner.
 
 ---
 
-## 5. Discord & Google OAuth Setup (Staging-Only Apps)
+## 4. Shared Edge Functions (`dfngybicrsbgbdwcefin`)
 
-Create **separate staging OAuth applications** (never reuse production OAuth client secrets):
+Functions located under `supabase/functions/` and deployed on `dfngybicrsbgbdwcefin`:
+1. `account-delete` (`POST /functions/v1/account-delete`, `verify_jwt = true`)
+2. `account-export` (`GET /functions/v1/account-export`, `verify_jwt = true`)
+3. `dispatch-push` (`POST /functions/v1/dispatch-push`, `verify_jwt = false`, `X-Rhyvia-Webhook-Secret`)
 
-- **Supabase Staging Callback URI (register in both providers):**
-  `https://<STAGING_PROJECT_REF>.supabase.co/auth/v1/callback`
-- **Discord Developer Portal (`RHYVIA Staging`):**
-  - Configure OAuth2 Redirect URI -> `https://<STAGING_PROJECT_REF>.supabase.co/auth/v1/callback`
-  - Enter staging Client ID & Secret into `rhyvia-staging` Supabase Auth -> Providers -> Discord.
-- **Google Cloud Console (`RHYVIA Staging`):**
-  - Configure Authorized JavaScript Origin -> `https://staging.rhyvia.app`
-  - Configure Authorized Redirect URI -> `https://<STAGING_PROJECT_REF>.supabase.co/auth/v1/callback`
-  - Enter staging Web Client ID & Secret into `rhyvia-staging` Supabase Auth -> Providers -> Google.
+Shared-project Edge Function rules:
+- Do **not** configure separate second-project Edge Function secrets or redeploy functions without owner approval.
+- Keep `PUSH_DRY_RUN=true` until explicit mobile push launch approval.
+- Optional origin guard: `RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS` (and `RHYVIA_STAGING_TEST_USER_IDS` allowlist) can restrict destructive `account-delete` invocations originating from `https://rhyvia-staging.vercel.app` when enabled by the owner.
 
 ---
 
-## 6. Android App Links & Apple Universal Links (Staging)
-
-Staging web origin (`https://staging.rhyvia.app`) must serve valid `.well-known` association files for the staging mobile identifiers:
-
-1. **Android App Links (`public/.well-known/assetlinks.json`):**
-   - Staging package name: `app.rhyvia.android.staging` (defined in `rhyvia-android/app/build.gradle.kts`, `staging` flavor)
-   - Add entry with `package_name: "app.rhyvia.android.staging"` and `sha256_cert_fingerprints: ["<STAGING_ANDROID_SIGNING_SHA256>"]` (separate from production release keystore).
-   - Verify header `Content-Type: application/json` and HTTP `200` at `https://staging.rhyvia.app/.well-known/assetlinks.json`.
-2. **Apple Universal Links (`public/.well-known/apple-app-site-association`):**
-   - Staging bundle ID: `<APPLE_TEAM_ID>.app.rhyvia.apple.staging` (defined in `rhyvia-apple/Config/Staging.xcconfig`, entitlement `applinks:staging.rhyvia.app` in `Rhyvia.entitlements`).
-   - Add `<APPLE_TEAM_ID>.app.rhyvia.apple.staging` to `applinks.details[0].appIDs`.
-   - Verify HTTP `200` without redirects at `https://staging.rhyvia.app/.well-known/apple-app-site-association`.
-
----
-
-## 7. Required Edge Functions & Secrets (Staging)
-
-Functions located under `supabase/functions/`:
-1. `account-delete` (`POST /functions/v1/account-delete`)
-2. `account-export` (`GET /functions/v1/account-export`)
-3. `dispatch-push` (`POST /functions/v1/dispatch-push`)
-
-Required Staging Edge Function Secrets (`supabase secrets set --project-ref <STAGING_PROJECT_REF>`):
-- Provided automatically by Supabase runtime: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
-- Operator-configured staging secrets (never reuse production keys):
-  - `RHYVIA_PUSH_WEBHOOK_SECRET` (random 32+ byte staging webhook secret)
-  - `RHYVIA_CANONICAL_ORIGIN` = `https://staging.rhyvia.app`
-  - `PUSH_DRY_RUN` = `true` (mandatory in staging until explicit test-device push approval)
-  - Optional when testing sandbox push delivery: `FCM_SERVICE_ACCOUNT_JSON`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY_P8`, `APNS_BUNDLE_ID` (`app.rhyvia.apple.staging`)
-
----
-
-## 8. Complete Staging Environment Variable Inventory (Keys Only)
+## 5. Staging Environment Variable Inventory (Keys Only)
 
 | Surface | Key Name | Required? | Notes |
 | :--- | :--- | :---: | :--- |
-| **Web (Vercel Staging)** | `NEXT_PUBLIC_SITE_URL` | Yes | `https://staging.rhyvia.app` |
-| **Web (Vercel Staging)** | `NEXT_PUBLIC_SUPABASE_URL` | Yes | `https://<STAGING_PROJECT_REF>.supabase.co` |
-| **Web (Vercel Staging)** | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Yes | Staging anon key only (never `service_role`) |
-| **Web (Vercel Staging)** | `NEXT_PUBLIC_MAP_STYLE_URL` | Optional | Defaults to OpenFreeMap `liberty` / `dark` |
-| **Supabase Edge (`dispatch-push`)** | `RHYVIA_PUSH_WEBHOOK_SECRET` | Yes | Dedicated staging random secret |
-| **Supabase Edge (`dispatch-push`)** | `RHYVIA_CANONICAL_ORIGIN` | Yes | `https://staging.rhyvia.app` |
-| **Supabase Edge (`dispatch-push`)** | `PUSH_DRY_RUN` | Yes | Keep `"true"` in staging unless testing sandbox devices |
-| **Supabase Edge (`dispatch-push`)** | `FCM_SERVICE_ACCOUNT_JSON` | Optional | Staging Firebase project only |
-| **Supabase Edge (`dispatch-push`)** | `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_PRIVATE_KEY_P8`, `APNS_BUNDLE_ID` | Optional | APNs sandbox (`app.rhyvia.apple.staging`) |
-| **Android (`staging` Gradle flavor)** | `STAGING_SUPABASE_URL` | Yes | Passed via local Gradle property / CI secret |
-| **Android (`staging` Gradle flavor)** | `STAGING_SUPABASE_ANON_KEY` | Yes | Staging anon key only |
-| **Apple (`Config/Staging.xcconfig`)** | `RHYVIA_SUPABASE_URL` | Yes | `https:/$()/<STAGING_PROJECT_REF>.supabase.co` |
-| **Apple (`Config/Staging.xcconfig`)** | `RHYVIA_SUPABASE_ANON_KEY` | Yes | Staging anon key only |
-| **Operator Safety Guard** | `RHYVIA_STAGING_PROJECT_REF` | Yes | Explicit 20-char staging ref for `scripts/staging-migrate.mjs` |
-| **Operator Safety Guard** | `RHYVIA_PROD_PROJECT_REF` | Recommended | Explicitly denylisted by staging scripts |
+| **Web (`rhyvia-staging` Vercel Prod scope)** | `NEXT_PUBLIC_SITE_URL` | Yes | `https://rhyvia-staging.vercel.app` |
+| **Web (`rhyvia-staging` Vercel Prod scope)** | `NEXT_PUBLIC_SUPABASE_URL` | Yes | `https://dfngybicrsbgbdwcefin.supabase.co` |
+| **Web (`rhyvia-staging` Vercel Prod scope)** | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Yes | Shared project anon key only (never `service_role`) |
+| **Web (`rhyvia-staging` Vercel Prod scope)** | `NEXT_PUBLIC_MAP_STYLE_URL` | Optional | Defaults to OpenFreeMap `liberty` / `dark` |
+| **Web (`rhyvia-staging` Vercel Prod scope)** | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `CLOUDFLARE_TURNSTILE_SECRET_KEY`, `CLOUDFLARE_TURNSTILE_ALLOWED_HOSTNAMES`, `RHYVIA_TURNSTILE_ENFORCE` | Yes (on Vercel) | Scope allowed hostnames to `rhyvia-staging.vercel.app` |
+| **Supabase Edge (`dfngybicrsbgbdwcefin`)** | `RHYVIA_PUSH_WEBHOOK_SECRET`, `RHYVIA_CANONICAL_ORIGIN`, `PUSH_DRY_RUN` | Existing | Managed on `dfngybicrsbgbdwcefin`; keep `PUSH_DRY_RUN="true"` |
+| **Android / Apple (separate repos)** | `STAGING_SUPABASE_URL` / `RHYVIA_SUPABASE_URL`, anon key | Separate track | Configured in independent `rhyvia-android` and `rhyvia-apple` repos |
 
 ---
 
-## 9. Staging Migration, Rollback & Re-Application Procedure
+## 6. Migration Lineage & Local-Only Rollback Drill Policy
 
-Always run through the staging target guard (`scripts/staging-migrate.mjs`) first. The script **never** loads `.env.local`, rejects production/unclassified refs, and defaults to `--dry-run`.
+All 14 SQL migrations (`202611290001` through `202612050001`) are verified in `supabase/migrations/` and were applied to `dfngybicrsbgbdwcefin` during the owner-approved `2026-12-06` maintenance window (`14/14` in `supabase_migrations.schema_migrations`):
+- `202611290001_extensions_and_core.sql` through `202612020003_m8_media_infrastructure.sql`
+- `202612030001_gate_e1_security_hardening.sql` (Gate E1)
+- `202612040001_gate_e2_shield_privacy_rls.sql` (Gate E2.1 Shield)
+- `202612040002_gate_e2_3_outbox_bucket_scoping.sql` (Gate E2.3)
+- `202612040003_gate_e_media_deletion_auth_hardening.sql` (Gate E Media Auth)
+- `202612050001_gate_e_a3_public_privacy_hardening.sql` (Gate E A3)
 
-1. **Dry-run migration plan (zero remote side effects):**
-   ```bash
-   node scripts/staging-migrate.mjs \
-     --operation migrate \
-     --project-ref <STAGING_PROJECT_REF> \
-     --origin https://staging.rhyvia.app \
-     --dry-run
-   ```
-2. **Apply full migration sequence to `rhyvia-staging` (after explicit confirmation):**
-   - `202611290001_extensions_and_core.sql`
-   - `202611290002_forum_and_songs.sql`
-   - `202611290003_rls_and_rpcs.sql`
-   - `202611300001_media_attachments.sql`
-   - `202612010001_mobile_readiness.sql` (M0)
-   - `202612010002_notifications_v1.sql` (M0)
-   - `202612020001_m3_venue_discovery.sql` (M3 + `M3.6-CONTRACT-01`)
-   - `supabase/seed.sql` (14 canonical games + 5 forum categories; zero venues)
-3. **Verify catalog invariants on `rhyvia-staging`:**
-   - `public_tables_without_rls = 0`
-   - `definer_rpcs_missing_pg_temp = 0`
-   - `search_nearby_venues` and `get_venues_in_bounds` are `SECURITY INVOKER` with `search_path = public, extensions, pg_temp`, `p_status DEFAULT NULL`, and `EXECUTE` granted to `anon, authenticated, service_role` only.
-4. **Execute paired rollback drill (staging only, on disposable data):**
-   - Run `supabase/rollbacks/20261202_m3_venue_discovery_down.sql` and verify restoration of pre-M3 10-arg `search_nearby_venues` & 8-arg `get_venues_in_bounds`.
-   - Run `supabase/rollbacks/20261201_mobile_readiness_down.sql` and verify M0 tables/RPCs are removed cleanly.
-5. **Re-apply M0 + M3 migrations** (`202612010001`, `202612010002`, `202612020001`) and confirm final 11-arg signatures and grants match.
+**Mandatory Safety Rules:**
+1. **Never run rollback drills against `dfngybicrsbgbdwcefin`.** Execute paired down-migration and DR drills strictly in ephemeral local Docker containers (`PG_TEST_IMAGE=postgis/postgis:17-3.5-alpine npm run test:db-security` and `npm run test:dr-drill`).
+2. **Future shared-DB migrations:** Require (a) verified pre-migration encrypted backup + local PG 17 restore check, (b) explicit owner approval, and (c) coordinated Web + Edge Function deployment so clients and schema never drift.
+3. Note: [`scripts/staging-migrate.mjs`](../../scripts/staging-migrate.mjs) and [`config/staging.env.template.json`](../../config/staging.env.template.json) remain repo guard utilities that reject production/shared refs by design; do not bypass their guards against `dfngybicrsbgbdwcefin`.
 
 ---
 
-## 10. Post-Provisioning Smoke-Test Checklist
+## 7. Non-Destructive Post-Deployment Smoke-Test Checklist (`https://rhyvia-staging.vercel.app`)
 
-- [ ] `GET https://staging.rhyvia.app/api/v1/meta` returns `200` with `mapStyles.light` / `mapStyles.dark`.
-- [ ] `GET https://staging.rhyvia.app/api/venues/bounds` & `GET https://staging.rhyvia.app/api/venues/nearby` return `200` with `Cache-Control: public, s-maxage=30, stale-while-revalidate=120`.
-- [ ] Omitted `status` on `/api/venues/nearby` matches `/api/venues/bounds` (`active` + `temporarily_closed`, excludes `permanently_closed`); invalid `status=invalid` returns `400` + `Cache-Control: no-store`.
+Run read-only HTTP checks after an owner-approved staging deployment (zero destructive DB writes):
+
+- [ ] `GET https://rhyvia-staging.vercel.app/api/v1/health?strict=1` returns `200` (`status: "healthy"`, `checks.database.status: "ok"`) with `Cache-Control: private, no-store, max-age=0` and `X-Request-Id`.
+- [ ] `GET https://rhyvia-staging.vercel.app/api/v1/meta` returns `200` with `canonicalDomain: "https://rhyvia.fishu.io.vn"`, `mapStyles.light` / `mapStyles.dark`, `featureFlags.videoReportsEnabled: false`, and `X-Request-Id`.
+- [ ] `GET https://rhyvia-staging.vercel.app/api/venues/bounds` returns `200` with `Cache-Control: public, s-maxage=30, stale-while-revalidate=120`; `GET https://rhyvia-staging.vercel.app/api/venues/nearby` returns `200` with `Cache-Control: private, no-store, max-age=0` (protects user GPS coordinates).
+- [ ] Omitted `status` on `/api/venues/nearby` matches `/api/venues/bounds` (`active` + `temporarily_closed`, excludes `permanently_closed`); invalid `status=invalid` returns `400` (`no-store` on bounds; `private, no-store, max-age=0` on nearby).
 - [ ] Antimeridian-crossing bounds (`minLng=178&maxLng=-178`) return venues on both sides of `±180°`.
-- [ ] `GET https://staging.rhyvia.app/api/venues/<slug>` returns `200` with zero `reporter_id`, `uploaded_by`, `verified_by`, or internal moderation fields.
-- [ ] Exceeding per-IP limit returns `429` with `Retry-After` and `Cache-Control: no-store`.
-- [ ] `EXPLAIN (ANALYZE, BUFFERS)` confirms `idx_venues_location` (GiST geography) and `idx_venues_location_geom` (GiST geometry) index scans.
-- [ ] Unauthenticated `POST /functions/v1/account-delete`, `GET /functions/v1/account-export`, and `POST /functions/v1/dispatch-push` return `401`.
-- [ ] Authorized `dispatch-push` with `PUSH_DRY_RUN=true` returns `200 { ok: true, summary: { dryRun: true, ... } }`.
-- [ ] PKCE OAuth round-trip succeeds with disposable test account on Web (`https://staging.rhyvia.app/auth/callback`), Android (`rhyvia-staging://auth/callback`), and Apple (`rhyvia-staging://auth/callback`).
+- [ ] `GET https://rhyvia-staging.vercel.app/api/venues/<slug>` returns `200` with zero `reporter_id`, `uploaded_by`, `verified_by`, or internal moderation fields.
+- [ ] `/map`, `/forum`, `/privacy`, `/terms`, `/auth/login` (with "Forgot password?" trigger), and `/auth/reset-password` return `200`.
+- [ ] Unauthenticated `POST /functions/v1/account-delete`, `GET /functions/v1/account-export`, and `POST /functions/v1/dispatch-push` on `dfngybicrsbgbdwcefin` return `401`.
+- [ ] Owner-supervised disposable-account QA only (never automated load): signup confirmation -> forgot-password -> PKCE `/auth/callback` -> `/auth/reset-password` -> login with new password, plus read-only `account-export` verification.
+
+---
+
+## 8. Vercel Deployment Branch Constraints
+
+- **Self-hosted typography:** `app/layout.tsx` loads Bricolage Grotesque, Public Sans, and JetBrains Mono from local variable `.woff2` assets in `app/fonts/` via `next/font/local` (zero build-time `next/font/google` network calls).
+- **Auto-deploy gating:** `vercel.json` sets `git.deploymentEnabled.staging = false`, and `rhyvia-staging` Dashboard settings govern which branch/commit deploys to `https://rhyvia-staging.vercel.app`. Always verify the deployed commit SHA before running staging smoke checks.
+- `main` remains the Production branch and is never deployed by staging runs.

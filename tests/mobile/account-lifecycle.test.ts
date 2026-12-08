@@ -2,8 +2,13 @@ import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  collectPaginatedRows,
+  evaluateAccountLifecycleOriginGuard,
   executeAccountDeletion,
   executeAccountExport,
+  EXPORT_MAX_ROWS_PER_TABLE,
+  EXPORT_PAGE_SIZE,
+  scrubVenueChangeRequestPhotoPayload,
   type AccountDeleteDeps,
 } from '@/lib/mobile/account-lifecycle';
 import {
@@ -81,6 +86,40 @@ describe('Account deletion & data export lifecycle (CAP-1)', () => {
     expect(deps.deleteAuthUser).not.toHaveBeenCalled();
   });
 
+  it('stops BEFORE deleting auth.users when listing Storage fails so orphaned blobs cannot occur', async () => {
+    const deps = makeDeleteDeps({
+      listUserStoragePaths: vi.fn().mockRejectedValue(new Error('STORAGE_LIST_FAILED:venue-media')),
+    });
+
+    const outcome = await executeAccountDeletion(deps, caller, { confirmation: 'DELETE' });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.status).toBe(502);
+      expect(outcome.code).toBe('PARTIAL_STORAGE_CLEANUP');
+      expect(outcome.retryable).toBe(true);
+      expect(outcome.failedStoragePaths).toEqual([
+        `venue-media/${caller.id}/*`,
+        `report-media/${caller.id}/*`,
+      ]);
+    }
+    expect(deps.deleteUserPushTokens).not.toHaveBeenCalled();
+    expect(deps.deleteAuthUser).not.toHaveBeenCalled();
+  });
+
+  it('keeps Edge Function imports self-contained inside supabase/functions and pins verify_jwt in config.toml', () => {
+    const functionsRoot = path.resolve(__dirname, '../../supabase/functions');
+    for (const fnName of ['account-delete', 'account-export', 'dispatch-push']) {
+      const source = fs.readFileSync(path.join(functionsRoot, fnName, 'index.ts'), 'utf8');
+      expect(source).not.toContain('../../../lib/');
+      expect(source).toContain('../_shared/');
+    }
+
+    const configToml = fs.readFileSync(path.resolve(__dirname, '../../supabase/config.toml'), 'utf8');
+    expect(configToml).toMatch(/\[functions\.account-delete\]\s+verify_jwt\s*=\s*true/);
+    expect(configToml).toMatch(/\[functions\.account-export\]\s+verify_jwt\s*=\s*true/);
+    expect(configToml).toMatch(/\[functions\.dispatch-push\]\s+verify_jwt\s*=\s*false/);
+  });
+
   it('filters out any non-owned or traversal Storage paths before removing media', async () => {
     const removeSpy = vi.fn().mockResolvedValue({ failedPaths: [] });
     const deps = makeDeleteDeps({
@@ -156,6 +195,79 @@ describe('Account deletion & data export lifecycle (CAP-1)', () => {
       expect(JSON.stringify(outcome.body)).not.toContain('"token"');
     }
   });
+
+  it('paginates large account exports cleanly, avoids false truncation on exact boundaries, caps oversized accounts, and fails closed on partial failure', async () => {
+    // 1) Multi-page large account (2,500 rows across 3 pages -> complete, truncated=false)
+    const largeRows = Array.from({ length: 2500 }, (_, i) => ({ id: `row-${i}` }));
+    const largeRes = await collectPaginatedRows(
+      async (offset, limit) => largeRows.slice(offset, offset + limit),
+      { pageSize: 1000, maxRows: 5000 }
+    );
+    expect(largeRes.rows).toHaveLength(2500);
+    expect(largeRes.truncated).toBe(false);
+
+    // 2) Exact-boundary account (1,000 rows -> NOT falsely flagged truncated)
+    const exactRows = Array.from({ length: 1000 }, (_, i) => ({ id: `exact-${i}` }));
+    const exactRes = await collectPaginatedRows(
+      async (offset, limit) => exactRows.slice(offset, offset + limit),
+      { pageSize: 1000, maxRows: 5000 }
+    );
+    expect(exactRes.rows).toHaveLength(1000);
+    expect(exactRes.truncated).toBe(false);
+
+    // 3) Oversized account (5,001 rows with maxRows=5,000 -> capped at 5,000 and truncated=true)
+    const oversizedRows = Array.from({ length: 5001 }, (_, i) => ({ id: `over-${i}` }));
+    const overRes = await collectPaginatedRows(
+      async (offset, limit) => oversizedRows.slice(offset, offset + limit),
+      { pageSize: 1000, maxRows: 5000 }
+    );
+    expect(overRes.rows).toHaveLength(5000);
+    expect(overRes.truncated).toBe(true);
+
+    // 4) Partial failure on page 2 fails closed (never emits partial export)
+    await expect(
+      collectPaginatedRows(
+        async (offset, limit) => {
+          if (offset === 0) return largeRows.slice(0, limit);
+          throw new Error('EXPORT_QUERY_FAILED');
+        },
+        { pageSize: 1000, maxRows: 5000 }
+      )
+    ).rejects.toThrow('EXPORT_QUERY_FAILED');
+
+    // 5) Authorization & staging origin guard
+    const unauthExport = await executeAccountExport(
+      { loadUserData: vi.fn() },
+      null
+    );
+    expect(unauthExport).toMatchObject({ ok: false, status: 401, code: 'UNAUTHENTICATED' });
+
+    const stagingBlocked = evaluateAccountLifecycleOriginGuard({
+      origin: 'https://rhyvia-staging.vercel.app',
+      userId: caller.id,
+      blockedOriginsRaw: 'https://rhyvia-staging.vercel.app',
+      allowedTestUserIdsRaw: '',
+    });
+    expect(stagingBlocked.allowed).toBe(false);
+    expect(stagingBlocked.code).toBe('STAGING_ACCOUNT_ACTION_BLOCKED');
+  });
+
+  it('scrubs photos array from pending venue_change_requests payload while preserving other fields', () => {
+    const withPhotos = scrubVenueChangeRequestPhotoPayload({
+      name: 'Round1 Shibuya',
+      city: 'Tokyo',
+      photos: [{ mediaUrl: 'https://media.rhyvia.app/m/vp/x.webp', photoType: 'cabinet' }],
+    });
+    expect(withPhotos.changed).toBe(true);
+    expect(withPhotos.payload).toEqual({
+      name: 'Round1 Shibuya',
+      city: 'Tokyo',
+      photos: [],
+    });
+
+    const withoutPhotos = scrubVenueChangeRequestPhotoPayload({ name: 'GiGO', photos: [] });
+    expect(withoutPhotos.changed).toBe(false);
+  });
 });
 
 describe('Deleted User web fallback & null-safe ownership helpers', () => {
@@ -183,5 +295,73 @@ describe('Deleted User web fallback & null-safe ownership helpers', () => {
     expect(isOwnedByCurrentUser('user-a', null)).toBe(false);
     expect(isOwnedByCurrentUser('user-a', 'user-b')).toBe(false);
     expect(isOwnedByCurrentUser('user-a', 'user-a')).toBe(true);
+  });
+});
+
+describe('Gate E A3.1 — Account export PostgREST cap & lifecycle edge cases', () => {
+  it('keeps EXPORT_PAGE_SIZE + 1 strictly <= PostgREST db_max_rows (1000) and paginates past 1,000 rows cleanly', async () => {
+    expect(EXPORT_PAGE_SIZE + 1).toBeLessThanOrEqual(1000);
+
+    // Simulate PostgREST's hard 1,000-row cap per response on a 1,250-row table
+    const total = 1250;
+    const result = await collectPaginatedRows<number>(async (offset, limit) => {
+      const effectiveLimit = Math.min(limit, 1000);
+      const rows: number[] = [];
+      for (let i = offset; i < Math.min(total, offset + effectiveLimit); i += 1) {
+        rows.push(i);
+      }
+      return rows;
+    });
+    expect(result.rows).toHaveLength(1250);
+    expect(result.truncated).toBe(false);
+
+    // Exact EXPORT_MAX_ROWS_PER_TABLE boundary (5000 rows) is NOT flagged as truncated
+    const exactBoundary = await collectPaginatedRows<number>(async (offset, limit) => {
+      const rows: number[] = [];
+      for (let i = offset; i < Math.min(EXPORT_MAX_ROWS_PER_TABLE, offset + limit); i += 1) {
+        rows.push(i);
+      }
+      return rows;
+    });
+    expect(exactBoundary.rows).toHaveLength(EXPORT_MAX_ROWS_PER_TABLE);
+    expect(exactBoundary.truncated).toBe(false);
+
+    // Empty table returns 0 rows, truncated=false
+    const empty = await collectPaginatedRows<number>(async () => []);
+    expect(empty).toEqual({ rows: [], truncated: false });
+  });
+
+  it('allows banned users and banned admins to self-delete, and handles malformed payload inputs in scrubVenueChangeRequestPhotoPayload', async () => {
+    const bannedUserOutcome = await executeAccountDeletion(
+      makeDeleteDeps({
+        getProfileRole: vi.fn().mockResolvedValue({ role: 'user', is_banned: true }),
+      }),
+      { id: 'u-banned-1', email: 'banned@example.com' },
+      { confirmation: 'DELETE' }
+    );
+    expect(bannedUserOutcome.ok).toBe(true);
+
+    const bannedAdminOutcome = await executeAccountDeletion(
+      makeDeleteDeps({
+        getProfileRole: vi.fn().mockResolvedValue({ role: 'admin', is_banned: true }),
+        countOtherActiveAdmins: vi.fn().mockResolvedValue(0),
+      }),
+      { id: 'u-banned-admin', email: 'badmin@example.com' },
+      { confirmation: 'DELETE' }
+    );
+    expect(bannedAdminOutcome.ok).toBe(true);
+
+    // Fail-closed propagation if loadUserData rejects
+    await expect(
+      executeAccountExport(
+        { loadUserData: async () => { throw new Error('EXPORT_QUERY_FAILED'); } },
+        { id: 'u-err', email: 'err@example.com' }
+      )
+    ).rejects.toThrow('EXPORT_QUERY_FAILED');
+
+    // Non-object / array / null inputs to scrubVenueChangeRequestPhotoPayload
+    expect(scrubVenueChangeRequestPhotoPayload(null)).toEqual({ changed: false, payload: {} });
+    expect(scrubVenueChangeRequestPhotoPayload(['a'])).toEqual({ changed: false, payload: {} });
+    expect(scrubVenueChangeRequestPhotoPayload('raw')).toEqual({ changed: false, payload: {} });
   });
 });

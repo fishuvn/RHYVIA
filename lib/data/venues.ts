@@ -1,5 +1,6 @@
+import { CACHE_TAGS, cachedPublic } from '@/lib/cache/public-cache';
 import { isSupabaseConfigured } from '@/lib/env';
-import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
 import { CANONICAL_RHYTHM_GAMES } from '@/lib/data/games-catalog';
 import { deriveInventoryStatus } from '@/lib/venues/cluster-engine';
 import type {
@@ -390,7 +391,7 @@ export async function searchNearbyVenues(
     return { venues: [], configured: false };
   }
 
-  const supabase = await createServerSupabaseClient();
+  const supabase = createPublicSupabaseClient();
   if (!supabase) {
     return { venues: [], configured: false };
   }
@@ -427,7 +428,7 @@ export async function getVenuesInBounds(
     return { venues: [], configured: false, totalInBounds: 0, truncated: false };
   }
 
-  const supabase = await createServerSupabaseClient();
+  const supabase = createPublicSupabaseClient();
   if (!supabase) {
     return { venues: [], configured: false, totalInBounds: 0, truncated: false };
   }
@@ -485,32 +486,55 @@ function fallbackGames(): ActiveGameOption[] {
   }));
 }
 
+class VenuesTransientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'VenuesTransientError';
+  }
+}
+
+const cachedActiveGames = cachedPublic(
+  async (): Promise<ActiveGameOption[]> => {
+    const supabase = createPublicSupabaseClient();
+    if (!supabase) {
+      throw new VenuesTransientError('Supabase client unavailable');
+    }
+
+    const { data, error } = await supabase
+      .from('games')
+      .select('slug, name, short_name, publisher, accent_color')
+      .eq('is_active', true)
+      .order('sort_order', { ascending: true })
+      .order('name', { ascending: true });
+
+    if (error) {
+      throw new VenuesTransientError(error.message);
+    }
+
+    if (!data || data.length === 0) {
+      return fallbackGames();
+    }
+
+    return data.map((row) => ({
+      slug: String(row.slug),
+      name: String(row.name),
+      short_name: String(row.short_name || row.name),
+      publisher: String(row.publisher || ''),
+      accent_color: typeof row.accent_color === 'string' ? row.accent_color : null,
+    }));
+  },
+  ['public:active-games'],
+  { revalidate: 3600, tags: [CACHE_TAGS.GAMES] }
+);
+
 export async function getActiveGames(): Promise<ActiveGameOption[]> {
   if (!isSupabaseConfigured()) {
     return fallbackGames();
   }
 
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
+  try {
+    return await cachedActiveGames();
+  } catch {
     return fallbackGames();
   }
-
-  const { data, error } = await supabase
-    .from('games')
-    .select('slug, name, short_name, publisher, accent_color')
-    .eq('is_active', true)
-    .order('sort_order', { ascending: true })
-    .order('name', { ascending: true });
-
-  if (error || !data || data.length === 0) {
-    return fallbackGames();
-  }
-
-  return data.map((row) => ({
-    slug: String(row.slug),
-    name: String(row.name),
-    short_name: String(row.short_name || row.name),
-    publisher: String(row.publisher || ''),
-    accent_color: typeof row.accent_color === 'string' ? row.accent_color : null,
-  }));
 }

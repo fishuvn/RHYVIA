@@ -1,6 +1,6 @@
 {
   "apiVersion": 1,
-  "canonicalDomain": "https://rhyvia.app",
+  "canonicalDomain": "https://rhyvia.fishu.io.vn",
   "configured": true,
   "minVersion": {
     "androidVersionCode": 1,
@@ -21,7 +21,7 @@
   "featureFlags": {
     "notificationsEnabled": true,
     "mobileModerationEnabled": true,
-    "videoReportsEnabled": true
+    "videoReportsEnabled": false
   },
   "updatedAt": "2026-12-01T00:00:00.000Z"
 }
