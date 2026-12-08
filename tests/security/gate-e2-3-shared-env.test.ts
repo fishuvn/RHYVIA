@@ -1597,10 +1597,16 @@ describe('Gate E2.3.5 — E2.3.4 Independent Review Remediation Regression Tests
     const deleteAuthUser = vi.fn();
     const deleteOutcome = await executeAccountDeletion(
       {
-        reserveAdminDeletion: vi.fn().mockResolvedValue({ allowed: true, reserved: false, status: null }),
-        markAdminDeletionInFlight: vi.fn().mockResolvedValue({ updated: true, status: 'deleting_auth' }),
-        releaseAdminDeletionReservation: vi.fn().mockResolvedValue(undefined),
-        finalizeAdminDeletionReservation: vi.fn().mockResolvedValue(undefined),
+        reserveAccountDeletion: vi.fn().mockResolvedValue({
+          allowed: true,
+          reserved: true,
+          executionToken: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          generation: 1,
+          status: 'reserved',
+        }),
+        markAccountDeletionInFlight: vi.fn().mockResolvedValue({ updated: true, status: 'deleting_auth', generation: 1 }),
+        releaseAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
+        finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
         listUserStoragePaths: vi.fn().mockResolvedValue([]),
         removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
         enqueueOwnedMediaDeletions: async () => {
@@ -2083,10 +2089,16 @@ describe('Gate E2.4.2 — M0-SEC-L2 & M0-SEC-L4 Remediation Regression Tests', (
     const deleteAuthUser = vi.fn().mockResolvedValue({ deleted: true, alreadyGone: false });
     const allDeletedOutcome = await executeAccountDeletion(
       {
-        reserveAdminDeletion: vi.fn().mockResolvedValue({ allowed: true, reserved: false, status: null }),
-        markAdminDeletionInFlight: vi.fn().mockResolvedValue({ updated: true, status: 'deleting_auth' }),
-        releaseAdminDeletionReservation: vi.fn().mockResolvedValue(undefined),
-        finalizeAdminDeletionReservation: vi.fn().mockResolvedValue(undefined),
+        reserveAccountDeletion: vi.fn().mockResolvedValue({
+          allowed: true,
+          reserved: true,
+          executionToken: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          generation: 1,
+          status: 'reserved',
+        }),
+        markAccountDeletionInFlight: vi.fn().mockResolvedValue({ updated: true, status: 'deleting_auth', generation: 1 }),
+        releaseAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
+        finalizeAccountDeletionReservation: vi.fn().mockResolvedValue(undefined),
         listUserStoragePaths: vi.fn().mockResolvedValue([]),
         removeStoragePaths: vi.fn().mockResolvedValue({ failedPaths: [] }),
         enqueueOwnedMediaDeletions: async () => {
