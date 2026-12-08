@@ -2,16 +2,26 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
+import { normalizePathname, useNavigationIntent } from '@/components/layout/NavigationIntentProvider';
+
+export { normalizePathname };
 
 export type RouteTransitionMode = 'forward' | 'backward' | 'up' | 'neutral' | 'reduced';
 
 export const POPSTATE_STALE_TIMEOUT_MS = 5000;
+export const TRANSITION_FALLBACK_TIMEOUT_MS = 450;
 
 export const ROUTE_ANIMATION_NAMES = new Set([
-  'rhyvia-route-in-forward',
-  'rhyvia-route-in-backward',
-  'rhyvia-route-in-up',
-  'rhyvia-route-in-neutral',
+  'rhyvia-route-in-forward-a',
+  'rhyvia-route-in-forward-b',
+  'rhyvia-route-in-backward-a',
+  'rhyvia-route-in-backward-b',
+  'rhyvia-route-in-up-a',
+  'rhyvia-route-in-up-b',
+  'rhyvia-route-in-neutral-a',
+  'rhyvia-route-in-neutral-b',
+  'rhyvia-route-in-reduced-a',
+  'rhyvia-route-in-reduced-b',
   'rhyvia-backdrop-in',
 ]);
 
@@ -26,24 +36,19 @@ const PRIMARY_NAV_INDEX: Readonly<Record<string, number>> = {
 };
 
 const ROUTE_TRANSITION_CLASSES = [
-  'rhyvia-route-enter-forward',
-  'rhyvia-route-enter-backward',
-  'rhyvia-route-enter-up',
-  'rhyvia-route-enter-neutral',
-  'rhyvia-route-enter-reduced',
+  'rhyvia-route-enter-forward-a',
+  'rhyvia-route-enter-forward-b',
+  'rhyvia-route-enter-backward-a',
+  'rhyvia-route-enter-backward-b',
+  'rhyvia-route-enter-up-a',
+  'rhyvia-route-enter-up-b',
+  'rhyvia-route-enter-neutral-a',
+  'rhyvia-route-enter-neutral-b',
+  'rhyvia-route-enter-reduced-a',
+  'rhyvia-route-enter-reduced-b',
 ] as const;
 
-const TRANSITION_FALLBACK_TIMEOUT_MS = 260;
-
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
-
-export function normalizePathname(raw: string | null | undefined): string {
-  if (!raw) return '/';
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === '/') return '/';
-  const normalized = trimmed.replace(/\/+$/, '');
-  return normalized.length > 0 ? normalized : '/';
-}
 
 export function resolveRouteTransitionMode(
   prevPathname: string,
@@ -77,12 +82,15 @@ function prefersReducedMotion(): boolean {
 export function RouteTransition({ children }: Readonly<{ children: React.ReactNode }>) {
   const pathname = usePathname();
   const normalizedPathname = normalizePathname(pathname);
+  const isMapRoute = normalizedPathname === '/map';
+  const { isPending } = useNavigationIntent();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const previousPathnameRef = useRef<string>(normalizedPathname);
   const pendingPopStateTargetRef = useRef<string | null>(null);
   const pendingPopStateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cycleRef = useRef<'a' | 'b'>('b');
 
   const clearActiveTransition = useCallback(() => {
     if (fallbackTimerRef.current !== null) {
@@ -151,6 +159,12 @@ export function RouteTransition({ children }: Readonly<{ children: React.ReactNo
 
     previousPathnameRef.current = normalizedPathname;
 
+    // Avoid parent transform/opacity compositing on the MapLibre WebGL route.
+    if (normalizedPathname === '/map') {
+      clearActiveTransition();
+      return;
+    }
+
     const mode = resolveRouteTransitionMode(prev, normalizedPathname, {
       isPopState,
       reducedMotion: prefersReducedMotion(),
@@ -164,10 +178,11 @@ export function RouteTransition({ children }: Readonly<{ children: React.ReactNo
       fallbackTimerRef.current = null;
     }
 
+    const nextCycle: 'a' | 'b' = cycleRef.current === 'a' ? 'b' : 'a';
+    cycleRef.current = nextCycle;
+
     el.classList.remove(...ROUTE_TRANSITION_CLASSES);
-    // Restart animation deterministically across rapid consecutive navigations.
-    void el.offsetWidth;
-    el.classList.add(`rhyvia-route-enter-${mode}`);
+    el.classList.add(`rhyvia-route-enter-${mode}-${nextCycle}`);
     el.setAttribute('data-route-transition', mode);
 
     fallbackTimerRef.current = setTimeout(() => {
@@ -184,7 +199,10 @@ export function RouteTransition({ children }: Readonly<{ children: React.ReactNo
   return (
     <div
       ref={containerRef}
+      className="rhyvia-route-shell"
       data-route-transition="idle"
+      data-map-route={isMapRoute ? 'true' : undefined}
+      data-nav-pending={isPending && !isMapRoute ? 'true' : undefined}
       onAnimationEnd={handleAnimationEnd}
     >
       {children}

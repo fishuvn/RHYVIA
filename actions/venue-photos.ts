@@ -2,6 +2,8 @@
 
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
+import { CACHE_TAGS, invalidatePublicTags, venueTag } from '@/lib/cache/public-cache';
+import { isValidVenueSlug } from '@/lib/data/venue-detail';
 import { getPublicEnv } from '@/lib/env';
 import {
   checkWritePermission,
@@ -16,6 +18,30 @@ import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/sup
 import { venuePhotoUploadSchema } from '@/lib/validation/schemas';
 
 const uuidSchema = z.string().uuid();
+
+async function resolveAuthoritativeVenueSlug(
+  supabase: NonNullable<Awaited<ReturnType<typeof createServerSupabaseClient>>>,
+  venueId: string | null | undefined,
+  fallbackSlug: string
+): Promise<string | null> {
+  const normalizedFallback = fallbackSlug.trim().toLowerCase();
+  if (venueId) {
+    try {
+      const { data } = await supabase
+        .from('venues')
+        .select('slug')
+        .eq('id', venueId)
+        .maybeSingle<{ slug: string }>();
+      const dbSlug = data?.slug?.trim().toLowerCase() ?? '';
+      if (dbSlug && isValidVenueSlug(dbSlug)) {
+        return dbSlug;
+      }
+    } catch {
+      // Fall back to validated caller slug if lookup fails
+    }
+  }
+  return isValidVenueSlug(normalizedFallback) ? normalizedFallback : null;
+}
 
 export async function addVenuePhotoAction(input: {
   venueId: string;
@@ -125,12 +151,25 @@ export async function addVenuePhotoAction(input: {
     return mapSupabaseActionError('addVenuePhotoAction', error, 'Could not save venue photo.');
   }
 
-  revalidatePath(`/venues/${input.venueSlug}`);
+  const authoritativeSlug = await resolveAuthoritativeVenueSlug(
+    supabase,
+    parsed.data.venueId,
+    input.venueSlug
+  );
+  const tags: string[] = [CACHE_TAGS.VENUES];
+  if (authoritativeSlug) {
+    tags.push(venueTag(authoritativeSlug));
+  }
+  invalidatePublicTags(tags);
+  if (authoritativeSlug) {
+    revalidatePath(`/venues/${authoritativeSlug}`);
+  }
   return ok({ id: data.id });
 }
 
 interface VenuePhotoDeleteTarget {
   id: string;
+  venue_id?: string | null;
   uploaded_by: string | null;
   media_url: string;
   media_id?: string | null;
@@ -161,7 +200,7 @@ export async function deleteVenuePhotoAction(
 
   const { data: target, error: fetchError } = await supabase
     .from('venue_photos')
-    .select('id, uploaded_by, media_url, media_id')
+    .select('id, venue_id, uploaded_by, media_url, media_id')
     .eq('id', photoId)
     .maybeSingle<VenuePhotoDeleteTarget>();
 
@@ -225,6 +264,18 @@ export async function deleteVenuePhotoAction(
     return mapSupabaseActionError('deleteVenuePhotoAction', deleteError, 'Could not delete photo.');
   }
 
-  revalidatePath(`/venues/${venueSlug}`);
+  const authoritativeSlug = await resolveAuthoritativeVenueSlug(
+    supabase,
+    target.venue_id,
+    venueSlug
+  );
+  const tags: string[] = [CACHE_TAGS.VENUES];
+  if (authoritativeSlug) {
+    tags.push(venueTag(authoritativeSlug));
+  }
+  invalidatePublicTags(tags);
+  if (authoritativeSlug) {
+    revalidatePath(`/venues/${authoritativeSlug}`);
+  }
   return ok({ deleted: true, deletionStatus });
 }

@@ -3,6 +3,7 @@
 import { headers } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
+import { CACHE_TAGS, invalidatePublicTags, venueTag } from '@/lib/cache/public-cache';
 import { createServerSupabaseClient, getCurrentUserWithProfile } from '@/lib/supabase/server';
 import {
   checkWritePermission,
@@ -12,7 +13,32 @@ import {
   type ActionResult,
 } from '@/lib/errors';
 import { extractTrustedClientIp, verifyTurnstileToken } from '@/lib/security/turnstile';
+import { isValidVenueSlug } from '@/lib/data/venue-detail';
 import { problemReportSchema } from '@/lib/validation/schemas';
+
+async function resolveAuthoritativeVenueSlug(
+  supabase: NonNullable<Awaited<ReturnType<typeof createServerSupabaseClient>>>,
+  venueId: string | null | undefined,
+  fallbackSlug: string
+): Promise<string | null> {
+  const normalizedFallback = fallbackSlug.trim().toLowerCase();
+  if (venueId) {
+    try {
+      const { data } = await supabase
+        .from('venues')
+        .select('slug')
+        .eq('id', venueId)
+        .maybeSingle<{ slug: string }>();
+      const dbSlug = data?.slug?.trim().toLowerCase() ?? '';
+      if (dbSlug && isValidVenueSlug(dbSlug)) {
+        return dbSlug;
+      }
+    } catch {
+      // Fall back to validated caller slug if lookup fails
+    }
+  }
+  return isValidVenueSlug(normalizedFallback) ? normalizedFallback : null;
+}
 
 async function resolveActionClientIp(): Promise<string | undefined> {
   try {
@@ -153,7 +179,19 @@ export async function submitProblemReportAction(input: {
     );
   }
 
-  revalidatePath(`/venues/${input.venueSlug}`);
+  const authoritativeSlug = await resolveAuthoritativeVenueSlug(
+    supabase,
+    parsed.data.venueId,
+    input.venueSlug
+  );
+  const tags: string[] = [CACHE_TAGS.VENUES, CACHE_TAGS.HOME];
+  if (authoritativeSlug) {
+    tags.unshift(venueTag(authoritativeSlug));
+  }
+  invalidatePublicTags(tags);
+  if (authoritativeSlug) {
+    revalidatePath(`/venues/${authoritativeSlug}`);
+  }
   revalidatePath('/map');
   revalidatePath('/');
   return ok({ id: data.id });
@@ -190,8 +228,8 @@ export async function resolveOwnProblemReportAction(
     .eq('id', reportId)
     .eq('reporter_id', guard.data.id)
     .eq('status', 'open')
-    .select('id')
-    .maybeSingle<{ id: string }>();
+    .select('id, venue_id')
+    .maybeSingle<{ id: string; venue_id?: string | null }>();
 
   if (error) {
     return mapSupabaseActionError(
@@ -208,7 +246,19 @@ export async function resolveOwnProblemReportAction(
     );
   }
 
-  revalidatePath(`/venues/${venueSlug}`);
+  const authoritativeSlug = await resolveAuthoritativeVenueSlug(
+    supabase,
+    data.venue_id ?? null,
+    venueSlug
+  );
+  const tags: string[] = [CACHE_TAGS.VENUES, CACHE_TAGS.HOME];
+  if (authoritativeSlug) {
+    tags.unshift(venueTag(authoritativeSlug));
+  }
+  invalidatePublicTags(tags);
+  if (authoritativeSlug) {
+    revalidatePath(`/venues/${authoritativeSlug}`);
+  }
   revalidatePath('/map');
   revalidatePath('/');
   return ok({ resolved: true });
@@ -241,6 +291,31 @@ export async function confirmCabinetWorkingAction(
     );
   }
 
-  revalidatePath(`/venues/${venueSlug}`);
+  let resolvedVenueId: string | null = null;
+  try {
+    const { data: cabinetRow } = await supabase
+      .from('venue_cabinets')
+      .select('venue_id')
+      .eq('id', cabinetId)
+      .maybeSingle<{ venue_id: string }>();
+    resolvedVenueId = cabinetRow?.venue_id ?? null;
+  } catch {
+    resolvedVenueId = null;
+  }
+
+  const authoritativeSlug = await resolveAuthoritativeVenueSlug(
+    supabase,
+    resolvedVenueId,
+    venueSlug
+  );
+  const tags: string[] = [CACHE_TAGS.VENUES];
+  if (authoritativeSlug) {
+    tags.unshift(venueTag(authoritativeSlug));
+  }
+  invalidatePublicTags(tags);
+  if (authoritativeSlug) {
+    revalidatePath(`/venues/${authoritativeSlug}`);
+  }
+  revalidatePath('/map');
   return ok({ lastConfirmedAt: String(data ?? new Date().toISOString()) });
 }

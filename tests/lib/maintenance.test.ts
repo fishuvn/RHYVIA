@@ -12,11 +12,18 @@ import {
   normalizeMaintenanceMessage,
   parseMaintenanceRow,
 } from '@/lib/maintenance/status';
-import { getMaintenanceState, readMaintenanceState, type AppConfigQueryClient } from '@/lib/maintenance/server';
+import {
+  getCachedMaintenanceState,
+  getMaintenanceState,
+  readMaintenanceState,
+  resetMaintenanceStateCacheForTests,
+  type AppConfigQueryClient,
+} from '@/lib/maintenance/server';
 import { PRIVATE_NO_STORE_CACHE_CONTROL } from '@/lib/security/cache';
 
 const mockCreateServerClient = vi.fn();
 const mockGetServerSupabaseClient = vi.fn();
+const mockCreatePublicSupabaseClient = vi.fn();
 
 vi.mock('@supabase/ssr', () => ({
   createServerClient: (...args: unknown[]) => mockCreateServerClient(...args),
@@ -24,6 +31,10 @@ vi.mock('@supabase/ssr', () => ({
 
 vi.mock('@/lib/supabase/server', () => ({
   createServerSupabaseClient: (...args: unknown[]) => mockGetServerSupabaseClient(...args),
+}));
+
+vi.mock('@/lib/supabase/public', () => ({
+  createPublicSupabaseClient: (...args: unknown[]) => mockCreatePublicSupabaseClient(...args),
 }));
 
 vi.mock('@/lib/security/turnstile', () => ({
@@ -34,7 +45,11 @@ vi.mock('next/headers', () => ({
   headers: async () => new Headers(),
 }));
 
-import { updateSessionAndGuard } from '@/lib/supabase/middleware';
+import {
+  SESSION_REFRESH_BUFFER_SECONDS,
+  shouldRefreshSupabaseSessionCookie,
+  updateSessionAndGuard,
+} from '@/lib/supabase/middleware';
 import { requestPasswordResetAction, signUpWithEmailAction } from '@/actions/auth';
 
 function makeAppConfigClient(
@@ -306,18 +321,21 @@ describe('lib/maintenance/server & auth write guards', () => {
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
     await expect(getMaintenanceState()).resolves.toEqual({ active: false, message: null });
-    expect(mockGetServerSupabaseClient).not.toHaveBeenCalled();
+    expect(mockCreatePublicSupabaseClient).not.toHaveBeenCalled();
 
     process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'anon-key';
-    mockGetServerSupabaseClient.mockRejectedValueOnce(new Error('cookies unavailable'));
+    mockCreatePublicSupabaseClient.mockImplementationOnce(() => {
+      throw new Error('public client unavailable');
+    });
     await expect(getMaintenanceState()).resolves.toEqual({ active: false, message: null });
   });
 
-  it('blocks signUpWithEmailAction and requestPasswordResetAction during active maintenance', async () => {
+  it('blocks signUpWithEmailAction and requestPasswordResetAction during active maintenance via cookie-less public client', async () => {
     const signUpSpy = vi.fn();
     const resetSpy = vi.fn();
-    mockGetServerSupabaseClient.mockResolvedValue({
+    const serverFromSpy = vi.fn();
+    mockCreatePublicSupabaseClient.mockReturnValue({
       from: () => ({
         select: () => ({
           eq: () => ({
@@ -328,6 +346,9 @@ describe('lib/maintenance/server & auth write guards', () => {
           }),
         }),
       }),
+    });
+    mockGetServerSupabaseClient.mockResolvedValue({
+      from: serverFromSpy,
       auth: {
         signUp: signUpSpy,
         resetPasswordForEmail: resetSpy,
@@ -345,6 +366,7 @@ describe('lib/maintenance/server & auth write guards', () => {
       message: 'Account writes paused.',
     });
     expect(signUpSpy).not.toHaveBeenCalled();
+    expect(serverFromSpy).not.toHaveBeenCalled();
 
     const resetForm = new FormData();
     resetForm.set('email', 'player@example.com');
@@ -355,6 +377,55 @@ describe('lib/maintenance/server & auth write guards', () => {
       message: 'Account writes paused.',
     });
     expect(resetSpy).not.toHaveBeenCalled();
+    expect(serverFromSpy).not.toHaveBeenCalled();
+  });
+
+  it('coalesces concurrent getCachedMaintenanceState reads after cache expiry to prevent stampedes', async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'anon-key';
+    resetMaintenanceStateCacheForTests({ enableCache: true });
+
+    let resolveQuery!: (val: {
+      data: { maintenance_active: boolean; maintenance_message: string | null };
+      error: null;
+    }) => void;
+    const maybeSingleSpy = vi.fn(
+      () =>
+        new Promise<{
+          data: { maintenance_active: boolean; maintenance_message: string | null };
+          error: null;
+        }>((resolve) => {
+          resolveQuery = resolve;
+        })
+    );
+    mockCreatePublicSupabaseClient.mockReturnValue({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: maybeSingleSpy,
+          }),
+        }),
+      }),
+    });
+
+    const now = () => 2_000_000;
+    const p1 = getCachedMaintenanceState({ now });
+    const p2 = getCachedMaintenanceState({ now });
+    const p3 = getCachedMaintenanceState({ now });
+
+    expect(maybeSingleSpy).toHaveBeenCalledTimes(1);
+    resolveQuery({
+      data: { maintenance_active: true, maintenance_message: 'Coalesced window' },
+      error: null,
+    });
+
+    const results = await Promise.all([p1, p2, p3]);
+    expect(results).toEqual([
+      { active: true, message: 'Coalesced window' },
+      { active: true, message: 'Coalesced window' },
+      { active: true, message: 'Coalesced window' },
+    ]);
+    resetMaintenanceStateCacheForTests();
   });
 });
 
@@ -383,6 +454,24 @@ describe('updateSessionAndGuard maintenance enforcement', () => {
     throwAppConfig?: Error;
     refreshCookies?: Array<{ name: string; value: string }>;
   }) {
+    mockCreatePublicSupabaseClient.mockReturnValue({
+      from: (table: string) => {
+        if (table === 'app_config') {
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: async () => {
+                  if (opts.throwAppConfig) throw opts.throwAppConfig;
+                  return { data: opts.appConfig ?? null, error: opts.appConfigError ?? null };
+                },
+              }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected public table ${table}`);
+      },
+    });
+
     mockCreateServerClient.mockImplementation(
       (
         _url: string,
@@ -453,7 +542,11 @@ describe('updateSessionAndGuard maintenance enforcement', () => {
       refreshCookies: [{ name: 'sb-test-auth-token', value: 'refreshed-jwt' }],
     });
 
-    const pageRes = await updateSessionAndGuard(new NextRequest('https://rhyvia.app/map'));
+    const pageRes = await updateSessionAndGuard(
+      new NextRequest('https://rhyvia.app/map', {
+        headers: { cookie: 'sb-test-auth-token=existing-jwt' },
+      })
+    );
     expect(pageRes.status).toBe(503);
     expect(pageRes.cookies.get('sb-test-auth-token')?.value).toBe('refreshed-jwt');
     expect(pageRes.headers.get('x-middleware-request-cookie')).toContain(
@@ -464,7 +557,10 @@ describe('updateSessionAndGuard maintenance enforcement', () => {
     const apiRes = await updateSessionAndGuard(
       new NextRequest('https://rhyvia.app/forum', {
         method: 'POST',
-        headers: { 'next-action': 'action-id-123' },
+        headers: {
+          'next-action': 'action-id-123',
+          cookie: 'sb-test-auth-token=existing-jwt',
+        },
       })
     );
     expect(apiRes.status).toBe(503);
@@ -568,7 +664,9 @@ describe('updateSessionAndGuard maintenance enforcement', () => {
       appConfig: { maintenance_active: true, maintenance_message: 'Maintenance active.' },
     });
     const profileAuth = await updateSessionAndGuard(
-      new NextRequest('https://rhyvia.app/profile?tab=security')
+      new NextRequest('https://rhyvia.app/profile?tab=security', {
+        headers: { cookie: 'sb-test-auth-token=user-jwt' },
+      })
     );
     expect(profileAuth.status).toBe(200);
     expect(profileAuth.headers.get('x-middleware-rewrite')).toBeNull();
@@ -582,14 +680,20 @@ describe('updateSessionAndGuard maintenance enforcement', () => {
       appConfig: { maintenance_active: true, maintenance_message: 'Maintenance active.' },
     });
 
-    const adminRes = await updateSessionAndGuard(new NextRequest('https://rhyvia.app/mod'));
+    const adminRes = await updateSessionAndGuard(
+      new NextRequest('https://rhyvia.app/mod', {
+        headers: { cookie: 'sb-test-auth-token=admin-jwt' },
+      })
+    );
     expect(adminRes.status).toBe(200);
     expect(adminRes.headers.get('x-middleware-rewrite')).toBeNull();
     expect(adminRes.headers.get('Cache-Control')).toBe(PRIVATE_NO_STORE_CACHE_CONTROL);
 
     // Active admin previewing /maintenance suppresses duplicate banner without 503 rewrite.
     const adminPreviewRes = await updateSessionAndGuard(
-      new NextRequest('https://rhyvia.app/maintenance')
+      new NextRequest('https://rhyvia.app/maintenance', {
+        headers: { cookie: 'sb-test-auth-token=admin-jwt' },
+      })
     );
     expect(adminPreviewRes.status).toBe(200);
     expect(adminPreviewRes.headers.get(`x-middleware-request-${MAINTENANCE_PAGE_HEADER}`)).toBe('1');
@@ -600,7 +704,11 @@ describe('updateSessionAndGuard maintenance enforcement', () => {
       appConfig: { maintenance_active: true, maintenance_message: 'Maintenance active.' },
     });
 
-    const bannedAdminRes = await updateSessionAndGuard(new NextRequest('https://rhyvia.app/map'));
+    const bannedAdminRes = await updateSessionAndGuard(
+      new NextRequest('https://rhyvia.app/map', {
+        headers: { cookie: 'sb-test-auth-token=banned-admin-jwt' },
+      })
+    );
     expect(bannedAdminRes.status).toBe(503);
     expect(bannedAdminRes.headers.get('x-middleware-rewrite')).toBe('https://rhyvia.app/maintenance');
     expect(bannedAdminRes.headers.get('Cache-Control')).toBe(PRIVATE_NO_STORE_CACHE_CONTROL);
@@ -619,5 +727,270 @@ describe('updateSessionAndGuard maintenance enforcement', () => {
       expect(res.headers.get('x-middleware-rewrite')).toBeNull();
       expect(res.headers.get('Cache-Control')).toBeNull();
     }
+  });
+
+  it('preserves prior response cookies when Supabase SSR calls setAll multiple times', async () => {
+    mockCreatePublicSupabaseClient.mockReturnValue({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: { maintenance_active: false, maintenance_message: null },
+              error: null,
+            }),
+          }),
+        }),
+      }),
+    });
+
+    mockCreateServerClient.mockImplementation(
+      (
+        _url: string,
+        _key: string,
+        config: {
+          cookies: {
+            setAll: (items: Array<{ name: string; value: string }>) => void;
+          };
+        }
+      ) => ({
+        auth: {
+          getUser: async () => {
+            config.cookies.setAll([{ name: 'sb-test-auth-token.0', value: 'chunk-0' }]);
+            config.cookies.setAll([{ name: 'sb-test-auth-token.1', value: 'chunk-1' }]);
+            return { data: { user: { id: 'user-1' } } };
+          },
+        },
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({
+                data: { role: 'user', is_banned: false },
+                error: null,
+              }),
+            }),
+          }),
+        }),
+      })
+    );
+
+    const res = await updateSessionAndGuard(
+      new NextRequest('https://rhyvia.app/map', {
+        headers: { cookie: 'sb-test-auth-token=old' },
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(res.cookies.get('sb-test-auth-token.0')?.value).toBe('chunk-0');
+    expect(res.cookies.get('sb-test-auth-token.1')?.value).toBe('chunk-1');
+  });
+
+  it('skips redundant middleware auth.getUser() on public routes with fresh session cookies while keeping protected routes, expiring cookies, and private cache headers strict', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const makeJwt = (payload: Record<string, unknown>, header: Record<string, unknown> = { alg: 'HS256', typ: 'JWT' }) => {
+      const h = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
+      const p = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+      return `${h}.${p}.mock-sig`;
+    };
+    const encodeCookie = (payload: Record<string, unknown>) =>
+      `base64-${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+
+    const freshExp = nowSec + SESSION_REFRESH_BUFFER_SECONDS + 1800;
+    const expiringExp = nowSec + SESSION_REFRESH_BUFFER_SECONDS - 10;
+
+    const freshValue = encodeCookie({
+      access_token: makeJwt({ sub: 'user-1', exp: freshExp }),
+      expires_at: freshExp,
+    });
+    const expiringValue = encodeCookie({
+      access_token: makeJwt({ sub: 'user-1', exp: freshExp }),
+      expires_at: expiringExp,
+    });
+    const jwtShorterThanExpiresAt = encodeCookie({
+      access_token: makeJwt({ sub: 'user-1', exp: expiringExp }),
+      expires_at: freshExp,
+    });
+    const jwtOnlyNoExpiresAt = encodeCookie({
+      access_token: makeJwt({ sub: 'user-1', exp: freshExp }),
+    });
+    const missingAccessToken = encodeCookie({
+      expires_at: freshExp,
+    });
+    const nonJwtAccessToken = encodeCookie({
+      access_token: 'opaque-non-jwt-token',
+      expires_at: freshExp,
+    });
+    const emptySignatureJwt = encodeCookie({
+      access_token: `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({ exp: freshExp })).toString('base64url')}.`,
+      expires_at: freshExp,
+    });
+    const whitespaceSignatureJwt = encodeCookie({
+      access_token: `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({ exp: freshExp })).toString('base64url')}.   `,
+      expires_at: freshExp,
+    });
+    const nonBase64UrlSigJwt = encodeCookie({
+      access_token: `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({ exp: freshExp })).toString('base64url')}.!@#invalid`,
+      expires_at: freshExp,
+    });
+    const nonNumericExpiresAt = encodeCookie({
+      access_token: makeJwt({ sub: 'user-1', exp: freshExp }),
+      expires_at: 'not-a-number',
+    });
+    const nonObjectPayloadJwt = encodeCookie({
+      access_token: `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from('[]').toString('base64url')}.sig`,
+      expires_at: freshExp,
+    });
+    const malformedPayloadJwt = encodeCookie({
+      access_token: `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.not-json-payload.sig`,
+      expires_at: freshExp,
+    });
+    const arrayHeaderJwt = encodeCookie({
+      access_token: `${Buffer.from('[]').toString('base64url')}.${Buffer.from(JSON.stringify({ exp: freshExp })).toString('base64url')}.sig`,
+      expires_at: freshExp,
+    });
+    const missingJwtExp = encodeCookie({
+      access_token: makeJwt({ sub: 'user-1' }),
+      expires_at: freshExp,
+    });
+
+    // Unit checks on fail-closed JWT cookie refresh hint + min(expires_at, jwt.exp)
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: freshValue }], nowSec)).toBe(false);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: jwtOnlyNoExpiresAt }], nowSec)).toBe(false);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token-code-verifier', value: 'verifier' }], nowSec)).toBe(false);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: expiringValue }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: jwtShorterThanExpiresAt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: missingAccessToken }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: nonJwtAccessToken }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: emptySignatureJwt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: whitespaceSignatureJwt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: nonBase64UrlSigJwt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: nonNumericExpiresAt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: nonObjectPayloadJwt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: malformedPayloadJwt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: arrayHeaderJwt }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: missingJwtExp }], nowSec)).toBe(true);
+    expect(shouldRefreshSupabaseSessionCookie([{ name: 'sb-rhyvia-auth-token', value: 'malformed-jwt' }], nowSec)).toBe(true);
+    // Duplicate cookie names, duplicate chunk index, chunk gap, mixed single+chunked, & leading-zero chunk names fail closed to true
+    expect(
+      shouldRefreshSupabaseSessionCookie(
+        [
+          { name: 'sb-rhyvia-auth-token', value: freshValue },
+          { name: 'sb-rhyvia-auth-token', value: freshValue },
+        ],
+        nowSec
+      )
+    ).toBe(true);
+    expect(
+      shouldRefreshSupabaseSessionCookie(
+        [
+          { name: 'sb-rhyvia-auth-token.0', value: freshValue.slice(0, 12) },
+          { name: 'sb-rhyvia-auth-token.0', value: freshValue.slice(12) },
+        ],
+        nowSec
+      )
+    ).toBe(true);
+    expect(
+      shouldRefreshSupabaseSessionCookie(
+        [
+          { name: 'sb-rhyvia-auth-token.0', value: freshValue.slice(0, 12) },
+          { name: 'sb-rhyvia-auth-token.2', value: freshValue.slice(12) },
+        ],
+        nowSec
+      )
+    ).toBe(true);
+    expect(
+      shouldRefreshSupabaseSessionCookie(
+        [
+          { name: 'sb-rhyvia-auth-token', value: freshValue },
+          { name: 'sb-rhyvia-auth-token.0', value: freshValue },
+        ],
+        nowSec
+      )
+    ).toBe(true);
+    expect(
+      shouldRefreshSupabaseSessionCookie(
+        [{ name: 'sb-rhyvia-auth-token.00', value: freshValue }],
+        nowSec
+      )
+    ).toBe(true);
+    expect(
+      shouldRefreshSupabaseSessionCookie(
+        [
+          { name: 'sb-rhyvia-auth-token.0', value: freshValue.slice(0, 12) },
+          { name: 'sb-rhyvia-auth-token.1', value: freshValue.slice(12) },
+        ],
+        nowSec
+      )
+    ).toBe(false);
+    // Missing chunk .0 -> fail closed to true
+    expect(
+      shouldRefreshSupabaseSessionCookie(
+        [{ name: 'sb-rhyvia-auth-token.1', value: freshValue }],
+        nowSec
+      )
+    ).toBe(true);
+
+    const getUserSpy = vi.fn(async () => ({ data: { user: { id: 'user-1' } } }));
+    const profileQuerySpy = vi.fn(async () => ({
+      data: { role: 'user', is_banned: false },
+      error: null,
+    }));
+
+    mockCreatePublicSupabaseClient.mockReturnValue({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: { maintenance_active: false, maintenance_message: null },
+              error: null,
+            }),
+          }),
+        }),
+      }),
+    });
+    mockCreateServerClient.mockImplementation(() => ({
+      auth: { getUser: getUserSpy },
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: profileQuerySpy,
+          }),
+        }),
+      }),
+    }));
+
+    // 1. Fresh cookie on public /songs & cookie-less /api/v1/meta -> skips middleware auth.getUser(),
+    //    but STILL enforces private, no-store + Vary: Cookie.
+    for (const url of ['https://rhyvia.app/songs', 'https://rhyvia.app/api/v1/meta']) {
+      const res = await updateSessionAndGuard(
+        new NextRequest(url, {
+          headers: { cookie: `sb-rhyvia-auth-token=${freshValue}` },
+        })
+      );
+      expect(res.status, url).toBe(200);
+      expect(res.headers.get('Cache-Control'), url).toBe(PRIVATE_NO_STORE_CACHE_CONTROL);
+      expect(res.headers.get('Vary'), url).toContain('Cookie');
+    }
+    expect(getUserSpy).not.toHaveBeenCalled();
+    expect(profileQuerySpy).not.toHaveBeenCalled();
+
+    // 2. Near-expiry cookie on /songs -> runs auth.getUser() to refresh cookies without extra profiles query.
+    const refreshRes = await updateSessionAndGuard(
+      new NextRequest('https://rhyvia.app/songs', {
+        headers: { cookie: `sb-rhyvia-auth-token=${expiringValue}` },
+      })
+    );
+    expect(refreshRes.status).toBe(200);
+    expect(getUserSpy).toHaveBeenCalledTimes(1);
+    expect(profileQuerySpy).not.toHaveBeenCalled();
+
+    // 3. Protected /mod with fresh cookie -> ALWAYS runs auth.getUser() + profiles and redirects non-mod.
+    const modRes = await updateSessionAndGuard(
+      new NextRequest('https://rhyvia.app/mod', {
+        headers: { cookie: `sb-rhyvia-auth-token=${freshValue}` },
+      })
+    );
+    expect(modRes.status).toBe(307);
+    expect(modRes.headers.get('location')).toBe('https://rhyvia.app/map');
+    expect(getUserSpy).toHaveBeenCalledTimes(2);
+    expect(profileQuerySpy).toHaveBeenCalledTimes(1);
   });
 });

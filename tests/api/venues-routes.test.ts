@@ -1,14 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockIsSupabaseConfigured = vi.fn<() => boolean>();
-const mockCreateServerSupabaseClient = vi.fn();
+const mockCreatePublicSupabaseClient = vi.fn();
 
 vi.mock('@/lib/env', () => ({
   isSupabaseConfigured: () => mockIsSupabaseConfigured(),
 }));
 
-vi.mock('@/lib/supabase/server', () => ({
-  createServerSupabaseClient: () => mockCreateServerSupabaseClient(),
+vi.mock('@/lib/supabase/public', () => ({
+  createPublicSupabaseClient: () => mockCreatePublicSupabaseClient(),
 }));
 
 import { GET as getBounds } from '@/app/api/venues/bounds/route';
@@ -70,7 +70,7 @@ describe('Public venue HTTP API routes', () => {
         ],
         error: null,
       });
-      mockCreateServerSupabaseClient.mockResolvedValue({ rpc: rpcMock });
+      mockCreatePublicSupabaseClient.mockReturnValue({ rpc: rpcMock });
 
       const res = await getBounds(
         makeRequest(
@@ -139,12 +139,51 @@ describe('Public venue HTTP API routes', () => {
       const otherIp = await getBounds(makeRequest(url, '198.51.100.43'));
       expect(otherIp.status).toBe(200);
     });
+
+    it('rejects >2 decimal precision (35.120000001) and trailing-zero variance (35.120) from public caching and isolates authenticated errors', async () => {
+      mockCreatePublicSupabaseClient.mockReturnValue({
+        rpc: vi.fn().mockResolvedValue({ data: [], error: null }),
+      });
+
+      const highPrecRes = await getBounds(
+        makeRequest(
+          'https://rhyvia.app/api/venues/bounds?minLat=35.120000001&minLng=139.65&maxLat=35.89&maxLng=140.10',
+          '198.51.100.70'
+        )
+      );
+      expect(highPrecRes.status).toBe(200);
+      expect(highPrecRes.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+
+      const trailingZeroRes = await getBounds(
+        makeRequest(
+          'https://rhyvia.app/api/venues/bounds?minLat=35.120&minLng=139.65&maxLat=35.89&maxLng=140.10',
+          '198.51.100.71'
+        )
+      );
+      expect(trailingZeroRes.status).toBe(200);
+      expect(trailingZeroRes.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+
+      const authedErrRes = await getBounds(
+        new Request(
+          'https://rhyvia.app/api/venues/bounds?minLat=35&minLng=139&maxLat=36&maxLng=140&status=invalid',
+          {
+            headers: {
+              'cf-connecting-ip': '198.51.100.72',
+              cookie: 'sb-rhyvia-auth-token=jwt',
+            },
+          }
+        )
+      );
+      expect(authedErrRes.status).toBe(400);
+      expect(authedErrRes.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+      expect(authedErrRes.headers.get('Vary')).toContain('Cookie');
+    });
   });
 
   describe('GET /api/venues/nearby', () => {
     it('passes p_status: null when omitted (matching bounds default) and enforces private no-store cache headers to protect user GPS coordinates', async () => {
       const rpcMock = vi.fn().mockResolvedValue({ data: [], error: null });
-      mockCreateServerSupabaseClient.mockResolvedValue({ rpc: rpcMock });
+      mockCreatePublicSupabaseClient.mockReturnValue({ rpc: rpcMock });
 
       const res = await getNearby(
         makeRequest(
@@ -183,7 +222,7 @@ describe('Public venue HTTP API routes', () => {
 
     it('forwards explicit, mixed (all), and empty status filters identically across nearby and bounds and rejects invalid status with 400', async () => {
       const rpcMock = vi.fn().mockResolvedValue({ data: [], error: null });
-      mockCreateServerSupabaseClient.mockResolvedValue({ rpc: rpcMock });
+      mockCreatePublicSupabaseClient.mockReturnValue({ rpc: rpcMock });
 
       const cases: Array<[string, string | null]> = [
         ['', null],
@@ -236,7 +275,7 @@ describe('Public venue HTTP API routes', () => {
         data: null,
         error: { message: 'secret internal postgres relation error' },
       });
-      mockCreateServerSupabaseClient.mockResolvedValue({ rpc: rpcMock });
+      mockCreatePublicSupabaseClient.mockReturnValue({ rpc: rpcMock });
       const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
       const res = await getNearby(
@@ -329,7 +368,7 @@ describe('Public venue HTTP API routes', () => {
     }
 
     it('returns public cabinet breakdown without reporter or uploader PII', async () => {
-      mockCreateServerSupabaseClient.mockResolvedValue(
+      mockCreatePublicSupabaseClient.mockReturnValue(
         buildDetailSupabaseMock({
           venue: {
             id: '00000000-0000-4000-8000-000000000002',
@@ -463,11 +502,11 @@ describe('Public venue HTTP API routes', () => {
         );
         expect(res.status, `Expected 400 for "${badSlug}"`).toBe(400);
       }
-      expect(mockCreateServerSupabaseClient).not.toHaveBeenCalled();
+      expect(mockCreatePublicSupabaseClient).not.toHaveBeenCalled();
     });
 
     it('returns 404 when slug does not exist and 503 when Supabase is unconfigured', async () => {
-      mockCreateServerSupabaseClient.mockResolvedValue(buildDetailSupabaseMock({ venue: null }));
+      mockCreatePublicSupabaseClient.mockReturnValue(buildDetailSupabaseMock({ venue: null }));
       const notFound = await getVenueBySlug(
         makeRequest('https://rhyvia.app/api/venues/non-existent'),
         { params: Promise.resolve({ slug: 'non-existent' }) }
@@ -480,6 +519,20 @@ describe('Public venue HTTP API routes', () => {
         { params: Promise.resolve({ slug: 'gigo-shibuya' }) }
       );
       expect(unconfigured.status).toBe(503);
+
+      // Authenticated error response -> private no-store + Vary: Cookie
+      const authedNotFound = await getVenueBySlug(
+        new Request('https://rhyvia.app/api/venues/bad_slug', {
+          headers: {
+            'cf-connecting-ip': '198.51.100.73',
+            cookie: 'sb-rhyvia-auth-token=jwt',
+          },
+        }),
+        { params: Promise.resolve({ slug: 'bad_slug' }) }
+      );
+      expect(authedNotFound.status).toBe(400);
+      expect(authedNotFound.headers.get('Cache-Control')).toBe('private, no-store, max-age=0');
+      expect(authedNotFound.headers.get('Vary')).toContain('Cookie');
     });
   });
 });

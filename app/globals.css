@@ -5,6 +5,7 @@
   color-scheme: light;
   --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-nav: cubic-bezier(0.22, 1, 0.36, 1);
   --bg-ground: #f6f4ef;
   --bg-surface: #ffffff;
   --bg-subtle: #ede9e0;
@@ -367,10 +368,10 @@ h4 {
   }
 }
 
-@keyframes rhyvia-route-in-forward {
+@keyframes rhyvia-route-in-forward-a {
   from {
     opacity: 0;
-    transform: translate3d(8px, 0, 0);
+    transform: translate3d(6px, 0, 0);
   }
   to {
     opacity: 1;
@@ -378,10 +379,10 @@ h4 {
   }
 }
 
-@keyframes rhyvia-route-in-backward {
+@keyframes rhyvia-route-in-forward-b {
   from {
     opacity: 0;
-    transform: translate3d(-8px, 0, 0);
+    transform: translate3d(6px, 0, 0);
   }
   to {
     opacity: 1;
@@ -389,10 +390,10 @@ h4 {
   }
 }
 
-@keyframes rhyvia-route-in-up {
+@keyframes rhyvia-route-in-backward-a {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
+    transform: translate3d(-6px, 0, 0);
   }
   to {
     opacity: 1;
@@ -400,12 +401,87 @@ h4 {
   }
 }
 
-@keyframes rhyvia-route-in-neutral {
+@keyframes rhyvia-route-in-backward-b {
+  from {
+    opacity: 0;
+    transform: translate3d(-6px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rhyvia-route-in-up-a {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rhyvia-route-in-up-b {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rhyvia-route-in-neutral-a {
   from {
     opacity: 0;
   }
   to {
     opacity: 1;
+  }
+}
+
+@keyframes rhyvia-route-in-neutral-b {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes rhyvia-route-in-reduced-a {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes rhyvia-route-in-reduced-b {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes rhyvia-nav-progress-run {
+  0% {
+    opacity: 0.7;
+    transform: scaleX(0.08);
+  }
+  40% {
+    opacity: 1;
+    transform: scaleX(0.62);
+  }
+  100% {
+    opacity: 0.9;
+    transform: scaleX(0.92);
   }
 }
 
@@ -445,24 +521,56 @@ h4 {
   animation-delay: 150ms;
 }
 
-.rhyvia-route-enter-forward {
-  animation: rhyvia-route-in-forward 190ms var(--ease-out-quart) backwards;
+.rhyvia-route-shell:not([data-map-route="true"]) {
+  transition: opacity 160ms var(--ease-nav);
 }
 
-.rhyvia-route-enter-backward {
-  animation: rhyvia-route-in-backward 190ms var(--ease-out-quart) backwards;
+.rhyvia-route-shell[data-nav-pending="true"]:not([data-map-route="true"]) {
+  opacity: 0.9;
 }
 
-.rhyvia-route-enter-up {
-  animation: rhyvia-route-in-up 190ms var(--ease-out-quart) backwards;
+.rhyvia-nav-progress {
+  animation: rhyvia-nav-progress-run 2.4s var(--ease-nav) forwards;
 }
 
-.rhyvia-route-enter-neutral {
-  animation: rhyvia-route-in-neutral 170ms var(--ease-out-quart) backwards;
+.rhyvia-route-enter-forward-a {
+  animation: rhyvia-route-in-forward-a 380ms var(--ease-nav) backwards;
 }
 
-.rhyvia-route-enter-reduced {
-  animation: rhyvia-backdrop-in 120ms ease backwards;
+.rhyvia-route-enter-forward-b {
+  animation: rhyvia-route-in-forward-b 380ms var(--ease-nav) backwards;
+}
+
+.rhyvia-route-enter-backward-a {
+  animation: rhyvia-route-in-backward-a 380ms var(--ease-nav) backwards;
+}
+
+.rhyvia-route-enter-backward-b {
+  animation: rhyvia-route-in-backward-b 380ms var(--ease-nav) backwards;
+}
+
+.rhyvia-route-enter-up-a {
+  animation: rhyvia-route-in-up-a 380ms var(--ease-nav) backwards;
+}
+
+.rhyvia-route-enter-up-b {
+  animation: rhyvia-route-in-up-b 380ms var(--ease-nav) backwards;
+}
+
+.rhyvia-route-enter-neutral-a {
+  animation: rhyvia-route-in-neutral-a 350ms var(--ease-nav) backwards;
+}
+
+.rhyvia-route-enter-neutral-b {
+  animation: rhyvia-route-in-neutral-b 350ms var(--ease-nav) backwards;
+}
+
+.rhyvia-route-enter-reduced-a {
+  animation: rhyvia-route-in-reduced-a 140ms ease backwards;
+}
+
+.rhyvia-route-enter-reduced-b {
+  animation: rhyvia-route-in-reduced-b 140ms ease backwards;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -487,11 +595,24 @@ h4 {
     animation: rhyvia-backdrop-in 140ms ease both;
     animation-delay: 0ms;
   }
-  .rhyvia-route-enter-forward,
-  .rhyvia-route-enter-backward,
-  .rhyvia-route-enter-up,
-  .rhyvia-route-enter-neutral {
-    animation: rhyvia-backdrop-in 120ms ease backwards;
+  .rhyvia-nav-progress {
+    animation: none;
+    opacity: 0.85;
+    transform: scaleX(1);
+  }
+  .rhyvia-route-enter-forward-a,
+  .rhyvia-route-enter-backward-a,
+  .rhyvia-route-enter-up-a,
+  .rhyvia-route-enter-neutral-a,
+  .rhyvia-route-enter-reduced-a {
+    animation: rhyvia-route-in-reduced-a 140ms ease backwards;
+  }
+  .rhyvia-route-enter-forward-b,
+  .rhyvia-route-enter-backward-b,
+  .rhyvia-route-enter-up-b,
+  .rhyvia-route-enter-neutral-b,
+  .rhyvia-route-enter-reduced-b {
+    animation: rhyvia-route-in-reduced-b 140ms ease backwards;
   }
   *,
   *::before,

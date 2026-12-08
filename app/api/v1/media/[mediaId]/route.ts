@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { CACHE_TAGS, invalidatePublicTagsInRouteHandler } from '@/lib/cache/public-cache';
 import {
   createConfiguredMediaService,
   resolveMediaApiActor,
@@ -48,6 +49,8 @@ export async function DELETE(
         headers: ERROR_HEADERS,
       });
     }
+
+    invalidatePublicTagsInRouteHandler([CACHE_TAGS.VENUES]);
 
     return NextResponse.json(result.data, {
       status: result.httpStatus,

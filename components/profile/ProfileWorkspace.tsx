@@ -245,8 +245,12 @@ export function ProfileWorkspace({
         type: 'ok',
         text: 'Your account has been permanently deleted. Signing you out...',
       });
-      router.push('/account/delete?deleted=1');
-      router.refresh();
+      if (typeof window !== 'undefined' && process.env.NODE_ENV !== 'test') {
+        window.location.replace('/account/delete?deleted=1');
+      } else {
+        router.push('/account/delete?deleted=1');
+        router.refresh();
+      }
     } finally {
       if (!deletedSuccessfully) {
         deleteInFlightRef.current = false;

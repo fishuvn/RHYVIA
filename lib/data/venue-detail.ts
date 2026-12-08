@@ -1,4 +1,7 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { CACHE_TAGS, cachedPublic, venueTag } from '@/lib/cache/public-cache';
 import { isSupabaseConfigured } from '@/lib/env';
+import { createPublicSupabaseClient } from '@/lib/supabase/public';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { deriveInventoryStatus } from '@/lib/venues/cluster-engine';
 import type {
@@ -93,26 +96,49 @@ export interface VenueDetailBundle {
 }
 
 async function fetchPublicUsernameMap(
-  supabase: NonNullable<Awaited<ReturnType<typeof createServerSupabaseClient>>>,
+  supabase: SupabaseClient,
   ids: Array<string | null | undefined>
 ): Promise<Map<string, string>> {
   const uniqueIds = Array.from(new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))).slice(0, 100);
   const map = new Map<string, string>();
   if (uniqueIds.length === 0) return map;
 
-  const { data } = await supabase.rpc('get_public_profiles', { p_user_ids: uniqueIds });
+  const { data, error } = await supabase.rpc('get_public_profiles', { p_user_ids: uniqueIds });
+  if (error) {
+    throw new PublicVenueQueryError(error.message ?? 'Failed to load public profiles.');
+  }
   for (const row of (data ?? []) as Array<{ id: string; username: string }>) {
     map.set(row.id, row.username);
   }
   return map;
 }
 
-export async function getVenueDetailBySlug(
-  slug: string,
-  viewerUserId: string | null = null
-): Promise<VenueDetailBundle | null> {
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) return null;
+class PublicVenueQueryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PublicVenueQueryError';
+  }
+}
+
+class PublicVenueNotFoundError extends Error {
+  constructor() {
+    super('VENUE_NOT_FOUND');
+    this.name = 'PublicVenueNotFoundError';
+  }
+}
+
+class PublicVenueUnconfiguredError extends Error {
+  constructor() {
+    super('VENUE_UNCONFIGURED');
+    this.name = 'PublicVenueUnconfiguredError';
+  }
+}
+
+async function loadPublicVenueDetailBundle(slug: string): Promise<VenueDetailBundle> {
+  const supabase = createPublicSupabaseClient();
+  if (!supabase) {
+    throw new PublicVenueUnconfiguredError();
+  }
 
   const { data: venue, error } = await supabase
     .from('venues')
@@ -120,11 +146,14 @@ export async function getVenueDetailBySlug(
     .eq('slug', slug)
     .maybeSingle<Venue>();
 
-  if (error || !venue) {
-    return null;
+  if (error) {
+    throw new PublicVenueQueryError(error.message);
+  }
+  if (!venue) {
+    throw new PublicVenueNotFoundError();
   }
 
-  const [photosRes, cabinetsRes, reportsRes, authReportsRes, revisionsRes, threadsRes, gamesRes] =
+  const [photosRes, cabinetsRes, reportsRes, revisionsRes, threadsRes, gamesRes] =
     await Promise.all([
       supabase
         .from('venue_photos')
@@ -142,14 +171,6 @@ export async function getVenueDetailBySlug(
         p_venue_id: venue.id,
         p_limit: 40,
       }),
-      viewerUserId
-        ? supabase
-            .from('problem_reports')
-            .select('id, reporter_id, media_id')
-            .eq('venue_id', venue.id)
-            .neq('status', 'dismissed')
-            .limit(40)
-        : Promise.resolve({ data: [] as Array<{ id: string; reporter_id: string | null; media_id: string | null }> }),
       supabase.rpc('get_public_venue_revisions', {
         p_venue_id: venue.id,
         p_limit: 30,
@@ -171,6 +192,17 @@ export async function getVenueDetailBySlug(
         .order('sort_order', { ascending: true }),
     ]);
 
+  const subQueryError =
+    photosRes.error ??
+    cabinetsRes.error ??
+    reportsRes.error ??
+    revisionsRes.error ??
+    threadsRes.error ??
+    gamesRes.error;
+  if (subQueryError) {
+    throw new PublicVenueQueryError(subQueryError.message ?? 'Failed to load venue detail.');
+  }
+
   const rawReports = (reportsRes.data ?? []) as Array<{
     id: string;
     venue_id: string;
@@ -186,18 +218,6 @@ export async function getVenueDetailBySlug(
     resolved_at: string | null;
     has_media: boolean;
   }>;
-
-  const authReportById = new Map<string, { reporter_id: string | null; media_id: string | null }>();
-  for (const row of (authReportsRes.data ?? []) as Array<{
-    id: string;
-    reporter_id: string | null;
-    media_id: string | null;
-  }>) {
-    authReportById.set(row.id, {
-      reporter_id: row.reporter_id ?? null,
-      media_id: row.media_id ?? null,
-    });
-  }
 
   const openCountByCab = new Map<string, number>();
   const highSevByCab = new Set<string>();
@@ -221,26 +241,23 @@ export async function getVenueDetailBySlug(
     };
   });
 
-  const reports: VenueProblemReportWithAuthor[] = rawReports.map((row) => {
-    const authorized = authReportById.get(row.id);
-    return {
-      id: row.id,
-      venue_id: row.venue_id,
-      cabinet_id: row.cabinet_id,
-      cabinet_label: row.cabinet_label ?? null,
-      category: row.category,
-      severity: row.severity,
-      title: row.title,
-      description: row.description,
-      status: row.status,
-      resolution_note: row.resolution_note,
-      created_at: row.created_at,
-      resolved_at: row.resolved_at,
-      has_media: Boolean(row.has_media),
-      is_own_report: Boolean(viewerUserId && authorized?.reporter_id === viewerUserId),
-      private_media_id: authorized?.media_id ?? null,
-    };
-  });
+  const reports: VenueProblemReportWithAuthor[] = rawReports.map((row) => ({
+    id: row.id,
+    venue_id: row.venue_id,
+    cabinet_id: row.cabinet_id,
+    cabinet_label: row.cabinet_label ?? null,
+    category: row.category,
+    severity: row.severity,
+    title: row.title,
+    description: row.description,
+    status: row.status,
+    resolution_note: row.resolution_note,
+    created_at: row.created_at,
+    resolved_at: row.resolved_at,
+    has_media: Boolean(row.has_media),
+    is_own_report: false,
+    private_media_id: null,
+  }));
 
   const revisions: VenueRevisionWithUsers[] = (
     (revisionsRes.data ?? []) as Array<{
@@ -307,21 +324,107 @@ export async function getVenueDetailBySlug(
 }
 
 /**
+ * Cached cookie-less public venue detail bundle shared between `generateMetadata`
+ * and `VenueDetailPage`. Contains zero viewer-private report fields.
+ */
+export async function getCachedPublicVenueDetail(slug: string): Promise<VenueDetailBundle | null> {
+  if (!isSupabaseConfigured()) return null;
+  const normalizedSlug = slug.trim().toLowerCase();
+  if (!isValidVenueSlug(normalizedSlug)) return null;
+
+  const loader = cachedPublic(
+    () => loadPublicVenueDetailBundle(normalizedSlug),
+    ['public:venue-detail', normalizedSlug],
+    {
+      revalidate: 60,
+      tags: [CACHE_TAGS.VENUES, venueTag(normalizedSlug)],
+    }
+  );
+  try {
+    return await loader();
+  } catch (error) {
+    if (
+      error instanceof PublicVenueNotFoundError ||
+      error instanceof PublicVenueQueryError ||
+      error instanceof PublicVenueUnconfiguredError
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Uncached, cookie-authenticated viewer overlay that enriches public problem reports
+ * with `is_own_report` and authorized `private_media_id` ONLY for signed-in viewers.
+ */
+async function getViewerVenueReportOverlay(
+  venueId: string
+): Promise<Map<string, { reporter_id: string | null; media_id: string | null }>> {
+  const authReportById = new Map<string, { reporter_id: string | null; media_id: string | null }>();
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) return authReportById;
+
+  const { data } = await supabase
+    .from('problem_reports')
+    .select('id, reporter_id, media_id')
+    .eq('venue_id', venueId)
+    .neq('status', 'dismissed')
+    .order('created_at', { ascending: false })
+    .limit(40);
+
+  for (const row of (data ?? []) as Array<{
+    id: string;
+    reporter_id: string | null;
+    media_id: string | null;
+  }>) {
+    authReportById.set(row.id, {
+      reporter_id: row.reporter_id ?? null,
+      media_id: row.media_id ?? null,
+    });
+  }
+
+  return authReportById;
+}
+
+export async function getVenueDetailBySlug(
+  slug: string,
+  viewerUserId: string | null = null
+): Promise<VenueDetailBundle | null> {
+  const publicBundle = await getCachedPublicVenueDetail(slug);
+  if (!publicBundle) {
+    return null;
+  }
+
+  if (!viewerUserId) {
+    return publicBundle;
+  }
+
+  const authReportById = await getViewerVenueReportOverlay(publicBundle.venue.id);
+
+  return {
+    ...publicBundle,
+    reports: publicBundle.reports.map((report) => {
+      const authorized = authReportById.get(report.id);
+      return {
+        ...report,
+        is_own_report: Boolean(authorized && authorized.reporter_id === viewerUserId),
+        private_media_id: authorized?.media_id ?? null,
+      };
+    }),
+  };
+}
+
+/**
  * Public, PII-free venue detail loader for `GET /api/venues/[slug]`.
  *
  * Intentionally excludes reporter IDs, reporter usernames, uploader IDs,
  * private report bodies/notes, and internal moderator metadata.
  */
-export async function getPublicVenueDetailBySlug(
-  slug: string
-): Promise<PublicVenueDetailResult> {
-  if (!isSupabaseConfigured()) {
-    return { status: 'unconfigured' };
-  }
-
-  const supabase = await createServerSupabaseClient();
+async function loadPublicVenueApiDetail(slug: string): Promise<PublicVenueDetailResult> {
+  const supabase = createPublicSupabaseClient();
   if (!supabase) {
-    return { status: 'unconfigured' };
+    throw new PublicVenueUnconfiguredError();
   }
 
   const { data: venue, error: venueError } = await supabase
@@ -353,11 +456,11 @@ export async function getPublicVenueDetailBySlug(
     >();
 
   if (venueError) {
-    return { status: 'error', error: venueError.message };
+    throw new PublicVenueQueryError(venueError.message);
   }
 
   if (!venue) {
-    return { status: 'not_found' };
+    throw new PublicVenueNotFoundError();
   }
 
   const [cabinetsRes, reportsRes, photosRes] = await Promise.all([
@@ -382,13 +485,13 @@ export async function getPublicVenueDetailBySlug(
   ]);
 
   if (cabinetsRes.error) {
-    return { status: 'error', error: cabinetsRes.error.message };
+    throw new PublicVenueQueryError(cabinetsRes.error.message);
   }
   if (reportsRes.error) {
-    return { status: 'error', error: reportsRes.error.message };
+    throw new PublicVenueQueryError(reportsRes.error.message);
   }
   if (photosRes.error) {
-    return { status: 'error', error: photosRes.error.message };
+    throw new PublicVenueQueryError(photosRes.error.message);
   }
 
   const rawReports = (
@@ -550,4 +653,41 @@ export async function getPublicVenueDetailBySlug(
       photos,
     },
   };
+}
+
+export async function getPublicVenueDetailBySlug(
+  slug: string
+): Promise<PublicVenueDetailResult> {
+  if (!isSupabaseConfigured()) {
+    return { status: 'unconfigured' };
+  }
+
+  const normalizedSlug = slug.trim().toLowerCase();
+  if (!isValidVenueSlug(normalizedSlug)) {
+    return { status: 'not_found' };
+  }
+
+  const loader = cachedPublic(
+    () => loadPublicVenueApiDetail(normalizedSlug),
+    ['public:venue-api-detail', normalizedSlug],
+    {
+      revalidate: 60,
+      tags: [CACHE_TAGS.VENUES, venueTag(normalizedSlug)],
+    }
+  );
+
+  try {
+    return await loader();
+  } catch (error) {
+    if (error instanceof PublicVenueUnconfiguredError) {
+      return { status: 'unconfigured' };
+    }
+    if (error instanceof PublicVenueNotFoundError) {
+      return { status: 'not_found' };
+    }
+    if (error instanceof PublicVenueQueryError) {
+      return { status: 'error', error: error.message };
+    }
+    throw error;
+  }
 }
