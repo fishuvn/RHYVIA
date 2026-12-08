@@ -71,4 +71,33 @@ DROP FUNCTION IF EXISTS public.reserve_account_deletion(uuid, integer);
 DROP INDEX IF EXISTS public.idx_account_deletion_reservations_status_expires;
 DROP TABLE IF EXISTS public.account_deletion_reservations;
 
+-- Restore prior public.guard_notification_update() definition from 202612010002_notifications_v1.sql
+-- (preserving SECURITY INVOKER and pinned search_path; idempotent on repeated rollback runs).
+CREATE OR REPLACE FUNCTION public.guard_notification_update()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, extensions, pg_temp
+AS $$
+BEGIN
+  IF NEW.id IS DISTINCT FROM OLD.id THEN
+    RAISE EXCEPTION 'IMMUTABLE_PRIMARY_KEY';
+  END IF;
+
+  IF NEW.recipient_id IS DISTINCT FROM OLD.recipient_id
+     OR NEW.actor_id IS DISTINCT FROM OLD.actor_id
+     OR NEW.type IS DISTINCT FROM OLD.type
+     OR NEW.title IS DISTINCT FROM OLD.title
+     OR NEW.body IS DISTINCT FROM OLD.body
+     OR NEW.deep_link_path IS DISTINCT FROM OLD.deep_link_path
+     OR NEW.entity_type IS DISTINCT FROM OLD.entity_type
+     OR NEW.entity_id IS DISTINCT FROM OLD.entity_id
+     OR NEW.dedupe_key IS DISTINCT FROM OLD.dedupe_key
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'IMMUTABLE_NOTIFICATION_FIELDS';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
 COMMIT;

@@ -68,6 +68,18 @@
 --      `search_path = public, extensions, pg_temp`, revoke EXECUTE from
 --      PUBLIC/anon/authenticated, and grant EXECUTE only to `service_role`.
 --      All 5 RPCs enforce an internal database-execution-role guard.
+--   7. Notification Actor FK Cascade Compatibility (`guard_notification_update`):
+--      `public.notifications.actor_id` references `public.profiles(id) ON DELETE SET NULL`,
+--      but the pre-existing `guard_notification_update()` trigger rejected all
+--      changes to `actor_id` (`IMMUTABLE_NOTIFICATION_FIELDS`), breaking account
+--      deletion for any user or admin referenced as `notifications.actor_id`.
+--      This migration narrows the `actor_id` check to permit ONLY PostgreSQL's
+--      own `ON DELETE SET NULL` referential-integrity cascade (`OLD.actor_id IS NOT NULL`,
+--      `NEW.actor_id IS NULL`, `NEW.read_at IS NOT DISTINCT FROM OLD.read_at`,
+--      `pg_trigger_depth() > 1`, `current_user` holds `BYPASSRLS`/superuser/profiles-owner,
+--      and `NOT EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = OLD.actor_id)`),
+--      while preserving strict immutability for all client/direct/nested updates
+--      and keeping `guard_notification_update()` `SECURITY INVOKER`.
 --
 -- Paired rollback: supabase/rollbacks/20261208_gate_e_atomic_admin_delete_reservation_down.sql
 -- =============================================================================
@@ -834,5 +846,71 @@ CREATE TRIGGER trg_profiles_guard_last_active_admin_delete
   BEFORE DELETE ON public.profiles
   FOR EACH ROW
   EXECUTE FUNCTION public.guard_last_active_admin_delete();
+
+-- -----------------------------------------------------------------------------
+-- Notification Actor FK Cascade Fix: guard_notification_update (SECURITY INVOKER)
+-- Permits ONLY PostgreSQL's referential-integrity `ON DELETE SET NULL` cascade
+-- when a referenced actor profile is deleted (`notifications.actor_id -> profiles.id`).
+-- Preserves strict immutability for all direct client/service updates, nested
+-- client triggers, nested SECURITY DEFINER triggers while the actor profile
+-- still exists, non-NULL actor_id mutations, and all other immutable columns.
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.guard_notification_update()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, extensions, pg_temp
+AS $$
+DECLARE
+  v_is_actor_fk_cascade boolean := false;
+BEGIN
+  IF NEW.id IS DISTINCT FROM OLD.id THEN
+    RAISE EXCEPTION 'IMMUTABLE_PRIMARY_KEY';
+  END IF;
+
+  IF OLD.actor_id IS NOT NULL
+     AND NEW.actor_id IS NULL
+     AND NEW.read_at IS NOT DISTINCT FROM OLD.read_at
+     AND pg_trigger_depth() > 1
+     AND EXISTS (
+       SELECT 1
+         FROM pg_catalog.pg_roles r
+        WHERE r.rolname = current_user
+          AND (
+            r.rolsuper
+            OR r.rolbypassrls
+            OR EXISTS (
+              SELECT 1
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = 'public'
+                 AND c.relname = 'profiles'
+                 AND c.relowner = r.oid
+            )
+          )
+     )
+     AND NOT EXISTS (
+       SELECT 1
+         FROM public.profiles p
+        WHERE p.id = OLD.actor_id
+     ) THEN
+    v_is_actor_fk_cascade := true;
+  END IF;
+
+  IF NEW.recipient_id IS DISTINCT FROM OLD.recipient_id
+     OR (NOT v_is_actor_fk_cascade AND NEW.actor_id IS DISTINCT FROM OLD.actor_id)
+     OR NEW.type IS DISTINCT FROM OLD.type
+     OR NEW.title IS DISTINCT FROM OLD.title
+     OR NEW.body IS DISTINCT FROM OLD.body
+     OR NEW.deep_link_path IS DISTINCT FROM OLD.deep_link_path
+     OR NEW.entity_type IS DISTINCT FROM OLD.entity_type
+     OR NEW.entity_id IS DISTINCT FROM OLD.entity_id
+     OR NEW.dedupe_key IS DISTINCT FROM OLD.dedupe_key
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'IMMUTABLE_NOTIFICATION_FIELDS';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
 
 COMMIT;

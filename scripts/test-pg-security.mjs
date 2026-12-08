@@ -1307,32 +1307,257 @@ try {
     }
   }
 
-  // Deadlock Regression 1 (Counterexample 1): Single-row set_user_ban(USER_B, true) by ADMIN_2
-  // (which fires AFTER UPDATE trg_profiles_security_notify -> INSERT notifications(actor_id=ADMIN_2)
-  // acquiring FOR KEY SHARE on profiles(ADMIN_2)) racing concurrently with DELETE FROM auth.users(ADMIN_2)!
-  // Statement-level BEFORE UPDATE/DELETE acquire_admin_deletion_guard_lock serializes AdvLock FIRST -> ZERO 40P01!
-  const [banActorRace, delActorRace] = await Promise.allSettled([
-    psqlAsync(`
-      BEGIN;
-      SET LOCAL ROLE authenticated;
-      SET LOCAL request.jwt.claim.sub = '${ADMIN_2}';
-      SELECT public.set_user_ban('${USER_B}'::uuid, true, false);
-      COMMIT;
-    `),
-    psqlAsync(`
-      BEGIN;
-      DELETE FROM auth.users WHERE id = '${ADMIN_2}';
-      COMMIT;
-    `),
-  ]);
-  for (const res of [banActorRace, delActorRace]) {
-    if (res.status === 'rejected') {
-      assert.doesNotMatch(String(res.reason?.message || res.reason), /40P01|deadlock detected/i, 'Counterexample 1 race MUST NEVER deadlock');
-    }
+  // -------------------------------------------------------------------------
+  // Notification Actor FK Cascade & Immutability Regression Tests (Tests A–F)
+  // -------------------------------------------------------------------------
+  // Test A: Ordinary user referenced as notifications.actor_id deletes cleanly;
+  //         notification survives with actor_id = NULL and all other fields intact.
+  const NOTIF_ORD_USER = '44444444-4444-4444-8444-444444444411';
+  const ordThreadId = psql(`
+    INSERT INTO public.forum_threads (category_id, author_id, title, body)
+    VALUES ((SELECT id FROM public.forum_categories LIMIT 1), '${USER_A}', 'Notif Actor Cascade Thread', 'Thread body for notification actor cascade test.')
+    RETURNING id;
+  `);
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data)
+    VALUES ('${NOTIF_ORD_USER}', 'notif-ord@test.local', '{"display_name":"Notif Ord User"}');
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${NOTIF_ORD_USER}';
+    INSERT INTO public.forum_posts (thread_id, author_id, body)
+    VALUES ('${ordThreadId}', '${NOTIF_ORD_USER}', 'Reply that creates an actor_id notification for USER_A.');
+    COMMIT;
+  `);
+  const ordNotifBefore = JSON.parse(
+    psql(`SELECT row_to_json(n) FROM public.notifications n WHERE actor_id = '${NOTIF_ORD_USER}' ORDER BY created_at DESC LIMIT 1;`)
+  );
+  assert.equal(ordNotifBefore.recipient_id, USER_A);
+  assert.equal(ordNotifBefore.actor_id, NOTIF_ORD_USER);
+
+  psql(`DELETE FROM auth.users WHERE id = '${NOTIF_ORD_USER}';`);
+  assert.equal(
+    Number(psql(`SELECT count(*) FROM public.profiles WHERE id = '${NOTIF_ORD_USER}';`)),
+    0,
+    'Test A: ordinary user profile must be deleted'
+  );
+  const ordNotifAfter = JSON.parse(
+    psql(`SELECT row_to_json(n) FROM public.notifications n WHERE id = '${ordNotifBefore.id}';`)
+  );
+  assert.equal(ordNotifAfter.actor_id, null, 'Test A: notifications.actor_id must become NULL on actor delete');
+  for (const col of ['id', 'recipient_id', 'type', 'title', 'body', 'deep_link_path', 'entity_type', 'entity_id', 'dedupe_key', 'created_at']) {
+    assert.deepEqual(ordNotifAfter[col], ordNotifBefore[col], `Test A: immutable column ${col} must remain unchanged`);
   }
-  assert.equal(delActorRace.status, 'fulfilled', 'DELETE FROM auth.users(ADMIN_2) must complete cleanly without deadlock');
-  // Unban USER_B if set_user_ban won the race
-  psql(`UPDATE public.profiles SET is_banned = false WHERE id = '${USER_B}';`);
+
+  // Test B: Admin referenced as notifications.actor_id deletes cleanly while other active admins remain.
+  const NOTIF_ADMIN = '44444444-4444-4444-8444-444444444412';
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data)
+    VALUES ('${NOTIF_ADMIN}', 'notif-admin@test.local', '{"display_name":"Notif Admin"}');
+    UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${NOTIF_ADMIN}';
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${NOTIF_ADMIN}';
+    SELECT public.set_user_ban('${USER_B}'::uuid, true, false);
+    COMMIT;
+    UPDATE public.profiles SET is_banned = false WHERE id = '${USER_B}';
+  `);
+  const adminNotifBefore = JSON.parse(
+    psql(`SELECT row_to_json(n) FROM public.notifications n WHERE actor_id = '${NOTIF_ADMIN}' ORDER BY created_at DESC LIMIT 1;`)
+  );
+  assert.equal(adminNotifBefore.actor_id, NOTIF_ADMIN);
+  psql(`DELETE FROM auth.users WHERE id = '${NOTIF_ADMIN}';`);
+  assert.equal(
+    Number(psql(`SELECT count(*) FROM public.profiles WHERE id = '${NOTIF_ADMIN}';`)),
+    0,
+    'Test B: non-sole admin profile must be deleted'
+  );
+  const adminNotifAfter = JSON.parse(
+    psql(`SELECT row_to_json(n) FROM public.notifications n WHERE id = '${adminNotifBefore.id}';`)
+  );
+  assert.equal(adminNotifAfter.actor_id, null, 'Test B: admin notification actor_id must become NULL on delete');
+  for (const col of ['id', 'recipient_id', 'type', 'title', 'body', 'deep_link_path', 'entity_type', 'entity_id', 'dedupe_key', 'created_at']) {
+    assert.deepEqual(adminNotifAfter[col], adminNotifBefore[col], `Test B: immutable column ${col} must remain unchanged`);
+  }
+
+  // Test D: Direct authenticated & service_role actor_id / immutable-field mutations rejected;
+  //         legitimate mark-as-read still succeeds.
+  const directNotifWithActorId = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT public.enqueue_notification('${USER_B}'::uuid, '${USER_A}'::uuid, 'forum_reply', 'Actor Guard Title', 'Body', '/forum', NULL, NULL, 'guard_test_with_actor');
+    COMMIT;
+  `);
+  const directNotifNullActorId = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT public.enqueue_notification('${USER_B}'::uuid, NULL, 'account_security', 'Null Actor Title', 'Body', '/profile', NULL, NULL, 'guard_test_null_actor');
+    COMMIT;
+  `);
+  for (const [label, sqlStmt] of [
+    ['auth nullifying actor_id', `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; UPDATE public.notifications SET actor_id = NULL WHERE id = '${directNotifWithActorId}'; ROLLBACK;`],
+    ['auth replacing actor_id', `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; UPDATE public.notifications SET actor_id = '${MOD_U}' WHERE id = '${directNotifWithActorId}'; ROLLBACK;`],
+    ['auth setting null actor_id to non-null', `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; UPDATE public.notifications SET actor_id = '${USER_A}' WHERE id = '${directNotifNullActorId}'; ROLLBACK;`],
+    ['auth mutating immutable title', `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${USER_B}'; UPDATE public.notifications SET title = 'Tampered' WHERE id = '${directNotifWithActorId}'; ROLLBACK;`],
+    ['direct service_role nullifying actor_id', `BEGIN; SET LOCAL ROLE service_role; UPDATE public.notifications SET actor_id = NULL WHERE id = '${directNotifWithActorId}'; ROLLBACK;`],
+  ]) {
+    const err = psql(sqlStmt, { expectFail: true });
+    assert.match(err, /IMMUTABLE_NOTIFICATION_FIELDS/i, `Test D (${label}) must fail with IMMUTABLE_NOTIFICATION_FIELDS`);
+  }
+  const readAtAfterMark = psql(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_B}';
+    UPDATE public.notifications SET read_at = now() WHERE id = '${directNotifWithActorId}' RETURNING read_at IS NOT NULL;
+    COMMIT;
+  `);
+  assert.equal(readAtAfterMark, 't', 'Test D: legitimate mark-as-read update must succeed');
+
+  // Test E: Nested execution security — neither a nested SECURITY INVOKER client trigger
+  //         (even though profiles RLS hides OLD.actor_id) nor a nested SECURITY DEFINER trigger
+  //         while OLD.actor_id still exists in profiles may nullify notifications.actor_id!
+  const nestedInvokerErr = psql(
+    `
+    BEGIN;
+    CREATE TEMP TABLE tmp_nested_inv (x int);
+    CREATE FUNCTION pg_temp.try_null_actor_inv() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      UPDATE public.notifications SET actor_id = NULL WHERE id = '${directNotifWithActorId}';
+      RETURN NEW;
+    END;
+    $$;
+    CREATE TRIGGER trg_tmp_nested_inv AFTER INSERT ON tmp_nested_inv FOR EACH ROW EXECUTE FUNCTION pg_temp.try_null_actor_inv();
+    GRANT INSERT ON tmp_nested_inv TO authenticated;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${USER_B}';
+    INSERT INTO tmp_nested_inv VALUES (1);
+    ROLLBACK;
+    `,
+    { expectFail: true }
+  );
+  assert.match(nestedInvokerErr, /IMMUTABLE_NOTIFICATION_FIELDS/i, 'Test E: nested SECURITY INVOKER client trigger must NOT bypass actor_id immutability');
+
+  const nestedDefinerErr = psql(
+    `
+    BEGIN;
+    CREATE TEMP TABLE tmp_nested_def (x int);
+    CREATE FUNCTION pg_temp.try_null_actor_def() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions, pg_temp AS $$
+    BEGIN
+      UPDATE public.notifications SET actor_id = NULL WHERE id = '${directNotifWithActorId}';
+      RETURN NEW;
+    END;
+    $$;
+    CREATE TRIGGER trg_tmp_nested_def AFTER INSERT ON tmp_nested_def FOR EACH ROW EXECUTE FUNCTION pg_temp.try_null_actor_def();
+    INSERT INTO tmp_nested_def VALUES (1);
+    ROLLBACK;
+    `,
+    { expectFail: true }
+  );
+  assert.match(nestedDefinerErr, /IMMUTABLE_NOTIFICATION_FIELDS/i, 'Test E: nested SECURITY DEFINER trigger must NOT nullify actor_id while actor profile still exists');
+
+  // Test F (Original CI Race — Both Execution Orderings Forced Deterministically via pg_locks):
+  // Helper polls pg_locks until Tx1 holds the admin_deletion_guard advisory lock before launching Tx2.
+  const waitForAdminGuardLock = async (expectedGranted, label) => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const cnt = Number(
+        psql(`
+          SELECT count(*)
+            FROM pg_locks
+           WHERE locktype = 'advisory'
+             AND granted = ${expectedGranted ? 'true' : 'false'}
+             AND (((classid::bigint & 4294967295) << 32) | (objid::bigint & 4294967295))
+                 = hashtextextended('rhyvia:admin_deletion_guard', 0);
+        `)
+      );
+      if (cnt >= 1) return true;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error(`Timed out waiting for admin_deletion_guard advisory lock (granted=${expectedGranted}) in ${label}`);
+  };
+
+  // Dedicated fresh target users so sec_ban dedupe_key can never collide with Tests B/D or across orderings.
+  const TEST_F_TARGET_1 = '44444444-4444-4444-8444-444444444414';
+  const TEST_F_TARGET_2 = '44444444-4444-4444-8444-444444444415';
+  const ADMIN_2B = '44444444-4444-4444-8444-444444444413';
+  psql(`
+    INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+      ('${TEST_F_TARGET_1}', 'testf1@test.local', '{"display_name":"Test F Target 1"}'),
+      ('${TEST_F_TARGET_2}', 'testf2@test.local', '{"display_name":"Test F Target 2"}'),
+      ('${ADMIN_2B}', 'admin2b@test.local', '{"display_name":"Admin 2B"}');
+    UPDATE public.profiles SET role = 'admin', is_banned = false WHERE id = '${ADMIN_2B}';
+  `);
+
+  // Ordering 1: set_user_ban(TEST_F_TARGET_1, true) by ADMIN_2 acquires AdvLock FIRST, creates notification
+  //             with actor_id = ADMIN_2, holds AdvLock until DELETE FROM auth.users(ADMIN_2) is queued on
+  //             AdvLock, then commits. Both MUST succeed with ZERO 40P01 deadlock and ZERO
+  //             IMMUTABLE_NOTIFICATION_FIELDS, and the exact 1 ban notification survives with actor_id = NULL!
+  const banFirstP = psqlAsync(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${ADMIN_2}';
+    SELECT public.set_user_ban('${TEST_F_TARGET_1}'::uuid, true, false);
+    SELECT pg_sleep(1.0);
+    COMMIT;
+  `);
+  await waitForAdminGuardLock(true, 'Test F Ordering 1 (Tx1 holds AdvLock)');
+  const delSecondP = psqlAsync(`
+    BEGIN;
+    DELETE FROM auth.users WHERE id = '${ADMIN_2}';
+    COMMIT;
+  `);
+  await waitForAdminGuardLock(false, 'Test F Ordering 1 (Tx2 waiting on AdvLock)');
+  const [banFirstRes, delSecondRes] = await Promise.allSettled([banFirstP, delSecondP]);
+  assert.equal(banFirstRes.status, 'fulfilled', `Test F Ordering 1: set_user_ban must succeed: ${banFirstRes.status === 'rejected' ? banFirstRes.reason : ''}`);
+  assert.equal(delSecondRes.status, 'fulfilled', `Test F Ordering 1: DELETE FROM auth.users(ADMIN_2) must succeed after ban created notification: ${delSecondRes.status === 'rejected' ? delSecondRes.reason : ''}`);
+  assert.equal(
+    Number(psql(`SELECT count(*) FROM public.profiles WHERE id = '${ADMIN_2}';`)),
+    0,
+    'Test F Ordering 1: ADMIN_2 must be deleted'
+  );
+  assert.equal(
+    psql(`SELECT is_banned FROM public.profiles WHERE id = '${TEST_F_TARGET_1}';`),
+    't',
+    'Test F Ordering 1: TEST_F_TARGET_1 ban must have committed'
+  );
+  const banNotifNullActorCount = Number(
+    psql(`SELECT count(*) FROM public.notifications WHERE recipient_id = '${TEST_F_TARGET_1}' AND type = 'account_security' AND actor_id IS NULL;`)
+  );
+  assert.equal(banNotifNullActorCount, 1, 'Test F Ordering 1: exact 1 ban notification for TEST_F_TARGET_1 must survive with actor_id = NULL');
+
+  // Ordering 2 (True AdvLock Overlap + Post-Commit Sequential):
+  //   (a) DELETE FROM auth.users(ADMIN_2B) acquires AdvLock FIRST and holds it while set_user_ban(TEST_F_TARGET_2, true)
+  //       by ADMIN_2B blocks on AdvLock. Under READ COMMITTED, is_admin() passed before AdvLock, then after DELETE commits,
+  //       enqueue_notification(actor_id = ADMIN_2B) rejects with FK 23503 (notifications_actor_id_fkey) — zero 40P01 deadlock
+  //       and TEST_F_TARGET_2 remains unbanned!
+  //   (b) Sequential post-commit set_user_ban by deleted ADMIN_2B fails cleanly with FORBIDDEN.
+  const delFirstP = psqlAsync(`
+    BEGIN;
+    DELETE FROM auth.users WHERE id = '${ADMIN_2B}';
+    SELECT pg_sleep(1.0);
+    COMMIT;
+  `);
+  await waitForAdminGuardLock(true, 'Test F Ordering 2 (Tx1 holds AdvLock)');
+  const banSecondP = psqlAsync(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    SET LOCAL request.jwt.claim.sub = '${ADMIN_2B}';
+    SELECT public.set_user_ban('${TEST_F_TARGET_2}'::uuid, true, false);
+    COMMIT;
+  `);
+  await waitForAdminGuardLock(false, 'Test F Ordering 2 (Tx2 waiting on AdvLock)');
+  const [delFirstRes, banSecondRes] = await Promise.allSettled([delFirstP, banSecondP]);
+  assert.equal(delFirstRes.status, 'fulfilled', `Test F Ordering 2: DELETE FROM auth.users(ADMIN_2B) must succeed: ${delFirstRes.status === 'rejected' ? delFirstRes.reason : ''}`);
+  assert.equal(banSecondRes.status, 'rejected', 'Test F Ordering 2: set_user_ban by concurrently deleted ADMIN_2B must be rejected');
+  assert.doesNotMatch(String(banSecondRes.reason?.message || banSecondRes.reason), /40P01|deadlock detected/i, 'Test F Ordering 2: MUST NEVER deadlock');
+  assert.match(String(banSecondRes.reason?.message || banSecondRes.reason), /FORBIDDEN|notifications_actor_id_fkey|23503/i, 'Test F Ordering 2: concurrent set_user_ban must fail cleanly via FORBIDDEN or actor FK');
+  assert.equal(psql(`SELECT is_banned FROM public.profiles WHERE id = '${TEST_F_TARGET_2}';`), 'f', 'Test F Ordering 2: TEST_F_TARGET_2 must remain unbanned');
+
+  const postCommitBanErr = psql(
+    `BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claim.sub = '${ADMIN_2B}'; SELECT public.set_user_ban('${TEST_F_TARGET_2}'::uuid, true, false); ROLLBACK;`,
+    { expectFail: true }
+  );
+  assert.match(postCommitBanErr, /FORBIDDEN/i, 'Test F Ordering 2 (post-commit): deleted ADMIN_2B must fail with FORBIDDEN');
+  psql(`DELETE FROM auth.users WHERE id IN ('${TEST_F_TARGET_1}', '${TEST_F_TARGET_2}');`);
 
   // Deadlock Regression 2 (Counterexamples 2 & 3): Multi-row DELETE FROM auth.users(TEMP_USER, ADMIN_3)
   // racing concurrently with reserve_account_deletion(ADMIN_3) -> ZERO 40P01!
@@ -1346,6 +1571,27 @@ try {
     psqlAsync(`BEGIN; SET LOCAL ROLE service_role; SELECT row_to_json(t) FROM public.reserve_account_deletion('${ADMIN_3}'::uuid, 900) t; COMMIT;`),
   ]);
   assert.ok(multiDelOutcome !== undefined && resRaceOutcome.length > 0, 'Multi-row DELETE and reserve must complete without PostgreSQL deadlock');
+
+  // Test C: Sole remaining active admin (ADMIN_U) referenced by notifications.actor_id CANNOT be deleted
+  //         and its notification actor_id remains intact (not nullified)!
+  const soleAdminNotifId = psql(`
+    BEGIN;
+    SET LOCAL ROLE service_role;
+    SELECT public.enqueue_notification('${USER_B}'::uuid, '${ADMIN_U}'::uuid, 'account_security', 'Sole Admin Notice', 'Body', '/profile', NULL, NULL, 'sole_admin_actor_test');
+    COMMIT;
+  `);
+  const soleAdminDelWithNotifErr = psql(`DELETE FROM auth.users WHERE id = '${ADMIN_U}';`, { expectFail: true });
+  assert.match(soleAdminDelWithNotifErr, /SOLE_ADMIN_BLOCKED/i, 'Test C: sole active admin referenced by notifications must fail with SOLE_ADMIN_BLOCKED');
+  assert.equal(
+    Number(psql(`SELECT count(*) FROM public.profiles WHERE id = '${ADMIN_U}' AND role = 'admin' AND NOT is_banned;`)),
+    1,
+    'Test C: sole active admin profile must remain intact'
+  );
+  assert.equal(
+    psql(`SELECT actor_id FROM public.notifications WHERE id = '${soleAdminNotifId}';`),
+    ADMIN_U,
+    'Test C: sole active admin notification actor_id must remain unchanged'
+  );
 
   // Deadlock Regression 3 (Counterexample B): Hard DELETE FROM public.media_objects(AVATAR_MEDIA)
   // (which cascades ON DELETE SET NULL -> UPDATE profiles.avatar_media_id) racing concurrently with
@@ -1384,9 +1630,13 @@ try {
   psql(down20261208); // second execution must also succeed idempotently
   const tableAfterDown = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'account_deletion_reservations';`);
   assert.equal(Number(tableAfterDown), 0, 'Paired 20261208 down-migration must drop account_deletion_reservations');
+  const notifGuardDefDown = psql(`SELECT pg_get_functiondef('public.guard_notification_update()'::regprocedure);`);
+  assert.equal(notifGuardDefDown.includes('v_is_actor_fk_cascade'), false, 'Paired 20261208 down-migration must restore prior strict guard_notification_update()');
   psql(fs.readFileSync(path.join(ROOT, 'supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql'), 'utf8'));
   const tableAfterReapply = psql(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'account_deletion_reservations' AND rowsecurity = true;`);
   assert.equal(Number(tableAfterReapply), 1, 'Forward re-apply of 202612080001 must restore account_deletion_reservations with RLS enabled');
+  const notifGuardDefUp = psql(`SELECT pg_get_functiondef('public.guard_notification_update()'::regprocedure);`);
+  assert.equal(notifGuardDefUp.includes('v_is_actor_fk_cascade'), true, 'Forward re-apply of 202612080001 must restore actor FK cascade handling in guard_notification_update()');
   console.log('[pg-security] PASS: Fix A real PostgreSQL concurrency, promotion/unban guard, direct-delete guard, execution-token fencing, deadlock freedom, recovery floor, ON DELETE CASCADE, and idempotent rollback verified.');
 
   // -------------------------------------------------------------------------

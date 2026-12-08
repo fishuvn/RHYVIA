@@ -815,5 +815,21 @@ describe('Supabase migrations, RLS, RPCs, rollback & seed invariants', () => {
     expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_media_objects_0_acquire_admin_deletion_guard_lock_del/i);
     expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_z_guard_last_active_admin_mutation/i);
     expect(fullRollback).toMatch(/DROP TRIGGER IF EXISTS trg_profiles_guard_last_active_admin_delete/i);
+
+    // Notification actor_id FK ON DELETE SET NULL cascade fix (SECURITY INVOKER, narrow guard)
+    const notifGuardBlock =
+      atomicAdmin.match(/CREATE OR REPLACE FUNCTION public\.guard_notification_update\(\)[\s\S]*?\$\$;/i)?.[0] ?? '';
+    expect(notifGuardBlock).not.toBe('');
+    expect(notifGuardBlock).not.toMatch(/SECURITY DEFINER/i);
+    expect(notifGuardBlock).toMatch(/SET search_path = public, extensions, pg_temp/i);
+    expect(notifGuardBlock).toContain('OLD.actor_id IS NOT NULL');
+    expect(notifGuardBlock).toContain('NEW.actor_id IS NULL');
+    expect(notifGuardBlock).toContain('NEW.read_at IS NOT DISTINCT FROM OLD.read_at');
+    expect(notifGuardBlock).toContain('pg_trigger_depth() > 1');
+    expect(notifGuardBlock).toContain('pg_catalog.pg_roles');
+    expect(notifGuardBlock).toContain('NOT EXISTS (');
+    expect(notifGuardBlock).toContain('FROM public.profiles p');
+    expect(notifGuardBlock).toContain('WHERE p.id = OLD.actor_id');
+    expect(atomicAdminDown).toMatch(/CREATE OR REPLACE FUNCTION public\.guard_notification_update\(\)/i);
   });
 });
