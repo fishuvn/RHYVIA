@@ -107,6 +107,31 @@ const MIN_CABINET_OPTIONS = [0, 2, 5, 10] as const;
 const VENUE_DETAIL_MIN_ZOOM = 14.5;
 const CLUSTER_MEMBER_MIN_ZOOM = 15;
 const GPS_PRIVACY_GUARD_KM = 2;
+// Standard-accuracy one-shot request suited for 5–100km nearby venue discovery on desktop & mobile.
+const GEOLOCATION_REQUEST_OPTIONS: PositionOptions = {
+  enableHighAccuracy: false,
+  maximumAge: 300_000,
+  timeout: 8_000,
+};
+// Defensive client-side bound strictly above `timeout` in case a browser never invokes either callback.
+const GEOLOCATION_WATCHDOG_MS = 9_500;
+const GEOLOCATION_CODE_PERMISSION_DENIED = 1;
+const GEOLOCATION_CODE_POSITION_UNAVAILABLE = 2;
+const GEOLOCATION_CODE_TIMEOUT = 3;
+
+type LocationErrorKind =
+  | 'permission_denied'
+  | 'position_unavailable'
+  | 'timeout'
+  | 'insecure_context'
+  | 'unsupported'
+  | 'invalid_coordinates'
+  | 'unknown';
+
+interface LocationErrorState {
+  kind: LocationErrorKind;
+  message: string;
+}
 const STATUS_FILTER_OPTIONS: ReadonlyArray<{
   value: VenueStatus | 'all' | null;
   label: string;
@@ -199,16 +224,32 @@ function shouldBlockCameraForGpsPrivacy(
   return isNearGpsLocation({ lat: camera.center[1], lng: camera.center[0] }, gps);
 }
 
-function geolocationErrorMessage(error: GeolocationPositionError): string {
+function classifyGeolocationError(
+  error: Pick<GeolocationPositionError, 'code'>
+): LocationErrorState {
   switch (error.code) {
-    case error.PERMISSION_DENIED:
-      return 'Location permission was denied. Enable browser location access or search by city above.';
-    case error.POSITION_UNAVAILABLE:
-      return 'Your current position could not be determined. Try moving outdoors or searching by city.';
-    case error.TIMEOUT:
-      return 'Location request timed out. Try again or search by city above.';
+    case GEOLOCATION_CODE_PERMISSION_DENIED:
+      return {
+        kind: 'permission_denied',
+        message:
+          'Location permission was denied. Allow location access in your browser settings, or search by city.',
+      };
+    case GEOLOCATION_CODE_POSITION_UNAVAILABLE:
+      return {
+        kind: 'position_unavailable',
+        message:
+          'Your device could not determine a location right now. Retry or search by city instead.',
+      };
+    case GEOLOCATION_CODE_TIMEOUT:
+      return {
+        kind: 'timeout',
+        message: 'Location request timed out. Retry or search by city instead.',
+      };
     default:
-      return 'Unable to read your location right now.';
+      return {
+        kind: 'unknown',
+        message: 'Unable to read your location right now. Retry or search by city instead.',
+      };
   }
 }
 
@@ -242,7 +283,7 @@ export function MapExplorer({
   const [locationStatus, setLocationStatus] = useState<'idle' | 'locating' | 'ready' | 'error'>(
     'idle'
   );
-  const [locationError, setLocationError] = useState<string | null>(null);
+  const [locationError, setLocationError] = useState<LocationErrorState | null>(null);
   const [userLocation, setUserLocation] = useState<UserGpsLocation | null>(null);
   const [searchMode, setSearchMode] = useState<'bounds' | 'nearby'>('bounds');
 
@@ -280,6 +321,7 @@ export function MapExplorer({
   const [showAllGames, setShowAllGames] = useState(false);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchedViewportRef = useRef<{ bounds: ViewportBounds; zoom: number } | null>(null);
   const searchModeRef = useRef<'bounds' | 'nearby'>(searchMode);
   const userLocationRef = useRef<UserGpsLocation | null>(userLocation);
@@ -289,6 +331,53 @@ export function MapExplorer({
   const hasUserInteractedRef = useRef(false);
   const lastSafeCameraRef = useRef<PersistedMapCamera | null>(null);
   const cameraProvenanceRef = useRef<MapCameraProvenance>('default');
+  const isMountedRef = useRef(true);
+  const locationRequestIdRef = useRef(0);
+  const locationWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearLocationWatchdog = useCallback(() => {
+    if (locationWatchdogRef.current !== null) {
+      clearTimeout(locationWatchdogRef.current);
+      locationWatchdogRef.current = null;
+    }
+  }, []);
+
+  const invalidatePendingLocationRequest = useCallback(
+    (options?: { clearError?: boolean }) => {
+      locationRequestIdRef.current += 1;
+      clearLocationWatchdog();
+      if (!isMountedRef.current) return;
+      setLocationStatus((prev) =>
+        prev === 'locating' ? (userLocationRef.current ? 'ready' : 'idle') : prev
+      );
+      if (options?.clearError) {
+        setLocationError(null);
+      }
+    },
+    [clearLocationWatchdog]
+  );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      locationRequestIdRef.current += 1;
+      clearLocationWatchdog();
+    };
+  }, [clearLocationWatchdog]);
+
+  const focusCitySearch = useCallback(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setMobilePanelOpen(true);
+    }
+    const input = searchInputRef.current;
+    if (input) {
+      input.focus();
+      if (input.value.length > 0 && typeof input.select === 'function') {
+        input.select();
+      }
+    }
+  }, []);
 
   const markUserInteraction = useCallback(() => {
     hasUserInteractedRef.current = true;
@@ -526,6 +615,7 @@ export function MapExplorer({
   // Commit current map viewport as the searched area
   const handleSearchThisArea = useCallback(() => {
     if (!liveViewport) return;
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'user';
     searchModeRef.current = 'bounds';
     setSearchMode('bounds');
@@ -546,76 +636,131 @@ export function MapExplorer({
       setCameraRevision((rev) => rev + 1);
     }
     setRefreshNonce((n) => n + 1);
-  }, [liveViewport]);
+  }, [liveViewport, invalidatePendingLocationRequest]);
 
   // One-shot foreground Locate Me via navigator.geolocation.getCurrentPosition
   const locateMeOnce = useCallback(() => {
+    const requestId = locationRequestIdRef.current + 1;
+    locationRequestIdRef.current = requestId;
+    clearLocationWatchdog();
+
+    const revealMobileError = () => {
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setMobilePanelOpen(true);
+      }
+    };
+
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
       setLocationStatus('error');
-      setLocationError(
-        'Location requires HTTPS (or localhost). Search by city above while testing on a local network.'
-      );
-      setMobilePanelOpen(true);
+      setLocationError({
+        kind: 'insecure_context',
+        message:
+          'Location requires HTTPS (or localhost). Search by city above while testing on a local network.',
+      });
+      revealMobileError();
       return;
     }
 
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       setLocationStatus('error');
-      setLocationError('Geolocation is not supported in this browser. Search by city instead.');
-      setMobilePanelOpen(true);
+      setLocationError({
+        kind: 'unsupported',
+        message: 'Geolocation is not supported in this browser. Search by city instead.',
+      });
+      revealMobileError();
       return;
     }
 
+    // Preserve current map, viewport, and selected place until valid coordinates arrive.
     setLocationStatus('locating');
     setLocationError(null);
-    setActivePlaceLabel(null);
 
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const lat = position.coords.latitude;
-        const lng = position.coords.longitude;
-        const accuracyMeters = Number.isFinite(position.coords.accuracy)
-          ? Math.round(position.coords.accuracy)
-          : null;
-
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-          setLocationStatus('error');
-          setLocationError('Received invalid location coordinates.');
-          return;
-        }
-
-        const nextLocation: UserGpsLocation = { lat, lng, accuracyMeters };
-        cameraProvenanceRef.current = 'gps';
-        searchModeRef.current = 'nearby';
-        userLocationRef.current = nextLocation;
-        setUserLocation(nextLocation);
-        setLocationStatus('ready');
-        setLocationError(null);
-        setSearchMode('nearby');
-        setAreaDirty(false);
-        setSelectedClusterId(null);
-
-        const zoomForRadius =
-          radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
-        triggerFlyTo(lat, lng, { zoom: zoomForRadius });
-      },
-      (error) => {
-        setLocationStatus('error');
-        setLocationError(geolocationErrorMessage(error));
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 30_000,
-        timeout: 12_000,
+    locationWatchdogRef.current = setTimeout(() => {
+      if (!isMountedRef.current || locationRequestIdRef.current !== requestId) {
+        return;
       }
-    );
-  }, [radiusKm, triggerFlyTo]);
+      locationWatchdogRef.current = null;
+      locationRequestIdRef.current += 1;
+      setLocationStatus('error');
+      setLocationError(classifyGeolocationError({ code: GEOLOCATION_CODE_TIMEOUT }));
+      revealMobileError();
+    }, GEOLOCATION_WATCHDOG_MS);
+
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          if (!isMountedRef.current || locationRequestIdRef.current !== requestId) {
+            return;
+          }
+          clearLocationWatchdog();
+
+          const lat = position.coords.latitude;
+          const lng = position.coords.longitude;
+          const accuracyMeters = Number.isFinite(position.coords.accuracy)
+            ? Math.round(position.coords.accuracy)
+            : null;
+
+          if (
+            !Number.isFinite(lat) ||
+            !Number.isFinite(lng) ||
+            lat < -90 ||
+            lat > 90 ||
+            lng < -180 ||
+            lng > 180
+          ) {
+            setLocationStatus('error');
+            setLocationError({
+              kind: 'invalid_coordinates',
+              message: 'Received invalid location coordinates. Retry or search by city instead.',
+            });
+            revealMobileError();
+            return;
+          }
+
+          const nextLocation: UserGpsLocation = { lat, lng, accuracyMeters };
+          cameraProvenanceRef.current = 'gps';
+          searchModeRef.current = 'nearby';
+          userLocationRef.current = nextLocation;
+          setUserLocation(nextLocation);
+          setActivePlaceLabel(null);
+          setLocationStatus('ready');
+          setLocationError(null);
+          setSearchMode('nearby');
+          setAreaDirty(false);
+          setSelectedClusterId(null);
+
+          const zoomForRadius =
+            radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
+          triggerFlyTo(lat, lng, { zoom: zoomForRadius });
+        },
+        (error) => {
+          if (!isMountedRef.current || locationRequestIdRef.current !== requestId) {
+            return;
+          }
+          clearLocationWatchdog();
+          setLocationStatus('error');
+          setLocationError(classifyGeolocationError(error));
+          revealMobileError();
+        },
+        GEOLOCATION_REQUEST_OPTIONS
+      );
+    } catch {
+      if (!isMountedRef.current || locationRequestIdRef.current !== requestId) {
+        return;
+      }
+      clearLocationWatchdog();
+      setLocationStatus('error');
+      setLocationError(classifyGeolocationError({ code: 0 }));
+      revealMobileError();
+    }
+  }, [clearLocationWatchdog, radiusKm, triggerFlyTo]);
 
   const handleReturnToUserLocation = useCallback(() => {
     if (!userLocation) {
       locateMeOnce();
       return;
     }
+    invalidatePendingLocationRequest({ clearError: true });
     cameraProvenanceRef.current = 'gps';
     searchModeRef.current = 'nearby';
     setSearchMode('nearby');
@@ -623,9 +768,10 @@ export function MapExplorer({
     const zoomForRadius =
       radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
     triggerFlyTo(userLocation.lat, userLocation.lng, { zoom: zoomForRadius });
-  }, [userLocation, locateMeOnce, radiusKm, triggerFlyTo]);
+  }, [userLocation, locateMeOnce, invalidatePendingLocationRequest, radiusKm, triggerFlyTo]);
 
   const handleClearNearbyMode = useCallback(() => {
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'default';
     searchModeRef.current = 'bounds';
     setSearchMode('bounds');
@@ -633,7 +779,7 @@ export function MapExplorer({
       setSearchedViewport({ bounds: liveViewport.bounds, zoom: liveViewport.zoom });
       setAreaDirty(false);
     }
-  }, [liveViewport]);
+  }, [liveViewport, invalidatePendingLocationRequest]);
 
   // Auto-trigger one-shot Locate Me when arriving with ?nearby=1
   useEffect(() => {
@@ -1038,6 +1184,7 @@ export function MapExplorer({
 
   const handleSelectSuggestion = (place: GeocodeSuggestion) => {
     markUserInteraction();
+    invalidatePendingLocationRequest({ clearError: true });
     cameraProvenanceRef.current = 'place';
     searchModeRef.current = 'bounds';
     setSearchMode('bounds');
@@ -1192,6 +1339,7 @@ export function MapExplorer({
                 aria-hidden="true"
               />
               <Input
+                ref={searchInputRef}
                 id="map-place-search"
                 type="text"
                 role="combobox"
@@ -1397,13 +1545,40 @@ export function MapExplorer({
             ) : null}
 
             {locationError ? (
-              <p
+              <div
                 role="alert"
-                className="flex items-start gap-1.5 rounded-md border border-broken/25 bg-broken-bg px-2.5 py-1.5 text-xs text-broken"
+                data-error-kind={locationError.kind}
+                className="space-y-2 rounded-md border border-broken/25 bg-broken-bg px-2.5 py-2 text-xs text-broken"
               >
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{locationError}</span>
-              </p>
+                <p className="flex items-start gap-1.5">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{locationError.message}</span>
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5 pl-5">
+                  {locationError.kind !== 'insecure_context' &&
+                  locationError.kind !== 'unsupported' ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={locateMeOnce}
+                      disabled={locationStatus === 'locating'}
+                      className="h-7 px-2.5 text-xs"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      Retry
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={focusCitySearch}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    <Search className="h-3 w-3" aria-hidden="true" />
+                    Search by city
+                  </Button>
+                </div>
+              </div>
             ) : null}
           </div>
 
