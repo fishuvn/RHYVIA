@@ -1155,13 +1155,14 @@ export function MapExplorer({
         setSelectedVenueId(null);
         setSelectedClusterId(marker.id);
       } else {
+        invalidatePendingLocationRequest();
         cameraProvenanceRef.current = 'venue';
         setSelectedClusterId(null);
         setSelectedVenueId(marker.venueId);
         triggerFlyTo(marker.lat, marker.lng, { minZoom: VENUE_DETAIL_MIN_ZOOM });
       }
     },
-    [markUserInteraction, triggerFlyTo]
+    [invalidatePendingLocationRequest, markUserInteraction, triggerFlyTo]
   );
 
   const handleZoomIntoCluster = useCallback(
@@ -1226,6 +1227,7 @@ export function MapExplorer({
 
   const handleSelectVenueFromList = (venue: MapVenueItem) => {
     markUserInteraction();
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'venue';
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
@@ -1237,6 +1239,7 @@ export function MapExplorer({
 
   const handleSelectVenueFromCluster = (venue: MapVenueItem) => {
     markUserInteraction();
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'venue';
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);

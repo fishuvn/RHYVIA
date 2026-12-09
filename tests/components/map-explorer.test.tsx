@@ -1860,4 +1860,128 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
       vi.useRealTimers();
     }
   });
+
+  it('ignores delayed Locate Me success after selecting a venue from a map marker, venue list, or cluster', async () => {
+    const pendingSuccessCallbacks: PositionCallback[] = [];
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      pendingSuccessCallbacks.push(success);
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: TOKYO_VENUES.length, totalInBounds: TOKYO_VENUES.length, truncated: false, limit: 500 },
+      })
+    );
+    global.fetch = fetchMock;
+
+    const deliverDelayedLocation = (cb: PositionCallback) => {
+      act(() => {
+        cb({
+          coords: {
+            latitude: 1.3521,
+            longitude: 103.8198,
+            accuracy: 45,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: Date.now(),
+          toJSON: () => ({}),
+        });
+      });
+    };
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    // 1. Selecting a venue from a map marker invalidates a pending Locate Me request
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    const markerBtn = await screen.findByTestId(`marker-venue:${TOKYO_VENUES[0].id}`);
+
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingSuccessCallbacks).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /locating/i })).toBeTruthy();
+
+    fireEvent.click(markerBtn);
+    const markerFlyTarget = latestMapProps?.flyToTarget;
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[0].id}`);
+    expect(markerFlyTarget).toMatchObject({
+      lat: TOKYO_VENUES[0].lat,
+      lng: TOKYO_VENUES[0].lng,
+      minZoom: 14.5,
+    });
+
+    deliverDelayedLocation(pendingSuccessCallbacks[0]);
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[0].id}`);
+    expect(latestMapProps?.flyToTarget).toBe(markerFlyTarget);
+    expect(screen.getByRole('region', { name: /venue preview: round1 shibuya/i })).toBeTruthy();
+    expect(latestMapProps?.userLocation).toBeNull();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+
+    // 2. Selecting a venue from the venue list invalidates a pending Locate Me request
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingSuccessCallbacks).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole('button', { name: /select gigo shibuya/i }));
+    const listFlyTarget = latestMapProps?.flyToTarget;
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[1].id}`);
+    expect(listFlyTarget).toMatchObject({
+      lat: TOKYO_VENUES[1].lat,
+      lng: TOKYO_VENUES[1].lng,
+      minZoom: 14.5,
+    });
+
+    deliverDelayedLocation(pendingSuccessCallbacks[1]);
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[1].id}`);
+    expect(latestMapProps?.flyToTarget).toBe(listFlyTarget);
+    expect(screen.getByRole('region', { name: /venue preview: gigo shibuya/i })).toBeTruthy();
+    expect(latestMapProps?.userLocation).toBeNull();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+
+    // 3. Selecting a venue from a cluster invalidates a pending Locate Me request
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+    const clusterBtn = await screen.findByText('cluster:48');
+    fireEvent.click(clusterBtn);
+    const clusterPreview = screen.getByRole('region', { name: /cluster preview/i });
+
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingSuccessCallbacks).toHaveLength(3);
+
+    fireEvent.click(within(clusterPreview).getByRole('button', { name: /taito hey akihabara/i }));
+    const clusterVenueFlyTarget = latestMapProps?.flyToTarget;
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[2].id}`);
+    expect(clusterVenueFlyTarget).toMatchObject({
+      lat: TOKYO_VENUES[2].lat,
+      lng: TOKYO_VENUES[2].lng,
+      minZoom: 15,
+    });
+
+    deliverDelayedLocation(pendingSuccessCallbacks[2]);
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[2].id}`);
+    expect(latestMapProps?.flyToTarget).toBe(clusterVenueFlyTarget);
+    expect(
+      screen.getByRole('region', { name: /venue preview: taito hey akihabara/i })
+    ).toBeTruthy();
+    expect(latestMapProps?.userLocation).toBeNull();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+  });
 });
