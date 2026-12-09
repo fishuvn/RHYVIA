@@ -13,7 +13,7 @@ const SAMPLE_STAGING_REF = 'abcdefghijklmnopqrst';
 const SAMPLE_PROD_REF = 'zyxwvutsrqponmlkjihg';
 
 describe('Staging target deployment safety guard', () => {
-  it('accepts a valid explicit 20-char staging ref with staging.rhyvia.app origin in dry-run mode', () => {
+  it('accepts a valid explicit 20-char staging ref with rhyvia-staging.vercel.app origin in dry-run mode', () => {
     const res = validateStagingTarget({
       projectRef: SAMPLE_STAGING_REF,
       origin: ALLOWED_STAGING_ORIGIN,
@@ -25,7 +25,7 @@ describe('Staging target deployment safety guard', () => {
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.plan.projectRef).toBe(SAMPLE_STAGING_REF);
-      expect(res.plan.origin).toBe('https://staging.rhyvia.app');
+      expect(res.plan.origin).toBe('https://rhyvia-staging.vercel.app');
       expect(res.plan.dryRun).toBe(true);
       expect(res.plan.sqlFiles).toContain('supabase/migrations/202612020001_m3_venue_discovery.sql');
       expect(res.plan.sqlFiles).toContain('supabase/seed.sql');
@@ -61,6 +61,8 @@ describe('Staging target deployment safety guard', () => {
 
   it('rejects production origins and non-staging hosts', () => {
     for (const badOrigin of [
+      'https://rhyvia.fishu.io.vn',
+      'https://staging.rhyvia.app',
       'https://rhyvia.app',
       'https://www.rhyvia.app',
       'http://localhost:3000',
@@ -202,7 +204,7 @@ describe('Staging environment placeholder template (config/staging.env.template.
     expect(raw).not.toContain('sb_secret_');
 
     const vercel = parsed.vercel as { env: Record<string, string> };
-    expect(vercel.env.NEXT_PUBLIC_SITE_URL).toBe('https://staging.rhyvia.app');
+    expect(vercel.env.NEXT_PUBLIC_SITE_URL).toBe('https://rhyvia-staging.vercel.app');
     expect(vercel.env.NEXT_PUBLIC_SUPABASE_URL).toContain('REPLACE_WITH_');
     expect(vercel.env.NEXT_PUBLIC_SUPABASE_ANON_KEY).toContain('REPLACE_WITH_');
 
@@ -210,8 +212,8 @@ describe('Staging environment placeholder template (config/staging.env.template.
       edgeFunctions: { requiredFunctions: string[]; secrets: Record<string, string> };
       auth: { siteUrl: string; redirectAllowlist: string[] };
     };
-    expect(supabase.auth.siteUrl).toBe('https://staging.rhyvia.app');
-    expect(supabase.auth.redirectAllowlist).toContain('https://staging.rhyvia.app/auth/callback');
+    expect(supabase.auth.siteUrl).toBe('https://rhyvia.fishu.io.vn');
+    expect(supabase.auth.redirectAllowlist).toContain('https://rhyvia-staging.vercel.app/auth/callback');
     expect(supabase.auth.redirectAllowlist).toContain('rhyvia-staging://auth/callback');
     expect(supabase.edgeFunctions.requiredFunctions).toEqual([
       'account-delete',
@@ -220,7 +222,7 @@ describe('Staging environment placeholder template (config/staging.env.template.
     ]);
     expect(supabase.edgeFunctions.secrets.PUSH_DRY_RUN).toBe('true');
     expect(supabase.edgeFunctions.secrets.RHYVIA_CANONICAL_ORIGIN).toBe(
-      'https://staging.rhyvia.app'
+      'https://rhyvia.fishu.io.vn'
     );
   });
 });

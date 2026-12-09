@@ -227,9 +227,47 @@ export interface StorageRemovalResult {
   failedPaths: string[];
 }
 
+export interface AccountDeletionReservationResult {
+  allowed: boolean;
+  reserved: boolean;
+  idempotent?: boolean;
+  executionToken?: string | null;
+  generation?: number | null;
+  status?: 'reserved' | 'deleting_auth' | null;
+  reason?: string;
+}
+
+export interface AccountDeletionInFlightResult {
+  updated: boolean;
+  status?: 'reserved' | 'deleting_auth' | null;
+  generation?: number | null;
+  reason?: string;
+}
+
+/** Only an explicit Auth error code establishes that the account is already gone. */
+export function isAuthUserNotFound(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'user_not_found';
+}
+
+/** The finalize RPC returns exactly one row, including after a successful cascade. */
+export function isDeletionFinalized(data: unknown): boolean {
+  if (Array.isArray(data) && data.length !== 1) return false;
+  const row = Array.isArray(data) ? data[0] : data;
+  return (
+    typeof row === 'object' && row !== null &&
+    row.finalized === true &&
+    (row.reason === 'already_cleared' || row.reason === 'finalized')
+  );
+}
+
 export interface AccountDeleteDeps {
-  getProfileRole: (userId: string) => Promise<{ role: 'user' | 'moderator' | 'admin'; is_banned: boolean } | null>;
-  countOtherActiveAdmins: (excludeUserId: string) => Promise<number>;
+  reserveAccountDeletion: (userId: string) => Promise<AccountDeletionReservationResult>;
+  markAccountDeletionInFlight: (
+    userId: string,
+    executionToken: string
+  ) => Promise<AccountDeletionInFlightResult>;
+  releaseAccountDeletionReservation: (userId: string, executionToken: string) => Promise<void>;
+  finalizeAccountDeletionReservation: (userId: string, executionToken: string) => Promise<boolean>;
   listUserStoragePaths: (bucket: 'venue-media' | 'report-media', userId: string) => Promise<string[]>;
   removeStoragePaths: (bucket: 'venue-media' | 'report-media', paths: string[]) => Promise<{ failedPaths: string[] }>;
   enqueueOwnedMediaDeletions?: (userId: string) => Promise<{ queuedCount: number }>;
@@ -255,6 +293,8 @@ export type AccountDeleteOutcome =
         | 'UNAUTHENTICATED'
         | 'VALIDATION_ERROR'
         | 'SOLE_ADMIN_BLOCKED'
+        | 'ACCOUNT_DELETION_IN_PROGRESS'
+        | 'ACCOUNT_DELETION_CONFLICT'
         | 'PARTIAL_STORAGE_CLEANUP';
       message: string;
       retryable: boolean;
@@ -262,14 +302,28 @@ export type AccountDeleteOutcome =
     };
 
 /**
- * Executes account deletion in a strict recovery-safe order:
+ * Executes account deletion in a strict recovery-safe, per-execution fenced order:
  * 1. Verify authenticated caller + explicit "DELETE" confirmation.
- * 2. Guard against deleting the sole remaining active admin.
- * 3. Delete user-owned Storage blobs under `{uid}/` in both buckets BEFORE removing auth.users,
- *    so a transient Storage list or remove failure leaves the account intact and safely retryable.
- * 4. Delete device push tokens.
- * 5. Delete auth.users (cascades profiles, notifications, preferences, votes, confirmations;
- *    ON DELETE SET NULL detaches community threads, posts, reports, change requests, photos, flags).
+ * 2. Atomically reserve a fenced deletion slot (`executionToken`, `generation`) in PostgreSQL
+ *    for EVERY account (active admins, banned admins, moderators, and ordinary users):
+ *    - Active admins require >= 1 other available active admin (`SOLE_ADMIN_BLOCKED`).
+ *    - Overlapping pre-delete requests for the same account fail closed (`ACCOUNT_DELETION_IN_PROGRESS`)
+ *      before any cleanup side effects occur.
+ *    - Retries encountering a non-expiring `'deleting_auth'` row rotate `executionToken` while
+ *      preserving `'deleting_auth'` and re-verifying admin availability.
+ * 3. Pre-delete cleanup (Storage blobs under `{uid}/`, M8 R2 outbox enqueue, dangling DB media
+ *    references, device push tokens):
+ *    - Partial-cleanup semantics: individual storage removals, outbox inserts (`23505` /
+ *      `deletion_status = 'deleted'`), ref scrubbing, and push-token deletes are idempotent on retry.
+ *    - Any definitive failure before `markAccountDeletionInFlight` releases ONLY this execution's
+ *      fenced `'reserved'` slot (`releaseAccountDeletionReservation(userId, executionToken)`).
+ * 4. Atomically promote `(userId, executionToken)` to non-expiring `'deleting_auth'` via
+ *    `markAccountDeletionInFlight()` immediately before Auth deletion. Expired or superseded
+ *    executions fail closed (`ACCOUNT_DELETION_CONFLICT`) before touching `auth.users`.
+ * 5. Delete `auth.users` (cascades `profiles` and `account_deletion_reservations`; `BEFORE DELETE`
+ *    trigger on `profiles` enforces the last-admin invariant even at commit time). If Auth deletion
+ *    fails ambiguously, `'deleting_auth'` is retained fail-closed and never released.
+ * 6. Finalize `(userId, executionToken)` idempotently after confirmed Auth deletion.
  */
 export async function executeAccountDeletion(
   deps: AccountDeleteDeps,
@@ -296,12 +350,19 @@ export async function executeAccountDeletion(
     };
   }
 
-  const profile = await deps.getProfileRole(caller.id);
-
-  // Sole-admin protection: never leave the platform with zero active admins
-  if (profile && profile.role === 'admin' && !profile.is_banned) {
-    const otherAdmins = await deps.countOtherActiveAdmins(caller.id);
-    if (otherAdmins < 1) {
+  // Atomic per-execution fenced deletion reservation serialized at the PostgreSQL layer.
+  const reservation = await deps.reserveAccountDeletion(caller.id);
+  if (!reservation.allowed) {
+    if (reservation.reason === 'deletion_already_in_progress') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ACCOUNT_DELETION_IN_PROGRESS',
+        message: 'An account deletion request is already in progress. Please wait a moment and retry.',
+        retryable: true,
+      };
+    }
+    if (reservation.reason === 'sole_admin_blocked') {
       return {
         ok: false,
         status: 409,
@@ -310,85 +371,158 @@ export async function executeAccountDeletion(
         retryable: false,
       };
     }
+    throw new Error(
+      `ACCOUNT_DELETION_RESERVATION_DENIED:${reservation.reason ?? 'UNKNOWN'}`
+    );
   }
+
+  const executionToken = reservation.executionToken ?? null;
+  const holdsReservation = reservation.reserved === true;
+  if (holdsReservation && !executionToken) {
+    throw new Error('ACCOUNT_DELETION_RESERVATION_MISSING_TOKEN');
+  }
+  const canReleasePreDelete =
+    holdsReservation && executionToken !== null && reservation.status !== 'deleting_auth';
+
+  const releaseReservationSafely = async (): Promise<void> => {
+    if (!canReleasePreDelete || !executionToken) return;
+    try {
+      await deps.releaseAccountDeletionReservation(caller.id, executionToken);
+    } catch {
+      // Preserve the primary failure outcome; pre-delete 'reserved' leases also expire via TTL.
+    }
+  };
 
   const storageCounts = { venueMedia: 0, reportMedia: 0 };
   const failedStoragePaths: string[] = [];
 
-  for (const bucket of ['venue-media', 'report-media'] as const) {
-    let paths: string[];
-    try {
-      paths = await deps.listUserStoragePaths(bucket, caller.id);
-    } catch {
-      failedStoragePaths.push(`${bucket}/${caller.id}/*`);
-      continue;
+  try {
+    for (const bucket of ['venue-media', 'report-media'] as const) {
+      let paths: string[];
+      try {
+        paths = await deps.listUserStoragePaths(bucket, caller.id);
+      } catch {
+        failedStoragePaths.push(`${bucket}/${caller.id}/*`);
+        continue;
+      }
+
+      if (paths.length === 0) continue;
+
+      // Only ever allow deleting files strictly under the caller's own UID prefix
+      const safePaths = paths.filter((p) => p.startsWith(`${caller.id}/`) && !p.includes('..'));
+      if (safePaths.length === 0) continue;
+
+      const { failedPaths } = await deps.removeStoragePaths(bucket, safePaths);
+      const removed = safePaths.length - failedPaths.length;
+      if (bucket === 'venue-media') {
+        storageCounts.venueMedia += removed;
+      } else {
+        storageCounts.reportMedia += removed;
+      }
+      for (const failed of failedPaths) {
+        failedStoragePaths.push(`${bucket}/${failed}`);
+      }
     }
 
-    if (paths.length === 0) continue;
-
-    // Only ever allow deleting files strictly under the caller's own UID prefix
-    const safePaths = paths.filter((p) => p.startsWith(`${caller.id}/`) && !p.includes('..'));
-    if (safePaths.length === 0) continue;
-
-    const { failedPaths } = await deps.removeStoragePaths(bucket, safePaths);
-    const removed = safePaths.length - failedPaths.length;
-    if (bucket === 'venue-media') {
-      storageCounts.venueMedia += removed;
-    } else {
-      storageCounts.reportMedia += removed;
-    }
-    for (const failed of failedPaths) {
-      failedStoragePaths.push(`${bucket}/${failed}`);
-    }
-  }
-
-  // Stop BEFORE deleting auth.users if Storage listing/deletion failed so caller can retry cleanly
-  if (failedStoragePaths.length > 0) {
-    return {
-      ok: false,
-      status: 502,
-      code: 'PARTIAL_STORAGE_CLEANUP',
-      message: 'Some uploaded media could not be removed yet. Please retry account deletion shortly.',
-      retryable: true,
-      failedStoragePaths,
-    };
-  }
-
-  // Enqueue M8 R2/media_objects deletion jobs before deleting auth.users (fail closed on failure)
-  if (deps.enqueueOwnedMediaDeletions) {
-    try {
-      await deps.enqueueOwnedMediaDeletions(caller.id);
-    } catch {
+    // Stop BEFORE deleting auth.users if Storage listing/deletion failed so caller can retry cleanly
+    if (failedStoragePaths.length > 0) {
+      await releaseReservationSafely();
       return {
         ok: false,
         status: 502,
         code: 'PARTIAL_STORAGE_CLEANUP',
-        message: 'Some uploaded media could not be scheduled for deletion yet. Please retry shortly.',
+        message: 'Some uploaded media could not be removed yet. Please retry account deletion shortly.',
         retryable: true,
-        failedStoragePaths: [`media_objects/${caller.id}/*`],
+        failedStoragePaths,
       };
     }
-  }
 
-  // Clear dangling venue_photos / problem_reports media references whose blobs were just deleted (fail closed)
-  if (deps.clearDanglingMediaReferences) {
-    try {
-      await deps.clearDanglingMediaReferences(caller.id);
-    } catch {
-      return {
-        ok: false,
-        status: 502,
-        code: 'PARTIAL_STORAGE_CLEANUP',
-        message: 'Media references could not be cleared yet. Please retry account deletion shortly.',
-        retryable: true,
-        failedStoragePaths: [`media_references/${caller.id}/*`],
-      };
+    // Enqueue M8 R2/media_objects deletion jobs before deleting auth.users (fail closed on failure)
+    if (deps.enqueueOwnedMediaDeletions) {
+      try {
+        await deps.enqueueOwnedMediaDeletions(caller.id);
+      } catch {
+        await releaseReservationSafely();
+        return {
+          ok: false,
+          status: 502,
+          code: 'PARTIAL_STORAGE_CLEANUP',
+          message: 'Some uploaded media could not be scheduled for deletion yet. Please retry shortly.',
+          retryable: true,
+          failedStoragePaths: [`media_objects/${caller.id}/*`],
+        };
+      }
     }
+
+    // Clear dangling venue_photos / problem_reports media references whose blobs were just deleted (fail closed)
+    if (deps.clearDanglingMediaReferences) {
+      try {
+        await deps.clearDanglingMediaReferences(caller.id);
+      } catch {
+        await releaseReservationSafely();
+        return {
+          ok: false,
+          status: 502,
+          code: 'PARTIAL_STORAGE_CLEANUP',
+          message: 'Media references could not be cleared yet. Please retry account deletion shortly.',
+          retryable: true,
+          failedStoragePaths: [`media_references/${caller.id}/*`],
+        };
+      }
+    }
+
+    await deps.deleteUserPushTokens(caller.id);
+
+    // Promote this fenced execution to non-expiring 'deleting_auth' immediately before auth deletion.
+    // Only skipped when profile was already absent (idempotent post-delete retry).
+    if (holdsReservation && executionToken) {
+      const inFlight = await deps.markAccountDeletionInFlight(caller.id, executionToken);
+      if (!inFlight.updated) {
+        if (inFlight.reason === 'sole_admin_blocked') {
+          await releaseReservationSafely();
+          return {
+            ok: false,
+            status: 409,
+            code: 'SOLE_ADMIN_BLOCKED',
+            message: 'Assign another active admin before deleting the sole admin account.',
+            retryable: false,
+          };
+        }
+        // Reservation expired or superseded by a newer execution_token: never release the newer owner.
+        return {
+          ok: false,
+          status: 409,
+          code: 'ACCOUNT_DELETION_CONFLICT',
+          message: 'Account deletion reservation expired or was superseded. Please retry.',
+          retryable: true,
+        };
+      }
+    }
+  } catch (err) {
+    await releaseReservationSafely();
+    throw err;
   }
 
-  await deps.deleteUserPushTokens(caller.id);
-
+  // Irreversible auth deletion: if this throws or times out, outcome is ambiguous so we
+  // intentionally DO NOT release the 'deleting_auth' reservation.
   const authResult = await deps.deleteAuthUser(caller.id);
+
+  if (authResult.deleted !== true) throw new Error('ACCOUNT_DELETION_AUTH_UNCONFIRMED');
+
+  // Never release the in-flight fence on an ambiguous result or RPC failure.
+  if (holdsReservation && executionToken) {
+    const finalized = await deps.finalizeAccountDeletionReservation(caller.id, executionToken);
+    if (finalized !== true) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ACCOUNT_DELETION_CONFLICT',
+        message: 'Account deletion could not be confirmed. Please retry.',
+        retryable: true,
+      };
+    }
+  }
+
   return {
     ok: true,
     status: 200,

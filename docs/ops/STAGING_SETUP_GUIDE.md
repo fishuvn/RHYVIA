@@ -58,7 +58,7 @@ Because Supabase Auth URL configuration and SMTP are **project-wide** on `dfngyb
   - `http://localhost:3000/auth/callback`
   - `http://localhost:3000/auth/reset-password`
   - Mobile custom schemes (`rhyvia-staging://auth/callback`, `rhyvia-dev://auth/callback`, and production mobile scheme when mobile releases)
-- **Site URL:** `https://rhyvia-staging.vercel.app` during staging-only validation; switch to `https://rhyvia.fishu.io.vn` at owner-approved production cutover.
+- **Site URL (Immutable Production Canonical):** Always keep Supabase Auth `Site URL` set to `https://rhyvia.fishu.io.vn`. Never change the global `Site URL` to staging, Preview, localhost, or a deployment-specific Vercel hostname; use explicit environment-specific redirect URLs (`emailRedirectTo` / `redirectTo`) from the allowlist above instead.
 - **Transactional SMTP (Existing TinoMail on `fishu.io.vn`):**
   - Uses existing TinoMail SMTP (`smtp.tino.vn:587`, STARTTLS, sender `RHYVIA <noreply@fishu.io.vn>`).
   - GoTrue enforces `30` emails/hour and a `60s` per-user cooldown across all environments sharing `dfngybicrsbgbdwcefin`. Never run automated signup/reset load tests against `dfngybicrsbgbdwcefin`; restrict manual email QA strictly to owner-controlled mailboxes so zero bounces hit `fishu.io.vn`.
@@ -78,7 +78,7 @@ Functions located under `supabase/functions/` and deployed on `dfngybicrsbgbdwce
 Shared-project Edge Function rules:
 - Do **not** configure separate second-project Edge Function secrets or redeploy functions without owner approval.
 - Keep `PUSH_DRY_RUN=true` until explicit mobile push launch approval.
-- Optional origin guard: `RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS` (and `RHYVIA_STAGING_TEST_USER_IDS` allowlist) can restrict destructive `account-delete` invocations originating from `https://rhyvia-staging.vercel.app` when enabled by the owner.
+- Defense-in-depth origin guard (NOT database isolation): `RHYVIA_ACCOUNT_LIFECYCLE_BLOCKED_ORIGINS` (and optional `RHYVIA_STAGING_TEST_USER_IDS` allowlist) only restricts browser requests carrying a matching `Origin` or `Referer` header (e.g., `https://rhyvia-staging.vercel.app`). It does **not** isolate the shared `dfngybicrsbgbdwcefin` database, does **not** block requests without `Origin`/`Referer` headers (such as native mobile clients or direct HTTP tools), and test-account allowlisting does not establish database isolation. Provisioning a separate Supabase staging project is a long-term architecture option requiring explicit owner authorization, not a substitute for these shared-project controls today.
 
 ---
 
@@ -109,7 +109,7 @@ All 14 SQL migrations (`202611290001` through `202612050001`) are verified in `s
 **Mandatory Safety Rules:**
 1. **Never run rollback drills against `dfngybicrsbgbdwcefin`.** Execute paired down-migration and DR drills strictly in ephemeral local Docker containers (`PG_TEST_IMAGE=postgis/postgis:17-3.5-alpine npm run test:db-security` and `npm run test:dr-drill`).
 2. **Future shared-DB migrations:** Require (a) verified pre-migration encrypted backup + local PG 17 restore check, (b) explicit owner approval, and (c) coordinated Web + Edge Function deployment so clients and schema never drift.
-3. Note: [`scripts/staging-migrate.mjs`](../../scripts/staging-migrate.mjs) and [`config/staging.env.template.json`](../../config/staging.env.template.json) remain repo guard utilities that reject production/shared refs by design; do not bypass their guards against `dfngybicrsbgbdwcefin`.
+3. Note: [`scripts/staging-migrate.mjs`](../../scripts/staging-migrate.mjs) and [`config/staging.env.template.json`](../../config/staging.env.template.json) are fail-closed guard utilities designed for a hypothetical dedicated staging project ref; **no separate staging Supabase database currently exists** (`dfngybicrsbgbdwcefin` is the sole shared production-impacting database). Do not bypass those guards against `dfngybicrsbgbdwcefin` and do not assume any "staging migration" is isolated from production.
 
 ---
 
@@ -132,5 +132,6 @@ Run read-only HTTP checks after an owner-approved staging deployment (zero destr
 ## 8. Vercel Deployment Branch Constraints
 
 - **Self-hosted typography:** `app/layout.tsx` loads Bricolage Grotesque, Public Sans, and JetBrains Mono from local variable `.woff2` assets in `app/fonts/` via `next/font/local` (zero build-time `next/font/google` network calls).
-- **Auto-deploy gating:** `vercel.json` sets `git.deploymentEnabled.staging = false`, and `rhyvia-staging` Dashboard settings govern which branch/commit deploys to `https://rhyvia-staging.vercel.app`. Always verify the deployed commit SHA before running staging smoke checks.
+- **Staging deployments** follow the `staging` branch on `rhyvia-staging`. Its ignored-build command skips other branches. Keep the staging branch's `vercel.json` free of the staging deployment block when integrating updates from `main`. Verify the live staging alias and commit SHA before smoke checks.
+- **Shared backend** changes require the separate release procedure in Section 6. A web deployment does not apply migrations or deploy Edge Functions.
 - `main` remains the Production branch and is never deployed by staging runs.
