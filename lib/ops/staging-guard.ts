@@ -12,7 +12,7 @@ export interface StagingGuardInput {
 
 export interface StagingExecutionPlan {
   projectRef: string;
-  origin: 'https://staging.rhyvia.app';
+  origin: 'https://rhyvia-staging.vercel.app';
   operation: StagingOperation;
   dryRun: boolean;
   sqlFiles: readonly string[];
@@ -32,7 +32,7 @@ export type StagingGuardErrorCode =
   | 'INVALID_OPERATION'
   | 'CONFIRMATION_MISMATCH';
 
-export const ALLOWED_STAGING_ORIGIN = 'https://staging.rhyvia.app' as const;
+export const ALLOWED_STAGING_ORIGIN = 'https://rhyvia-staging.vercel.app' as const;
 
 /**
  * Project refs observed in local developer configs whose cloud environment
@@ -61,6 +61,7 @@ const OPERATION_SQL_FILES: Record<StagingOperation, readonly string[]> = {
     'supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql',
     'supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql',
     'supabase/migrations/202612050001_gate_e_a3_public_privacy_hardening.sql',
+    'supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql',
     'supabase/seed.sql',
   ],
   'rollback-m3': ['supabase/rollbacks/20261202_m3_venue_discovery_down.sql'],
@@ -76,6 +77,7 @@ const OPERATION_SQL_FILES: Record<StagingOperation, readonly string[]> = {
     'supabase/migrations/202612040002_gate_e2_3_outbox_bucket_scoping.sql',
     'supabase/migrations/202612040003_gate_e_media_deletion_auth_hardening.sql',
     'supabase/migrations/202612050001_gate_e_a3_public_privacy_hardening.sql',
+    'supabase/migrations/202612080001_gate_e_atomic_admin_delete_reservation.sql',
   ],
 };
 
