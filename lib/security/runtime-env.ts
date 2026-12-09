@@ -2,7 +2,7 @@
  * Shared-environment runtime safety guards (Gate E2.3 — R-03).
  *
  * RHYVIA intentionally operates both staging (https://rhyvia-staging.vercel.app)
- * and production (https://rhyvia.app) web deployments against one shared
+ * and production (https://rhyvia.fishu.io.vn) web deployments against one shared
  * Supabase project (`dfngybicrsbgbdwcefin`).
  *
  * IMPORTANT: Application-level flags do NOT provide database isolation.
@@ -34,10 +34,13 @@ function clean(value: string | undefined): string {
 }
 
 function parseOriginHostname(rawUrl: string): string | null {
-  if (!rawUrl) return null;
+  if (!rawUrl || rawUrl.includes('@')) return null;
   try {
     const normalized = rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`;
-    return new URL(normalized).hostname.toLowerCase();
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.hostname.toLowerCase();
   } catch {
     return null;
   }
@@ -49,6 +52,7 @@ const STAGING_HOSTNAMES = new Set<string>([
 ]);
 
 const PRODUCTION_HOSTNAMES = new Set<string>([
+  'rhyvia.fishu.io.vn',
   'rhyvia.app',
   'www.rhyvia.app',
 ]);
@@ -56,9 +60,16 @@ const PRODUCTION_HOSTNAMES = new Set<string>([
 export function resolveAppEnvironment(
   env: Record<string, string | undefined> = process.env
 ): RhyviaAppEnvironment {
-  const siteHost = parseOriginHostname(clean(env.NEXT_PUBLIC_SITE_URL));
-  const vercelProdHost = parseOriginHostname(clean(env.VERCEL_PROJECT_PRODUCTION_URL));
-  const vercelHost = parseOriginHostname(clean(env.VERCEL_URL));
+  const rawSiteUrl = clean(env.NEXT_PUBLIC_SITE_URL);
+  const rawVercelProdUrl = clean(env.VERCEL_PROJECT_PRODUCTION_URL);
+  const rawVercelUrl = clean(env.VERCEL_URL);
+  const siteHost = parseOriginHostname(rawSiteUrl);
+  const vercelProdHost = parseOriginHostname(rawVercelProdUrl);
+  const vercelHost = parseOriginHostname(rawVercelUrl);
+  const hasMalformedHost =
+    (rawSiteUrl.length > 0 && !siteHost) ||
+    (rawVercelProdUrl.length > 0 && !vercelProdHost) ||
+    (rawVercelUrl.length > 0 && !vercelHost);
   const candidateHosts = [siteHost, vercelProdHost, vercelHost].filter((h): h is string =>
     Boolean(h)
   );
@@ -85,10 +96,11 @@ export function resolveAppEnvironment(
       return 'staging';
     }
     if (serverExplicit === 'production') {
-      // Conflicting non-production Vercel or local development runtime -> fail closed to 'staging'
+      // Conflicting non-production Vercel/public/dev signal, malformed URL, or non-production host -> fail closed to 'staging'
       if (
-        vercelEnv === 'preview' ||
-        vercelEnv === 'development' ||
+        hasMalformedHost ||
+        (vercelEnv && vercelEnv !== 'production') ||
+        (publicExplicit && publicExplicit !== 'production') ||
         nodeEnv === 'development' ||
         (vercelProdHost && !PRODUCTION_HOSTNAMES.has(vercelProdHost)) ||
         (siteHost && !PRODUCTION_HOSTNAMES.has(siteHost))
@@ -101,13 +113,16 @@ export function resolveAppEnvironment(
   }
 
   // 3. Trusted Vercel deployment environment takes precedence over VERCEL_PROJECT_PRODUCTION_URL
-  //    and NEXT_PUBLIC_SITE_URL (Vercel injects VERCEL_PROJECT_PRODUCTION_URL=rhyvia.app on
-  //    every Preview deployment of the production project!).
+  //    and NEXT_PUBLIC_SITE_URL (Vercel injects VERCEL_PROJECT_PRODUCTION_URL on every
+  //    Preview deployment of the production project).
   if (vercelEnv) {
     if (vercelEnv === 'preview') return 'staging';
     if (vercelEnv === 'development') return 'development';
     if (vercelEnv === 'production') {
-      // Fail closed if NEXT_PUBLIC_APP_ENV declares non-production or host is unrecognized
+      // Fail closed if NEXT_PUBLIC_APP_ENV declares non-production, local dev, or host is malformed/unrecognized
+      if (hasMalformedHost || nodeEnv === 'development') {
+        return 'staging';
+      }
       if (publicExplicit && publicExplicit !== 'production') {
         return 'staging';
       }
@@ -148,7 +163,12 @@ export function resolveAppEnvironment(
   }
 
   // 6. Non-Vercel production Node host with verified production NEXT_PUBLIC_SITE_URL
-  if (siteHost && PRODUCTION_HOSTNAMES.has(siteHost)) {
+  if (
+    !hasMalformedHost &&
+    siteHost &&
+    PRODUCTION_HOSTNAMES.has(siteHost) &&
+    (!vercelProdHost || PRODUCTION_HOSTNAMES.has(vercelProdHost))
+  ) {
     return 'production';
   }
 
