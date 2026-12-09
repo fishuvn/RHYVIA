@@ -107,6 +107,47 @@ const MIN_CABINET_OPTIONS = [0, 2, 5, 10] as const;
 const VENUE_DETAIL_MIN_ZOOM = 14.5;
 const CLUSTER_MEMBER_MIN_ZOOM = 15;
 const GPS_PRIVACY_GUARD_KM = 2;
+// Standard-accuracy one-shot request suited for 5–100km nearby venue discovery on desktop & mobile.
+const GEOLOCATION_REQUEST_OPTIONS: PositionOptions = {
+  enableHighAccuracy: false,
+  maximumAge: 300_000,
+  timeout: 8_000,
+};
+// Defensive client-side bound strictly above `timeout` in case a browser never invokes either callback.
+const GEOLOCATION_WATCHDOG_MS = 9_500;
+const GEOLOCATION_CODE_PERMISSION_DENIED = 1;
+const GEOLOCATION_CODE_POSITION_UNAVAILABLE = 2;
+const GEOLOCATION_CODE_TIMEOUT = 3;
+
+type LocationErrorKind =
+  | 'permission_denied'
+  | 'position_unavailable'
+  | 'timeout'
+  | 'insecure_context'
+  | 'unsupported'
+  | 'invalid_coordinates'
+  | 'unknown';
+
+type GeolocationPermissionDiagnostic = PermissionState | 'unavailable';
+
+interface LocationDiagnostics {
+  permissionState: GeolocationPermissionDiagnostic;
+  errorCode: number | null;
+  elapsedMs: number;
+}
+
+interface LocationErrorState {
+  kind: LocationErrorKind;
+  title: string;
+  message: string;
+  diagnostics?: LocationDiagnostics;
+}
+
+function formatDiagnosticElapsed(elapsedMs: number): string {
+  const bounded = Math.max(0, Math.round(elapsedMs));
+  if (bounded < 1_000) return `${bounded}ms`;
+  return `${(bounded / 1_000).toFixed(1)}s`;
+}
 const STATUS_FILTER_OPTIONS: ReadonlyArray<{
   value: VenueStatus | 'all' | null;
   label: string;
@@ -199,16 +240,42 @@ function shouldBlockCameraForGpsPrivacy(
   return isNearGpsLocation({ lat: camera.center[1], lng: camera.center[0] }, gps);
 }
 
-function geolocationErrorMessage(error: GeolocationPositionError): string {
+function classifyGeolocationError(
+  error: Pick<GeolocationPositionError, 'code'>,
+  diagnostics?: LocationDiagnostics
+): LocationErrorState {
   switch (error.code) {
-    case error.PERMISSION_DENIED:
-      return 'Location permission was denied. Enable browser location access or search by city above.';
-    case error.POSITION_UNAVAILABLE:
-      return 'Your current position could not be determined. Try moving outdoors or searching by city.';
-    case error.TIMEOUT:
-      return 'Location request timed out. Try again or search by city above.';
+    case GEOLOCATION_CODE_PERMISSION_DENIED:
+      return {
+        kind: 'permission_denied',
+        title: 'Location permission denied',
+        message:
+          'Allow location access for this site in your browser and OS settings, then retry, or search by city.',
+        diagnostics,
+      };
+    case GEOLOCATION_CODE_POSITION_UNAVAILABLE:
+      return {
+        kind: 'position_unavailable',
+        title: 'Location unavailable',
+        message:
+          'Your browser could not determine a position from this device right now. Retry or search by city instead.',
+        diagnostics,
+      };
+    case GEOLOCATION_CODE_TIMEOUT:
+      return {
+        kind: 'timeout',
+        title: 'Location timed out',
+        message:
+          'Location acquisition timed out after permission was granted. Retry or search by city instead.',
+        diagnostics,
+      };
     default:
-      return 'Unable to read your location right now.';
+      return {
+        kind: 'unknown',
+        title: 'Location unavailable',
+        message: 'Unable to read your location right now. Retry or search by city instead.',
+        diagnostics,
+      };
   }
 }
 
@@ -242,7 +309,8 @@ export function MapExplorer({
   const [locationStatus, setLocationStatus] = useState<'idle' | 'locating' | 'ready' | 'error'>(
     'idle'
   );
-  const [locationError, setLocationError] = useState<string | null>(null);
+  const [awaitingLocationPermission, setAwaitingLocationPermission] = useState(false);
+  const [locationError, setLocationError] = useState<LocationErrorState | null>(null);
   const [userLocation, setUserLocation] = useState<UserGpsLocation | null>(null);
   const [searchMode, setSearchMode] = useState<'bounds' | 'nearby'>('bounds');
 
@@ -280,6 +348,7 @@ export function MapExplorer({
   const [showAllGames, setShowAllGames] = useState(false);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchedViewportRef = useRef<{ bounds: ViewportBounds; zoom: number } | null>(null);
   const searchModeRef = useRef<'bounds' | 'nearby'>(searchMode);
   const userLocationRef = useRef<UserGpsLocation | null>(userLocation);
@@ -289,6 +358,59 @@ export function MapExplorer({
   const hasUserInteractedRef = useRef(false);
   const lastSafeCameraRef = useRef<PersistedMapCamera | null>(null);
   const cameraProvenanceRef = useRef<MapCameraProvenance>('default');
+  const isMountedRef = useRef(true);
+  const locationRequestIdRef = useRef(0);
+  const locationWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const locationPermissionCleanupRef = useRef<(() => void) | null>(null);
+
+  const clearLocationAttemptResources = useCallback(() => {
+    if (locationWatchdogRef.current !== null) {
+      clearTimeout(locationWatchdogRef.current);
+      locationWatchdogRef.current = null;
+    }
+    if (locationPermissionCleanupRef.current !== null) {
+      locationPermissionCleanupRef.current();
+      locationPermissionCleanupRef.current = null;
+    }
+  }, []);
+
+  const invalidatePendingLocationRequest = useCallback(
+    (options?: { clearError?: boolean }) => {
+      locationRequestIdRef.current += 1;
+      clearLocationAttemptResources();
+      if (!isMountedRef.current) return;
+      setAwaitingLocationPermission(false);
+      setLocationStatus((prev) =>
+        prev === 'locating' ? (userLocationRef.current ? 'ready' : 'idle') : prev
+      );
+      if (options?.clearError) {
+        setLocationError(null);
+      }
+    },
+    [clearLocationAttemptResources]
+  );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      locationRequestIdRef.current += 1;
+      clearLocationAttemptResources();
+    };
+  }, [clearLocationAttemptResources]);
+
+  const focusCitySearch = useCallback(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setMobilePanelOpen(true);
+    }
+    const input = searchInputRef.current;
+    if (input) {
+      input.focus();
+      if (input.value.length > 0 && typeof input.select === 'function') {
+        input.select();
+      }
+    }
+  }, []);
 
   const markUserInteraction = useCallback(() => {
     hasUserInteractedRef.current = true;
@@ -526,6 +648,7 @@ export function MapExplorer({
   // Commit current map viewport as the searched area
   const handleSearchThisArea = useCallback(() => {
     if (!liveViewport) return;
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'user';
     searchModeRef.current = 'bounds';
     setSearchMode('bounds');
@@ -546,76 +669,248 @@ export function MapExplorer({
       setCameraRevision((rev) => rev + 1);
     }
     setRefreshNonce((n) => n + 1);
-  }, [liveViewport]);
+  }, [liveViewport, invalidatePendingLocationRequest]);
 
   // One-shot foreground Locate Me via navigator.geolocation.getCurrentPosition
   const locateMeOnce = useCallback(() => {
+    const requestId = locationRequestIdRef.current + 1;
+    locationRequestIdRef.current = requestId;
+    clearLocationAttemptResources();
+
+    const revealMobileError = () => {
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setMobilePanelOpen(true);
+      }
+    };
+
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      setAwaitingLocationPermission(false);
       setLocationStatus('error');
-      setLocationError(
-        'Location requires HTTPS (or localhost). Search by city above while testing on a local network.'
-      );
-      setMobilePanelOpen(true);
+      setLocationError({
+        kind: 'insecure_context',
+        title: 'HTTPS required for location',
+        message:
+          'Location requires HTTPS (or localhost). Search by city above while testing on a local network.',
+      });
+      revealMobileError();
       return;
     }
 
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setAwaitingLocationPermission(false);
       setLocationStatus('error');
-      setLocationError('Geolocation is not supported in this browser. Search by city instead.');
-      setMobilePanelOpen(true);
+      setLocationError({
+        kind: 'unsupported',
+        title: 'Location unsupported',
+        message: 'Geolocation is not supported in this browser. Search by city instead.',
+      });
+      revealMobileError();
       return;
     }
 
-    setLocationStatus('locating');
-    setLocationError(null);
-    setActivePlaceLabel(null);
+    const requestStartedAt = Date.now();
+    let acquisitionStartedAt: number | null = null;
+    let resolvedPermissionState: GeolocationPermissionDiagnostic | null = null;
+    let settled = false;
 
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const lat = position.coords.latitude;
-        const lng = position.coords.longitude;
-        const accuracyMeters = Number.isFinite(position.coords.accuracy)
-          ? Math.round(position.coords.accuracy)
-          : null;
+    const isCurrentAttempt = () =>
+      !settled && isMountedRef.current && locationRequestIdRef.current === requestId;
 
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-          setLocationStatus('error');
-          setLocationError('Received invalid location coordinates.');
+    const armAcquisitionWatchdog = (startedAt: number) => {
+      if (locationWatchdogRef.current !== null) {
+        clearTimeout(locationWatchdogRef.current);
+        locationWatchdogRef.current = null;
+      }
+      const remainingMs = Math.max(0, GEOLOCATION_WATCHDOG_MS - (Date.now() - startedAt));
+      locationWatchdogRef.current = setTimeout(() => {
+        if (!isCurrentAttempt()) {
           return;
         }
-
-        const nextLocation: UserGpsLocation = { lat, lng, accuracyMeters };
-        cameraProvenanceRef.current = 'gps';
-        searchModeRef.current = 'nearby';
-        userLocationRef.current = nextLocation;
-        setUserLocation(nextLocation);
-        setLocationStatus('ready');
-        setLocationError(null);
-        setSearchMode('nearby');
-        setAreaDirty(false);
-        setSelectedClusterId(null);
-
-        const zoomForRadius =
-          radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
-        triggerFlyTo(lat, lng, { zoom: zoomForRadius });
-      },
-      (error) => {
+        settled = true;
+        locationRequestIdRef.current += 1;
+        clearLocationAttemptResources();
+        setAwaitingLocationPermission(false);
         setLocationStatus('error');
-        setLocationError(geolocationErrorMessage(error));
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 30_000,
-        timeout: 12_000,
+        setLocationError(
+          classifyGeolocationError(
+            { code: GEOLOCATION_CODE_TIMEOUT },
+            {
+              permissionState: resolvedPermissionState ?? 'granted',
+              errorCode: GEOLOCATION_CODE_TIMEOUT,
+              elapsedMs: Math.max(0, Math.round(Date.now() - startedAt)),
+            }
+          )
+        );
+        revealMobileError();
+      }, remainingMs);
+    };
+
+    // Preserve current map, viewport, and selected place until valid coordinates arrive.
+    setLocationStatus('locating');
+    setLocationError(null);
+    setAwaitingLocationPermission(false);
+
+    // Observe geolocation permission state concurrently without delaying the synchronous user-gesture call.
+    // The client-side acquisition watchdog only arms once permission is confirmed `'granted'` so a slow
+    // browser permission prompt never triggers a false acquisition timeout.
+    if (typeof navigator.permissions?.query === 'function') {
+      try {
+        void navigator.permissions
+          .query({ name: 'geolocation' })
+          .then((permissionStatus) => {
+            if (!isCurrentAttempt()) return;
+            resolvedPermissionState = permissionStatus.state;
+
+            if (permissionStatus.state === 'granted') {
+              setAwaitingLocationPermission(false);
+              acquisitionStartedAt = requestStartedAt;
+              armAcquisitionWatchdog(requestStartedAt);
+              return;
+            }
+
+            if (permissionStatus.state === 'prompt') {
+              setAwaitingLocationPermission(true);
+              if (typeof permissionStatus.addEventListener === 'function') {
+                const handlePermissionChange = () => {
+                  if (!isCurrentAttempt()) return;
+                  resolvedPermissionState = permissionStatus.state;
+                  if (permissionStatus.state === 'granted') {
+                    setAwaitingLocationPermission(false);
+                    const grantedAt = Date.now();
+                    acquisitionStartedAt = grantedAt;
+                    armAcquisitionWatchdog(grantedAt);
+                  } else if (permissionStatus.state === 'denied') {
+                    setAwaitingLocationPermission(false);
+                    clearLocationAttemptResources();
+                  }
+                };
+                permissionStatus.addEventListener('change', handlePermissionChange);
+                locationPermissionCleanupRef.current = () => {
+                  permissionStatus.removeEventListener('change', handlePermissionChange);
+                };
+              }
+            }
+          })
+          .catch(() => {
+            if (!isCurrentAttempt()) return;
+            resolvedPermissionState = 'unavailable';
+          });
+      } catch {
+        resolvedPermissionState = 'unavailable';
       }
-    );
-  }, [radiusKm, triggerFlyTo]);
+    }
+
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          if (!isCurrentAttempt()) {
+            return;
+          }
+          settled = true;
+          clearLocationAttemptResources();
+          setAwaitingLocationPermission(false);
+
+          const lat = position.coords.latitude;
+          const lng = position.coords.longitude;
+          const accuracyMeters = Number.isFinite(position.coords.accuracy)
+            ? Math.round(position.coords.accuracy)
+            : null;
+
+          if (
+            !Number.isFinite(lat) ||
+            !Number.isFinite(lng) ||
+            lat < -90 ||
+            lat > 90 ||
+            lng < -180 ||
+            lng > 180
+          ) {
+            setLocationStatus('error');
+            setLocationError({
+              kind: 'invalid_coordinates',
+              title: 'Location unavailable',
+              message: 'Received invalid location coordinates. Retry or search by city instead.',
+              diagnostics: {
+                permissionState: resolvedPermissionState ?? 'granted',
+                errorCode: null,
+                elapsedMs: Math.max(
+                  0,
+                  Math.round(Date.now() - (acquisitionStartedAt ?? requestStartedAt))
+                ),
+              },
+            });
+            revealMobileError();
+            return;
+          }
+
+          const nextLocation: UserGpsLocation = { lat, lng, accuracyMeters };
+          cameraProvenanceRef.current = 'gps';
+          searchModeRef.current = 'nearby';
+          userLocationRef.current = nextLocation;
+          setUserLocation(nextLocation);
+          setActivePlaceLabel(null);
+          setLocationStatus('ready');
+          setLocationError(null);
+          setSearchMode('nearby');
+          setAreaDirty(false);
+          setSelectedClusterId(null);
+
+          const zoomForRadius =
+            radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
+          triggerFlyTo(lat, lng, { zoom: zoomForRadius });
+        },
+        (error) => {
+          if (!isCurrentAttempt()) {
+            return;
+          }
+          settled = true;
+          clearLocationAttemptResources();
+          setAwaitingLocationPermission(false);
+          const numericCode =
+            typeof error.code === 'number' && Number.isFinite(error.code) ? error.code : null;
+          const permissionState: GeolocationPermissionDiagnostic =
+            resolvedPermissionState ??
+            (numericCode === GEOLOCATION_CODE_PERMISSION_DENIED ? 'denied' : 'unavailable');
+          const elapsedOrigin = acquisitionStartedAt ?? requestStartedAt;
+          setLocationStatus('error');
+          setLocationError(
+            classifyGeolocationError(error, {
+              permissionState,
+              errorCode: numericCode,
+              elapsedMs: Math.max(0, Math.round(Date.now() - elapsedOrigin)),
+            })
+          );
+          revealMobileError();
+        },
+        GEOLOCATION_REQUEST_OPTIONS
+      );
+    } catch {
+      if (!isCurrentAttempt()) {
+        return;
+      }
+      settled = true;
+      clearLocationAttemptResources();
+      setAwaitingLocationPermission(false);
+      setLocationStatus('error');
+      setLocationError(
+        classifyGeolocationError(
+          { code: 0 },
+          {
+            permissionState: resolvedPermissionState ?? 'unavailable',
+            errorCode: null,
+            elapsedMs: Math.max(0, Math.round(Date.now() - requestStartedAt)),
+          }
+        )
+      );
+      revealMobileError();
+    }
+  }, [clearLocationAttemptResources, radiusKm, triggerFlyTo]);
 
   const handleReturnToUserLocation = useCallback(() => {
     if (!userLocation) {
       locateMeOnce();
       return;
     }
+    invalidatePendingLocationRequest({ clearError: true });
     cameraProvenanceRef.current = 'gps';
     searchModeRef.current = 'nearby';
     setSearchMode('nearby');
@@ -623,9 +918,10 @@ export function MapExplorer({
     const zoomForRadius =
       radiusKm <= 5 ? 13 : radiusKm <= 15 ? 11.5 : radiusKm <= 50 ? 10 : 8.5;
     triggerFlyTo(userLocation.lat, userLocation.lng, { zoom: zoomForRadius });
-  }, [userLocation, locateMeOnce, radiusKm, triggerFlyTo]);
+  }, [userLocation, locateMeOnce, invalidatePendingLocationRequest, radiusKm, triggerFlyTo]);
 
   const handleClearNearbyMode = useCallback(() => {
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'default';
     searchModeRef.current = 'bounds';
     setSearchMode('bounds');
@@ -633,7 +929,7 @@ export function MapExplorer({
       setSearchedViewport({ bounds: liveViewport.bounds, zoom: liveViewport.zoom });
       setAreaDirty(false);
     }
-  }, [liveViewport]);
+  }, [liveViewport, invalidatePendingLocationRequest]);
 
   // Auto-trigger one-shot Locate Me when arriving with ?nearby=1
   useEffect(() => {
@@ -1009,13 +1305,14 @@ export function MapExplorer({
         setSelectedVenueId(null);
         setSelectedClusterId(marker.id);
       } else {
+        invalidatePendingLocationRequest();
         cameraProvenanceRef.current = 'venue';
         setSelectedClusterId(null);
         setSelectedVenueId(marker.venueId);
         triggerFlyTo(marker.lat, marker.lng, { minZoom: VENUE_DETAIL_MIN_ZOOM });
       }
     },
-    [markUserInteraction, triggerFlyTo]
+    [invalidatePendingLocationRequest, markUserInteraction, triggerFlyTo]
   );
 
   const handleZoomIntoCluster = useCallback(
@@ -1038,6 +1335,7 @@ export function MapExplorer({
 
   const handleSelectSuggestion = (place: GeocodeSuggestion) => {
     markUserInteraction();
+    invalidatePendingLocationRequest({ clearError: true });
     cameraProvenanceRef.current = 'place';
     searchModeRef.current = 'bounds';
     setSearchMode('bounds');
@@ -1079,6 +1377,7 @@ export function MapExplorer({
 
   const handleSelectVenueFromList = (venue: MapVenueItem) => {
     markUserInteraction();
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'venue';
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
@@ -1090,6 +1389,7 @@ export function MapExplorer({
 
   const handleSelectVenueFromCluster = (venue: MapVenueItem) => {
     markUserInteraction();
+    invalidatePendingLocationRequest();
     cameraProvenanceRef.current = 'venue';
     setSelectedClusterId(null);
     setSelectedVenueId(venue.id);
@@ -1192,6 +1492,7 @@ export function MapExplorer({
                 aria-hidden="true"
               />
               <Input
+                ref={searchInputRef}
                 id="map-place-search"
                 type="text"
                 role="combobox"
@@ -1396,14 +1697,71 @@ export function MapExplorer({
               </div>
             ) : null}
 
-            {locationError ? (
-              <p
-                role="alert"
-                className="flex items-start gap-1.5 rounded-md border border-broken/25 bg-broken-bg px-2.5 py-1.5 text-xs text-broken"
-              >
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{locationError}</span>
+            {locationStatus === 'locating' && awaitingLocationPermission ? (
+              <p role="status" className="text-xs text-ink-secondary">
+                Waiting for browser location permission...
               </p>
+            ) : null}
+
+            {locationError ? (
+              <div
+                role="alert"
+                data-error-kind={locationError.kind}
+                data-permission-state={locationError.diagnostics?.permissionState}
+                data-error-code={
+                  locationError.diagnostics?.errorCode != null
+                    ? String(locationError.diagnostics.errorCode)
+                    : undefined
+                }
+                data-elapsed-ms={
+                  locationError.diagnostics != null
+                    ? String(locationError.diagnostics.elapsedMs)
+                    : undefined
+                }
+                className="space-y-2 rounded-md border border-broken/25 bg-broken-bg px-2.5 py-2 text-xs text-broken"
+              >
+                <div className="flex items-start gap-1.5">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">{locationError.title}</p>
+                    <p>{locationError.message}</p>
+                    {locationError.diagnostics ? (
+                      <p className="font-mono text-[11px] tabular-nums opacity-85">
+                        Permission: {locationError.diagnostics.permissionState}
+                        {locationError.diagnostics.errorCode !== null
+                          ? ` · Code: ${locationError.diagnostics.errorCode}`
+                          : ''}
+                        {' · '}
+                        {formatDiagnosticElapsed(locationError.diagnostics.elapsedMs)}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 pl-5">
+                  {locationError.kind !== 'insecure_context' &&
+                  locationError.kind !== 'unsupported' ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={locateMeOnce}
+                      disabled={locationStatus === 'locating'}
+                      className="h-7 px-2.5 text-xs"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      Retry
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={focusCitySearch}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    <Search className="h-3 w-3" aria-hidden="true" />
+                    Search by city
+                  </Button>
+                </div>
+              </div>
             ) : null}
           </div>
 

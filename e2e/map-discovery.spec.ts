@@ -381,4 +381,221 @@ test.describe('RHYVIA Web Map Discovery (Real Chromium + MapLibre GL)', () => {
     await expect(page.getByText('Verified Zero Osaka')).toBeVisible();
     await expect(page.getByText('Unconfirmed Seoul Arcade')).toBeVisible();
   });
+
+  test('supports desktop Locate Me with standard accuracy, preserves geolocation=(self), and handles timeout/retry, permission denial, and stale callbacks', async ({
+    browser,
+  }) => {
+    // 1. Simulated desktop location success: standard accuracy, nearby query, no URL/storage coordinate leak
+    {
+      const context = await browser.newContext({
+        permissions: ['geolocation'],
+        geolocation: { latitude: 35.6619, longitude: 139.6987, accuracy: 80 },
+      });
+      const page = await context.newPage();
+      await installVenueApiMocks(page, { truncated: false });
+
+      const nearbyRequests: string[] = [];
+      await page.route('**/api/venues/nearby**', async (route) => {
+        nearbyRequests.push(route.request().url());
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            venues: [MOCK_VENUES[0], MOCK_VENUES[1]],
+            configured: true,
+            meta: { count: 2 },
+          }),
+        });
+      });
+
+      await page.addInitScript(() => {
+        const orig = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
+        (window as unknown as { __geoOpts?: Array<PositionOptions | undefined> }).__geoOpts = [];
+        navigator.geolocation.getCurrentPosition = (success, error, options) => {
+          (window as unknown as { __geoOpts?: Array<PositionOptions | undefined> }).__geoOpts?.push(
+            options
+          );
+          return orig(success, error, options);
+        };
+      });
+
+      const response = await page.goto('/map', { waitUntil: 'domcontentloaded' });
+      expect(response?.headers()['permissions-policy']).toContain('geolocation=(self)');
+
+      await page.getByRole('button', { name: 'Locate Me', exact: true }).click();
+      await expect(page.getByRole('button', { name: 'Explore map' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Return to my location' })).toBeVisible();
+      await expect.poll(() => nearbyRequests.length).toBeGreaterThanOrEqual(1);
+
+      const recordedOpts = await page.evaluate(
+        () => (window as unknown as { __geoOpts?: Array<PositionOptions | undefined> }).__geoOpts
+      );
+      expect(recordedOpts).toHaveLength(1);
+      expect(recordedOpts?.[0]).toMatchObject({
+        enableHighAccuracy: false,
+        maximumAge: 300_000,
+        timeout: 8_000,
+      });
+
+      expect(page.url()).not.toContain('35.6619');
+      expect(page.url()).not.toContain('139.6987');
+      const storedSession = await page.evaluate(() => JSON.stringify(window.sessionStorage));
+      expect(storedSession).not.toContain('35.6619');
+      expect(storedSession).not.toContain('139.6987');
+
+      await context.close();
+    }
+
+    // 2. Timeout -> preserves selected city -> Retry recovers; plus permission denial & city search focus
+    {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await installVenueApiMocks(page, { truncated: false });
+
+      await page.route('**/api/geocode**', async (route) => {
+        const q = new URL(route.request().url()).searchParams.get('q') ?? '';
+        const results = q.toLowerCase().includes('osaka')
+          ? [{ label: 'Osaka, Japan', lat: 34.6937, lng: 135.5023, countryCode: 'JP' }]
+          : [{ label: 'Tokyo, Japan', lat: 35.6762, lng: 139.6503, countryCode: 'JP' }];
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ results }),
+        });
+      });
+
+      const nearbyRequests: string[] = [];
+      await page.route('**/api/venues/nearby**', async (route) => {
+        nearbyRequests.push(route.request().url());
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            venues: [MOCK_VENUES[0]],
+            configured: true,
+            meta: { count: 1 },
+          }),
+        });
+      });
+
+      await page.addInitScript(() => {
+        let attempt = 0;
+        const win = window as unknown as {
+          __fireStaleLocateSuccess?: () => void;
+        };
+        const mockGeo: Geolocation = {
+          getCurrentPosition(success, error) {
+            attempt += 1;
+            if (attempt === 1) {
+              error?.({
+                code: 3,
+                message: 'Timeout expired',
+                PERMISSION_DENIED: 1,
+                POSITION_UNAVAILABLE: 2,
+                TIMEOUT: 3,
+              });
+              return;
+            }
+            if (attempt === 2) {
+              error?.({
+                code: 1,
+                message: 'User denied Geolocation',
+                PERMISSION_DENIED: 1,
+                POSITION_UNAVAILABLE: 2,
+                TIMEOUT: 3,
+              });
+              return;
+            }
+            if (attempt === 3) {
+              // Hold callback so manual place selection can supersede this request
+              win.__fireStaleLocateSuccess = () => {
+                success({
+                  coords: {
+                    latitude: 1.3521,
+                    longitude: 103.8198,
+                    accuracy: 50,
+                    altitude: null,
+                    altitudeAccuracy: null,
+                    heading: null,
+                    speed: null,
+                    toJSON: () => ({}),
+                  },
+                  timestamp: Date.now(),
+                  toJSON: () => ({}),
+                });
+              };
+              return;
+            }
+            success({
+              coords: {
+                latitude: 35.6619,
+                longitude: 139.6987,
+                accuracy: 75,
+                altitude: null,
+                altitudeAccuracy: null,
+                heading: null,
+                speed: null,
+                toJSON: () => ({}),
+              },
+              timestamp: Date.now(),
+              toJSON: () => ({}),
+            });
+          },
+          watchPosition: () => 0,
+          clearWatch: () => {},
+        };
+        Object.defineProperty(navigator, 'geolocation', {
+          configurable: true,
+          value: mockGeo,
+        });
+      });
+
+      await page.goto('/map', { waitUntil: 'domcontentloaded' });
+
+      // Select Tokyo first so we verify failure preserves selected place
+      const searchBox = page.getByLabel(/Search city, station, or arcade name/i);
+      await searchBox.fill('Tokyo');
+      await page.getByRole('option', { name: /Tokyo, Japan/i }).click();
+      await expect(page.getByText('Near Tokyo, Japan')).toBeVisible();
+
+      // Attempt 1: Timeout preserves Tokyo, surfaces safe diagnostics, and offers Retry + Search by city
+      await page.getByRole('button', { name: 'Locate Me', exact: true }).click();
+      const alert = page.locator('[role="alert"][data-error-kind]');
+      await expect(alert).toHaveAttribute('data-error-kind', 'timeout');
+      await expect(alert).toHaveAttribute('data-error-code', '3');
+      await expect(alert).toHaveAttribute('data-elapsed-ms', /^\d+$/);
+      await expect(page.getByText('Near Tokyo, Japan')).toBeVisible();
+
+      await alert.getByRole('button', { name: 'Search by city' }).click();
+      await expect(searchBox).toBeFocused();
+
+      // Attempt 2 via Retry: Permission denied shows distinct alert + safe diagnostics and preserves Tokyo
+      await alert.getByRole('button', { name: 'Retry' }).click();
+      await expect(alert).toHaveAttribute('data-error-kind', 'permission_denied');
+      await expect(alert).toHaveAttribute('data-error-code', '1');
+      await expect(alert).toHaveAttribute('data-permission-state', /denied|prompt|granted|unavailable/);
+      await expect(page.getByText('Near Tokyo, Japan')).toBeVisible();
+      expect(nearbyRequests).toHaveLength(0);
+
+      // Attempt 3 via Retry: Pending request superseded by manual city selection -> late callback ignored
+      await alert.getByRole('button', { name: 'Retry' }).click();
+      await expect(page.getByRole('button', { name: 'Locating...' })).toBeVisible();
+      await searchBox.fill('Osaka');
+      await page.getByRole('option', { name: /Osaka, Japan/i }).click();
+      await expect(page.getByText('Near Osaka, Japan')).toBeVisible();
+      await page.evaluate(() => {
+        (window as unknown as { __fireStaleLocateSuccess?: () => void }).__fireStaleLocateSuccess?.();
+      });
+      await expect(page.getByText('Near Osaka, Japan')).toBeVisible();
+      expect(nearbyRequests).toHaveLength(0);
+
+      // Attempt 4: Fresh Locate Me succeeds and transitions to nearby mode
+      await page.getByRole('button', { name: 'Locate Me', exact: true }).click();
+      await expect(alert).toBeHidden();
+      await expect(page.getByRole('button', { name: 'Explore map' })).toBeVisible();
+      await expect.poll(() => nearbyRequests.length).toBeGreaterThanOrEqual(1);
+
+      await context.close();
+    }
+  });
 });
