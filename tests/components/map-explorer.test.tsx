@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { RhyviaMapProps } from '@/components/map/RhyviaMap';
 import type { ActiveGameOption, MapVenueItem } from '@/lib/data/venues';
 import type { ClusterMarker } from '@/lib/venues/cluster-engine';
@@ -1358,5 +1358,630 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
       expect(latestMapProps?.selectedMarkerId).toBeNull();
       expect(readMapSessionState()?.selectedVenueId).toBeNull();
     });
+  });
+
+  it('uses one standard-accuracy Locate Me request, supports Return to my location, and keeps coordinates out of URL, storage, and console logs', async () => {
+    const consoleSpies = [
+      vi.spyOn(console, 'log').mockImplementation(() => {}),
+      vi.spyOn(console, 'info').mockImplementation(() => {}),
+      vi.spyOn(console, 'warn').mockImplementation(() => {}),
+      vi.spyOn(console, 'error').mockImplementation(() => {}),
+    ];
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      })
+    );
+    global.fetch = fetchMock;
+
+    const capturedOptions: Array<PositionOptions | undefined> = [];
+    const getCurrentPosition = vi.fn(
+      (success: PositionCallback, _error?: PositionErrorCallback | null, options?: PositionOptions) => {
+        capturedOptions.push(options);
+        success({
+          coords: {
+            latitude: 35.661234,
+            longitude: 139.698765,
+            accuracy: 120,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: Date.now(),
+          toJSON: () => ({}),
+        });
+      }
+    );
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+
+    expect(getCurrentPosition).toHaveBeenCalledTimes(1);
+    expect(capturedOptions[0]).toEqual({
+      enableHighAccuracy: false,
+      maximumAge: 300_000,
+      timeout: 8_000,
+    });
+
+    await waitFor(() => {
+      const lastUrl = String(fetchMock.mock.calls.at(-1)?.[0] ?? '');
+      expect(lastUrl).toContain('/api/venues/nearby');
+    });
+
+    expect(latestMapProps?.userLocation).toEqual({
+      lat: 35.661234,
+      lng: 139.698765,
+      accuracyMeters: 120,
+    });
+    expect(latestMapProps?.flyToTarget).toMatchObject({
+      lat: 35.661234,
+      lng: 139.698765,
+      zoom: 11.5,
+    });
+
+    // "Return to my location" re-centers on cached userLocation without another geolocation prompt
+    const flyNonceBeforeReturn = latestMapProps?.flyToTarget?.nonce;
+    fireEvent.click(screen.getByRole('button', { name: /return to my location/i }));
+    expect(getCurrentPosition).toHaveBeenCalledTimes(1);
+    expect(latestMapProps?.flyToTarget?.nonce).not.toBe(flyNonceBeforeReturn);
+
+    // Coordinates must never leak into page URL, storage, or console logs
+    expect(window.location.href).not.toContain('35.661234');
+    expect(window.location.href).not.toContain('139.698765');
+    expect(window.sessionStorage.getItem(MAP_SESSION_STORAGE_KEY) ?? '').not.toContain('35.661234');
+    expect(window.localStorage?.getItem?.(MAP_SESSION_STORAGE_KEY) ?? '').not.toContain('35.661234');
+    expect(document.cookie).not.toContain('35.661234');
+    for (const spy of consoleSpies) {
+      for (const call of spy.mock.calls) {
+        const serialized = call.map(String).join(' ');
+        expect(serialized).not.toContain('35.661234');
+        expect(serialized).not.toContain('139.698765');
+      }
+    }
+  });
+
+  it('distinguishes timeout and position unavailable, preserves selected place and venue, focuses city search, and recovers on Retry', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/geocode')) {
+        return makeJsonResponse({
+          results: [{ label: 'Tokyo, Japan', lat: 35.6762, lng: 139.6503, countryCode: 'JP' }],
+        });
+      }
+      return makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      });
+    });
+    global.fetch = fetchMock;
+
+    let attempt = 0;
+    const getCurrentPosition = vi.fn(
+      (success: PositionCallback, error?: PositionErrorCallback | null) => {
+        attempt += 1;
+        if (attempt === 1) {
+          error?.({
+            code: 3,
+            message: 'Timeout expired',
+            PERMISSION_DENIED: 1,
+            POSITION_UNAVAILABLE: 2,
+            TIMEOUT: 3,
+          });
+          return;
+        }
+        if (attempt === 2) {
+          error?.({
+            code: 2,
+            message: 'Position unavailable',
+            PERMISSION_DENIED: 1,
+            POSITION_UNAVAILABLE: 2,
+            TIMEOUT: 3,
+          });
+          return;
+        }
+        success({
+          coords: {
+            latitude: 35.6619,
+            longitude: 139.6987,
+            accuracy: 95,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: Date.now(),
+          toJSON: () => ({}),
+        });
+      }
+    );
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    await screen.findByText('venue:12');
+
+    // Select a city and a venue before trying Locate Me
+    const searchInput = screen.getByLabelText(/search city, station, or arcade name/i);
+    fireEvent.focus(searchInput);
+    fireEvent.change(searchInput, { target: { value: 'Tokyo' } });
+    fireEvent.click(await screen.findByRole('option', { name: /tokyo, japan/i }));
+    expect(screen.getByText('Near Tokyo, Japan')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /focus on map/i }));
+    expect(screen.getByRole('region', { name: /venue preview: round1 shibuya/i })).toBeTruthy();
+    const flyTargetBeforeLocate = latestMapProps?.flyToTarget;
+
+    // Attempt 1: TIMEOUT -> preserves selected place, selected venue, and map camera
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    const timeoutAlert = await screen.findByRole('alert');
+    expect(timeoutAlert.getAttribute('data-error-kind')).toBe('timeout');
+    expect(timeoutAlert.textContent).toMatch(/timed out/i);
+    expect(screen.getByText('Near Tokyo, Japan')).toBeTruthy();
+    expect(screen.getByRole('region', { name: /venue preview: round1 shibuya/i })).toBeTruthy();
+    expect(latestMapProps?.flyToTarget).toBe(flyTargetBeforeLocate);
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+
+    // Clicking "Search by city" focuses the city search input directly
+    fireEvent.click(within(timeoutAlert).getByRole('button', { name: /search by city/i }));
+    expect(document.activeElement).toBe(searchInput);
+
+    // Attempt 2 via Retry: POSITION_UNAVAILABLE -> distinct message, place still preserved
+    fireEvent.click(within(timeoutAlert).getByRole('button', { name: /retry/i }));
+    const unavailableAlert = await screen.findByRole('alert');
+    expect(unavailableAlert.getAttribute('data-error-kind')).toBe('position_unavailable');
+    expect(unavailableAlert.textContent).toMatch(/could not determine a location/i);
+    expect(screen.getByText('Near Tokyo, Japan')).toBeTruthy();
+
+    // Attempt 3 via Retry: SUCCESS -> enters nearby mode, clears activePlaceLabel, queries nearby API
+    fireEvent.click(within(unavailableAlert).getByRole('button', { name: /retry/i }));
+    expect(getCurrentPosition).toHaveBeenCalledTimes(3);
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByText('Near Tokyo, Japan')).toBeNull();
+      expect(screen.getByRole('button', { name: /explore map/i })).toBeTruthy();
+      expect(
+        fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+      ).toBe(true);
+    });
+  });
+
+  it('distinguishes permission denial, keeps selected place intact, and offers Retry and Search by city', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/geocode')) {
+        return makeJsonResponse({
+          results: [{ label: 'Osaka, Japan', lat: 34.6937, lng: 135.5023, countryCode: 'JP' }],
+        });
+      }
+      return makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      });
+    });
+    global.fetch = fetchMock;
+
+    const getCurrentPosition = vi.fn(
+      (_success: PositionCallback, error?: PositionErrorCallback | null) => {
+        error?.({
+          code: 1,
+          message: 'User denied Geolocation',
+          PERMISSION_DENIED: 1,
+          POSITION_UNAVAILABLE: 2,
+          TIMEOUT: 3,
+        });
+      }
+    );
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    const searchInput = screen.getByLabelText(/search city, station, or arcade name/i);
+    fireEvent.focus(searchInput);
+    fireEvent.change(searchInput, { target: { value: 'Osaka' } });
+    fireEvent.click(await screen.findByRole('option', { name: /osaka, japan/i }));
+    expect(screen.getByText('Near Osaka, Japan')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    const deniedAlert = await screen.findByRole('alert');
+    expect(deniedAlert.getAttribute('data-error-kind')).toBe('permission_denied');
+    expect(deniedAlert.textContent).toMatch(/permission was denied/i);
+    expect(within(deniedAlert).getByRole('button', { name: /retry/i })).toBeTruthy();
+    expect(within(deniedAlert).getByRole('button', { name: /search by city/i })).toBeTruthy();
+    expect(screen.getByText('Near Osaka, Japan')).toBeTruthy();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+  });
+
+  it('ignores stale geolocation callbacks after a newer request, manual place selection, or unmount', async () => {
+    const pendingRequests: Array<{
+      success: PositionCallback;
+      error?: PositionErrorCallback | null;
+    }> = [];
+    const getCurrentPosition = vi.fn(
+      (success: PositionCallback, error?: PositionErrorCallback | null) => {
+        pendingRequests.push({ success, error });
+      }
+    );
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/geocode')) {
+        return makeJsonResponse({
+          results: [{ label: 'Seoul, South Korea', lat: 37.5665, lng: 126.978, countryCode: 'KR' }],
+        });
+      }
+      return makeJsonResponse({
+        venues: [TOKYO_VENUES[0]],
+        configured: true,
+        meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+      });
+    });
+    global.fetch = fetchMock;
+
+    const { unmount } = render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    // 1. Start Request 1, then manually select a city before Request 1 resolves
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingRequests).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /locating/i })).toBeTruthy();
+
+    const searchInput = screen.getByLabelText(/search city, station, or arcade name/i);
+    fireEvent.focus(searchInput);
+    fireEvent.change(searchInput, { target: { value: 'Seoul' } });
+    fireEvent.click(await screen.findByRole('option', { name: /seoul, south korea/i }));
+    expect(screen.getByText('Near Seoul, South Korea')).toBeTruthy();
+
+    // Late success from superseded Request 1 must be ignored
+    act(() => {
+      pendingRequests[0].success({
+        coords: {
+          latitude: 1.3521,
+          longitude: 103.8198,
+          accuracy: 50,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+    });
+    expect(screen.getByText('Near Seoul, South Korea')).toBeTruthy();
+    expect(latestMapProps?.userLocation).toBeNull();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+
+    // 2. Start Request 2, fail it with timeout, Retry into Request 3 -> stale Request 2 callback ignored
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingRequests).toHaveLength(2);
+    act(() => {
+      pendingRequests[1].error?.({
+        code: 3,
+        message: 'Timeout',
+        PERMISSION_DENIED: 1,
+        POSITION_UNAVAILABLE: 2,
+        TIMEOUT: 3,
+      });
+    });
+    const alertAfterReq2 = await screen.findByRole('alert');
+    fireEvent.click(within(alertAfterReq2).getByRole('button', { name: /retry/i }));
+    expect(pendingRequests).toHaveLength(3);
+
+    // Stale late success from Request 2 (Singapore) must NOT override Request 3 (Tokyo)
+    act(() => {
+      pendingRequests[1].success({
+        coords: {
+          latitude: 1.3521,
+          longitude: 103.8198,
+          accuracy: 50,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+    });
+    expect(latestMapProps?.userLocation).toBeNull();
+
+    // Request 3 succeeds with Tokyo coordinates
+    act(() => {
+      pendingRequests[2].success({
+        coords: {
+          latitude: 35.6619,
+          longitude: 139.6987,
+          accuracy: 60,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+    });
+    await waitFor(() => {
+      expect(latestMapProps?.userLocation).toEqual({
+        lat: 35.6619,
+        lng: 139.6987,
+        accuracyMeters: 60,
+      });
+    });
+
+    // 3. Start Request 4, unmount before it settles -> late callbacks do nothing and do not throw
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingRequests).toHaveLength(4);
+    unmount();
+
+    expect(() => {
+      pendingRequests[3].success({
+        coords: {
+          latitude: 10.7769,
+          longitude: 106.7009,
+          accuracy: 40,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      });
+      pendingRequests[3].error?.({
+        code: 2,
+        message: 'Unavailable',
+        PERMISSION_DENIED: 1,
+        POSITION_UNAVAILABLE: 2,
+        TIMEOUT: 3,
+      });
+    }).not.toThrow();
+  });
+
+  it('bounds stalled geolocation requests with a watchdog timeout and ignores late callbacks after watchdog fires', () => {
+    vi.useFakeTimers();
+    try {
+      const pending: Array<{ success: PositionCallback }> = [];
+      const getCurrentPosition = vi.fn((success: PositionCallback) => {
+        pending.push({ success });
+      });
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: { getCurrentPosition },
+      });
+
+      global.fetch = vi.fn().mockResolvedValue(
+        makeJsonResponse({
+          venues: [TOKYO_VENUES[0]],
+          configured: true,
+          meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+        })
+      );
+
+      render(
+        <MapExplorer
+          games={GAMES}
+          supabaseConfigured={true}
+          initialFilters={DEFAULT_INITIAL_FILTERS}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+      expect(pending).toHaveLength(1);
+      expect(screen.getByRole('button', { name: /locating/i })).toBeTruthy();
+
+      act(() => {
+        vi.advanceTimersByTime(9_500);
+      });
+
+      const alert = screen.getByRole('alert');
+      expect(alert.getAttribute('data-error-kind')).toBe('timeout');
+      expect(within(alert).getByRole('button', { name: /retry/i })).toBeTruthy();
+
+      // Late browser callback after watchdog fence must be ignored
+      act(() => {
+        pending[0].success({
+          coords: {
+            latitude: 35.6619,
+            longitude: 139.6987,
+            accuracy: 50,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: Date.now(),
+          toJSON: () => ({}),
+        });
+      });
+      expect(latestMapProps?.userLocation).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores delayed Locate Me success after selecting a venue from a map marker, venue list, or cluster', async () => {
+    const pendingSuccessCallbacks: PositionCallback[] = [];
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      pendingSuccessCallbacks.push(success);
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeJsonResponse({
+        venues: TOKYO_VENUES,
+        configured: true,
+        meta: { count: TOKYO_VENUES.length, totalInBounds: TOKYO_VENUES.length, truncated: false, limit: 500 },
+      })
+    );
+    global.fetch = fetchMock;
+
+    const deliverDelayedLocation = (cb: PositionCallback) => {
+      act(() => {
+        cb({
+          coords: {
+            latitude: 1.3521,
+            longitude: 103.8198,
+            accuracy: 45,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: Date.now(),
+          toJSON: () => ({}),
+        });
+      });
+    };
+
+    render(
+      <MapExplorer
+        games={GAMES}
+        supabaseConfigured={true}
+        initialFilters={DEFAULT_INITIAL_FILTERS}
+      />
+    );
+
+    // 1. Selecting a venue from a map marker invalidates a pending Locate Me request
+    fireEvent.click(screen.getByTestId('emit-initial-z14'));
+    const markerBtn = await screen.findByTestId(`marker-venue:${TOKYO_VENUES[0].id}`);
+
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingSuccessCallbacks).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /locating/i })).toBeTruthy();
+
+    fireEvent.click(markerBtn);
+    const markerFlyTarget = latestMapProps?.flyToTarget;
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[0].id}`);
+    expect(markerFlyTarget).toMatchObject({
+      lat: TOKYO_VENUES[0].lat,
+      lng: TOKYO_VENUES[0].lng,
+      minZoom: 14.5,
+    });
+
+    deliverDelayedLocation(pendingSuccessCallbacks[0]);
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[0].id}`);
+    expect(latestMapProps?.flyToTarget).toBe(markerFlyTarget);
+    expect(screen.getByRole('region', { name: /venue preview: round1 shibuya/i })).toBeTruthy();
+    expect(latestMapProps?.userLocation).toBeNull();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+
+    // 2. Selecting a venue from the venue list invalidates a pending Locate Me request
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingSuccessCallbacks).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole('button', { name: /select gigo shibuya/i }));
+    const listFlyTarget = latestMapProps?.flyToTarget;
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[1].id}`);
+    expect(listFlyTarget).toMatchObject({
+      lat: TOKYO_VENUES[1].lat,
+      lng: TOKYO_VENUES[1].lng,
+      minZoom: 14.5,
+    });
+
+    deliverDelayedLocation(pendingSuccessCallbacks[1]);
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[1].id}`);
+    expect(latestMapProps?.flyToTarget).toBe(listFlyTarget);
+    expect(screen.getByRole('region', { name: /venue preview: gigo shibuya/i })).toBeTruthy();
+    expect(latestMapProps?.userLocation).toBeNull();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
+
+    // 3. Selecting a venue from a cluster invalidates a pending Locate Me request
+    fireEvent.click(screen.getByTestId('emit-initial-z8'));
+    const clusterBtn = await screen.findByText('cluster:48');
+    fireEvent.click(clusterBtn);
+    const clusterPreview = screen.getByRole('region', { name: /cluster preview/i });
+
+    fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+    expect(pendingSuccessCallbacks).toHaveLength(3);
+
+    fireEvent.click(within(clusterPreview).getByRole('button', { name: /taito hey akihabara/i }));
+    const clusterVenueFlyTarget = latestMapProps?.flyToTarget;
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[2].id}`);
+    expect(clusterVenueFlyTarget).toMatchObject({
+      lat: TOKYO_VENUES[2].lat,
+      lng: TOKYO_VENUES[2].lng,
+      minZoom: 15,
+    });
+
+    deliverDelayedLocation(pendingSuccessCallbacks[2]);
+    expect(latestMapProps?.selectedMarkerId).toBe(`venue:${TOKYO_VENUES[2].id}`);
+    expect(latestMapProps?.flyToTarget).toBe(clusterVenueFlyTarget);
+    expect(
+      screen.getByRole('region', { name: /venue preview: taito hey akihabara/i })
+    ).toBeTruthy();
+    expect(latestMapProps?.userLocation).toBeNull();
+    expect(
+      fetchMock.mock.calls.some((call) => String(call[0]).includes('/api/venues/nearby'))
+    ).toBe(false);
   });
 });
