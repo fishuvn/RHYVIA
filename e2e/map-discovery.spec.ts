@@ -558,18 +558,22 @@ test.describe('RHYVIA Web Map Discovery (Real Chromium + MapLibre GL)', () => {
       await page.getByRole('option', { name: /Tokyo, Japan/i }).click();
       await expect(page.getByText('Near Tokyo, Japan')).toBeVisible();
 
-      // Attempt 1: Timeout preserves Tokyo and offers Retry + Search by city
+      // Attempt 1: Timeout preserves Tokyo, surfaces safe diagnostics, and offers Retry + Search by city
       await page.getByRole('button', { name: 'Locate Me', exact: true }).click();
       const alert = page.locator('[role="alert"][data-error-kind]');
       await expect(alert).toHaveAttribute('data-error-kind', 'timeout');
+      await expect(alert).toHaveAttribute('data-error-code', '3');
+      await expect(alert).toHaveAttribute('data-elapsed-ms', /^\d+$/);
       await expect(page.getByText('Near Tokyo, Japan')).toBeVisible();
 
       await alert.getByRole('button', { name: 'Search by city' }).click();
       await expect(searchBox).toBeFocused();
 
-      // Attempt 2 via Retry: Permission denied shows distinct alert and still preserves Tokyo
+      // Attempt 2 via Retry: Permission denied shows distinct alert + safe diagnostics and preserves Tokyo
       await alert.getByRole('button', { name: 'Retry' }).click();
       await expect(alert).toHaveAttribute('data-error-kind', 'permission_denied');
+      await expect(alert).toHaveAttribute('data-error-code', '1');
+      await expect(alert).toHaveAttribute('data-permission-state', /denied|prompt|granted|unavailable/);
       await expect(page.getByText('Near Tokyo, Japan')).toBeVisible();
       expect(nearbyRequests).toHaveLength(0);
 

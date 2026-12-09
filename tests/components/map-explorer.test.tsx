@@ -294,6 +294,8 @@ function makeJsonResponse(body: unknown, status = 200, headers: Record<string, s
 
 describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
   const originalFetch = global.fetch;
+  const originalGeolocationDescriptor = Object.getOwnPropertyDescriptor(navigator, 'geolocation');
+  const originalPermissionsDescriptor = Object.getOwnPropertyDescriptor(navigator, 'permissions');
 
   beforeEach(() => {
     latestMapProps = null;
@@ -306,6 +308,16 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
     cleanup();
     window.sessionStorage.clear();
     global.fetch = originalFetch;
+    if (originalGeolocationDescriptor) {
+      Object.defineProperty(navigator, 'geolocation', originalGeolocationDescriptor);
+    } else {
+      delete (navigator as unknown as { geolocation?: unknown }).geolocation;
+    }
+    if (originalPermissionsDescriptor) {
+      Object.defineProperty(navigator, 'permissions', originalPermissionsDescriptor);
+    } else {
+      delete (navigator as unknown as { permissions?: unknown }).permissions;
+    }
   });
 
   it('enforces static architecture invariants (no MapLibre point_count clustering, no watchPosition)', () => {
@@ -1562,7 +1574,8 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
     fireEvent.click(within(timeoutAlert).getByRole('button', { name: /retry/i }));
     const unavailableAlert = await screen.findByRole('alert');
     expect(unavailableAlert.getAttribute('data-error-kind')).toBe('position_unavailable');
-    expect(unavailableAlert.textContent).toMatch(/could not determine a location/i);
+    expect(unavailableAlert.getAttribute('data-error-code')).toBe('2');
+    expect(unavailableAlert.textContent).toMatch(/location unavailable/i);
     expect(screen.getByText('Near Tokyo, Japan')).toBeTruthy();
 
     // Attempt 3 via Retry: SUCCESS -> enters nearby mode, clears activePlaceLabel, queries nearby API
@@ -1627,7 +1640,10 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
     fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
     const deniedAlert = await screen.findByRole('alert');
     expect(deniedAlert.getAttribute('data-error-kind')).toBe('permission_denied');
-    expect(deniedAlert.textContent).toMatch(/permission was denied/i);
+    expect(deniedAlert.getAttribute('data-permission-state')).toBe('denied');
+    expect(deniedAlert.getAttribute('data-error-code')).toBe('1');
+    expect(Number(deniedAlert.getAttribute('data-elapsed-ms'))).toBeGreaterThanOrEqual(0);
+    expect(deniedAlert.textContent).toMatch(/permission denied/i);
     expect(within(deniedAlert).getByRole('button', { name: /retry/i })).toBeTruthy();
     expect(within(deniedAlert).getByRole('button', { name: /search by city/i })).toBeTruthy();
     expect(screen.getByText('Near Osaka, Japan')).toBeTruthy();
@@ -1798,7 +1814,7 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
     }).not.toThrow();
   });
 
-  it('bounds stalled geolocation requests with a watchdog timeout and ignores late callbacks after watchdog fires', () => {
+  it('bounds an allowed stalled geolocation request with a watchdog timeout, emits safe diagnostics, and ignores late callbacks', async () => {
     vi.useFakeTimers();
     try {
       const pending: Array<{ success: PositionCallback }> = [];
@@ -1808,6 +1824,16 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
       Object.defineProperty(navigator, 'geolocation', {
         configurable: true,
         value: { getCurrentPosition },
+      });
+      Object.defineProperty(navigator, 'permissions', {
+        configurable: true,
+        value: {
+          query: vi.fn().mockResolvedValue({
+            state: 'granted' as PermissionState,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+          }),
+        },
       });
 
       global.fetch = vi.fn().mockResolvedValue(
@@ -1830,15 +1856,26 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
       expect(pending).toHaveLength(1);
       expect(screen.getByRole('button', { name: /locating/i })).toBeTruthy();
 
+      // Flush permissions.query microtask so the post-grant acquisition watchdog arms
+      await act(async () => {
+        await Promise.resolve();
+      });
+
       act(() => {
         vi.advanceTimersByTime(9_500);
       });
 
       const alert = screen.getByRole('alert');
       expect(alert.getAttribute('data-error-kind')).toBe('timeout');
+      expect(alert.getAttribute('data-permission-state')).toBe('granted');
+      expect(alert.getAttribute('data-error-code')).toBe('3');
+      expect(Number(alert.getAttribute('data-elapsed-ms'))).toBeGreaterThanOrEqual(9_500);
+      expect(alert.textContent).toMatch(/location timed out/i);
+      expect(alert.textContent).toMatch(/Permission:\s*granted\s*·\s*Code:\s*3/i);
       expect(within(alert).getByRole('button', { name: /retry/i })).toBeTruthy();
+      expect(within(alert).getByRole('button', { name: /search by city/i })).toBeTruthy();
 
-      // Late browser callback after watchdog fence must be ignored
+      // Late browser callback after watchdog fence must be ignored and never leak coordinates
       act(() => {
         pending[0].success({
           coords: {
@@ -1856,6 +1893,254 @@ describe('MapExplorer M3.3 cabinet-aware venue discovery', () => {
         });
       });
       expect(latestMapProps?.userLocation).toBeNull();
+      expect(alert.textContent).not.toContain('35.6619');
+      expect(alert.textContent).not.toContain('139.6987');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not time out while awaiting a delayed permission prompt, then succeeds or times out only after permission is granted', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: Array<{
+        success: PositionCallback;
+        error?: PositionErrorCallback | null;
+      }> = [];
+      const getCurrentPosition = vi.fn(
+        (success: PositionCallback, error?: PositionErrorCallback | null) => {
+          pending.push({ success, error });
+        }
+      );
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: { getCurrentPosition },
+      });
+
+      const listeners = new Set<() => void>();
+      const permissionStatus: {
+        state: PermissionState;
+        addEventListener: (type: string, cb: () => void) => void;
+        removeEventListener: (type: string, cb: () => void) => void;
+      } = {
+        state: 'prompt',
+        addEventListener: (_type, cb) => listeners.add(cb),
+        removeEventListener: (_type, cb) => listeners.delete(cb),
+      };
+      const transitionPermission = (next: PermissionState) => {
+        permissionStatus.state = next;
+        for (const cb of [...listeners]) cb();
+      };
+
+      Object.defineProperty(navigator, 'permissions', {
+        configurable: true,
+        value: {
+          query: vi.fn().mockResolvedValue(permissionStatus),
+        },
+      });
+
+      const fetchMock = vi.fn().mockResolvedValue(
+        makeJsonResponse({
+          venues: [TOKYO_VENUES[0]],
+          configured: true,
+          meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+        })
+      );
+      global.fetch = fetchMock;
+
+      render(
+        <MapExplorer
+          games={GAMES}
+          supabaseConfigured={true}
+          initialFilters={DEFAULT_INITIAL_FILTERS}
+        />
+      );
+
+      // 1. User clicks Locate Me while permission is in 'prompt'
+      fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByText(/waiting for browser location permission/i)).toBeTruthy();
+
+      // 20s pass while user reads browser prompt -> MUST NOT fire false acquisition timeout
+      act(() => {
+        vi.advanceTimersByTime(20_000);
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByRole('button', { name: /locating/i })).toBeTruthy();
+
+      // User clicks Allow after 20s -> permission transitions to 'granted' and position arrives cleanly
+      act(() => {
+        transitionPermission('granted');
+      });
+      expect(screen.queryByText(/waiting for browser location permission/i)).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(1_200);
+        pending[0].success({
+          coords: {
+            latitude: 35.6619,
+            longitude: 139.6987,
+            accuracy: 80,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: Date.now(),
+          toJSON: () => ({}),
+        });
+      });
+
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(latestMapProps?.userLocation).toEqual({
+        lat: 35.6619,
+        lng: 139.6987,
+        accuracyMeters: 80,
+      });
+
+      // 2. Second attempt: delayed prompt (15s) -> user grants -> allowed acquisition stalls 9.5s -> watchdog fires timeout
+      permissionStatus.state = 'prompt';
+      fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      act(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+
+      act(() => {
+        transitionPermission('granted');
+      });
+      act(() => {
+        vi.advanceTimersByTime(9_499);
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      const alert = screen.getByRole('alert');
+      expect(alert.getAttribute('data-error-kind')).toBe('timeout');
+      expect(alert.getAttribute('data-permission-state')).toBe('granted');
+      expect(alert.getAttribute('data-error-code')).toBe('3');
+      // Elapsed time measures post-grant acquisition (9.5s), not the 15s prompt wait
+      expect(Number(alert.getAttribute('data-elapsed-ms'))).toBe(9_500);
+      expect(listeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles delayed permission denial and OS-blocked granted denial without firing acquisition timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: Array<{
+        success: PositionCallback;
+        error?: PositionErrorCallback | null;
+      }> = [];
+      const getCurrentPosition = vi.fn(
+        (success: PositionCallback, error?: PositionErrorCallback | null) => {
+          pending.push({ success, error });
+        }
+      );
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: { getCurrentPosition },
+      });
+
+      const listeners = new Set<() => void>();
+      const permissionStatus: {
+        state: PermissionState;
+        addEventListener: (type: string, cb: () => void) => void;
+        removeEventListener: (type: string, cb: () => void) => void;
+      } = {
+        state: 'prompt',
+        addEventListener: (_type, cb) => listeners.add(cb),
+        removeEventListener: (_type, cb) => listeners.delete(cb),
+      };
+
+      Object.defineProperty(navigator, 'permissions', {
+        configurable: true,
+        value: {
+          query: vi.fn().mockResolvedValue(permissionStatus),
+        },
+      });
+
+      global.fetch = vi.fn().mockResolvedValue(
+        makeJsonResponse({
+          venues: [TOKYO_VENUES[0]],
+          configured: true,
+          meta: { count: 1, totalInBounds: 1, truncated: false, limit: 500 },
+        })
+      );
+
+      render(
+        <MapExplorer
+          games={GAMES}
+          supabaseConfigured={true}
+          initialFilters={DEFAULT_INITIAL_FILTERS}
+        />
+      );
+
+      // 1. User sits on prompt for 12s then clicks Block -> reports permission_denied (never timeout)
+      fireEvent.click(screen.getByRole('button', { name: /locate me/i }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      act(() => {
+        vi.advanceTimersByTime(12_000);
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+
+      act(() => {
+        permissionStatus.state = 'denied';
+        for (const cb of [...listeners]) cb();
+        pending[0].error?.({
+          code: 1,
+          message: 'User denied Geolocation',
+          PERMISSION_DENIED: 1,
+          POSITION_UNAVAILABLE: 2,
+          TIMEOUT: 3,
+        });
+      });
+
+      const deniedAlert = screen.getByRole('alert');
+      expect(deniedAlert.getAttribute('data-error-kind')).toBe('permission_denied');
+      expect(deniedAlert.getAttribute('data-permission-state')).toBe('denied');
+      expect(deniedAlert.getAttribute('data-error-code')).toBe('1');
+      expect(Number(deniedAlert.getAttribute('data-elapsed-ms'))).toBe(12_000);
+      expect(listeners.size).toBe(0);
+
+      // 2. Browser permission is 'granted' while OS location service denies with code 1 -> surfaces Permission: granted · Code: 1
+      permissionStatus.state = 'granted';
+      fireEvent.click(within(deniedAlert).getByRole('button', { name: /retry/i }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      act(() => {
+        vi.advanceTimersByTime(350);
+        pending[1].error?.({
+          code: 1,
+          message: 'OS location disabled',
+          PERMISSION_DENIED: 1,
+          POSITION_UNAVAILABLE: 2,
+          TIMEOUT: 3,
+        });
+      });
+
+      const osDeniedAlert = screen.getByRole('alert');
+      expect(osDeniedAlert.getAttribute('data-error-kind')).toBe('permission_denied');
+      expect(osDeniedAlert.getAttribute('data-permission-state')).toBe('granted');
+      expect(osDeniedAlert.getAttribute('data-error-code')).toBe('1');
+      expect(Number(osDeniedAlert.getAttribute('data-elapsed-ms'))).toBe(350);
+      expect(osDeniedAlert.textContent).toMatch(/Permission:\s*granted\s*·\s*Code:\s*1\s*·\s*350ms/i);
     } finally {
       vi.useRealTimers();
     }
