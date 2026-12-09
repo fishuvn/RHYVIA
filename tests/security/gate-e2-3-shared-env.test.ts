@@ -2122,4 +2122,214 @@ describe('Gate E2.4.2 — M0-SEC-L2 & M0-SEC-L4 Remediation Regression Tests', (
     expect(insertSpy).not.toHaveBeenCalled();
     expect(deleteAuthUser).toHaveBeenCalledTimes(1);
   });
+
+  it('recognizes canonical production rhyvia.fishu.io.vn with and without RHYVIA_APP_ENV while failing closed on previews, staging conflicts, and unknown hosts', async () => {
+    const prodBuckets = ['rhyvia', 'rhyvia-media-private'] as const;
+
+    // 1. Canonical production WITHOUT RHYVIA_APP_ENV (Vercel production + non-Vercel Node host)
+    const prodVercelNoExplicit = {
+      VERCEL_ENV: 'production',
+      VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia.fishu.io.vn',
+      NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn',
+      VERCEL_URL: 'rhyvia-prod-build-abc123.vercel.app',
+    };
+    expect(resolveAppEnvironment(prodVercelNoExplicit)).toBe('production');
+    expect(assertBucketsSafeForRuntime(prodBuckets, prodVercelNoExplicit)).toEqual({
+      ok: true,
+      appEnv: 'production',
+    });
+    expect(verifyOutboxWorkerEnvironment(prodVercelNoExplicit)).toEqual({
+      ok: true,
+      appEnv: 'production',
+    });
+
+    expect(
+      resolveAppEnvironment({ NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn' })
+    ).toBe('production');
+    expect(
+      resolveAppEnvironment({
+        VERCEL_ENV: 'production',
+        VERCEL_PROJECT_PRODUCTION_URL: 'RHYVIA.FISHU.IO.VN',
+      })
+    ).toBe('production');
+
+    // 2. Canonical production WITH RHYVIA_APP_ENV='production'
+    const prodVercelWithExplicit = {
+      RHYVIA_APP_ENV: 'production',
+      ...prodVercelNoExplicit,
+    };
+    expect(resolveAppEnvironment(prodVercelWithExplicit)).toBe('production');
+    expect(assertBucketsSafeForRuntime(prodBuckets, prodVercelWithExplicit)).toEqual({
+      ok: true,
+      appEnv: 'production',
+    });
+    expect(verifyOutboxWorkerEnvironment(prodVercelWithExplicit)).toEqual({
+      ok: true,
+      appEnv: 'production',
+    });
+
+    // 3. Production-project Vercel Preview (VERCEL_PROJECT_PRODUCTION_URL='rhyvia.fishu.io.vn') -> fail closed to 'staging'
+    const prodProjectPreview = {
+      VERCEL_ENV: 'preview',
+      VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia.fishu.io.vn',
+      NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn',
+      VERCEL_URL: 'rhyvia-git-pr18-fishuvn.vercel.app',
+    };
+    expect(resolveAppEnvironment(prodProjectPreview)).toBe('staging');
+    expect(
+      resolveAppEnvironment({ ...prodProjectPreview, RHYVIA_APP_ENV: 'production' })
+    ).toBe('staging');
+
+    const previewBucketGuard = assertBucketsSafeForRuntime(prodBuckets, prodProjectPreview);
+    expect(previewBucketGuard.ok).toBe(false);
+    if (!previewBucketGuard.ok) {
+      expect(previewBucketGuard.status).toBe(503);
+      expect(previewBucketGuard.code).toBe('PRODUCTION_BUCKET_COLLISION');
+    }
+
+    const previewWorkerGuard = verifyOutboxWorkerEnvironment({
+      ...prodProjectPreview,
+      RHYVIA_APP_ENV: 'production',
+    });
+    expect(previewWorkerGuard.ok).toBe(false);
+    if (!previewWorkerGuard.ok) {
+      expect(previewWorkerGuard.status).toBe(403);
+      expect(previewWorkerGuard.code).toBe('STAGING_WORKER_DISABLED');
+    }
+
+    // 4. rhyvia-staging.vercel.app with conflicting production signals -> ALWAYS fail closed to 'staging'
+    const stagingWithConflictingProd = {
+      RHYVIA_APP_ENV: 'production',
+      VERCEL_ENV: 'production',
+      NEXT_PUBLIC_APP_ENV: 'production',
+      NEXT_PUBLIC_SITE_URL: 'https://rhyvia-staging.vercel.app',
+      VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia.fishu.io.vn',
+    };
+    expect(resolveAppEnvironment(stagingWithConflictingProd)).toBe('staging');
+    expect(
+      resolveAppEnvironment({
+        RHYVIA_APP_ENV: 'production',
+        VERCEL_ENV: 'production',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn',
+        VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia-staging.vercel.app',
+      })
+    ).toBe('staging');
+    expect(
+      resolveAppEnvironment({
+        RHYVIA_APP_ENV: 'production',
+        VERCEL_ENV: 'production',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn',
+        VERCEL_URL: 'rhyvia-staging.vercel.app',
+      })
+    ).toBe('staging');
+
+    const stagingBucketGuard = assertBucketsSafeForRuntime(prodBuckets, stagingWithConflictingProd);
+    expect(stagingBucketGuard.ok).toBe(false);
+    if (!stagingBucketGuard.ok) {
+      expect(stagingBucketGuard.status).toBe(503);
+      expect(stagingBucketGuard.code).toBe('PRODUCTION_BUCKET_COLLISION');
+    }
+
+    const stagingWorkerGuard = verifyOutboxWorkerEnvironment(stagingWithConflictingProd);
+    expect(stagingWorkerGuard.ok).toBe(false);
+    if (!stagingWorkerGuard.ok) {
+      expect(stagingWorkerGuard.status).toBe(403);
+      expect(stagingWorkerGuard.code).toBe('STAGING_WORKER_DISABLED');
+    }
+
+    // 5. Unknown hosts, subdomains, lookalikes, malformed URLs, and conflicting flags -> fail closed to 'staging'
+    for (const untrustedEnv of [
+      { VERCEL_ENV: 'production', NEXT_PUBLIC_SITE_URL: 'https://sub.rhyvia.fishu.io.vn' },
+      { RHYVIA_APP_ENV: 'production', NEXT_PUBLIC_SITE_URL: 'https://sub.rhyvia.fishu.io.vn' },
+      { VERCEL_ENV: 'production', NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn.evil.example' },
+      { RHYVIA_APP_ENV: 'production', VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia-abc123.vercel.app' },
+      { RHYVIA_APP_ENV: 'production', NEXT_PUBLIC_SITE_URL: 'https://user:pass@rhyvia.fishu.io.vn' },
+      { RHYVIA_APP_ENV: 'production', NEXT_PUBLIC_SITE_URL: 'https://@rhyvia.fishu.io.vn' },
+      { RHYVIA_APP_ENV: 'production', NEXT_PUBLIC_SITE_URL: 'http://[malformed' },
+      {
+        VERCEL_ENV: 'production',
+        NODE_ENV: 'development',
+        VERCEL_PROJECT_PRODUCTION_URL: 'rhyvia.fishu.io.vn',
+      },
+      {
+        RHYVIA_APP_ENV: 'production',
+        VERCEL_ENV: 'production',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn',
+        NEXT_PUBLIC_APP_ENV: 'staging',
+      },
+      {
+        RHYVIA_APP_ENV: 'production',
+        VERCEL_ENV: 'unexpected',
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn',
+      },
+    ]) {
+      expect(resolveAppEnvironment(untrustedEnv)).toBe('staging');
+    }
+    expect(
+      resolveAppEnvironment({
+        NEXT_PUBLIC_SITE_URL: 'https://rhyvia.fishu.io.vn',
+        VERCEL_PROJECT_PRODUCTION_URL: 'other-preview.vercel.app',
+      })
+    ).toBe('development');
+
+    // 6. End-to-end createConfiguredMediaService() & outbox-drain guard integration via process.env
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://dfngybicrsbgbdwcefin.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+    process.env.CLOUDFLARE_R2_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    process.env.CLOUDFLARE_R2_ACCESS_KEY_ID = 'r2-access-key';
+    process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY = 'r2-secret-key';
+    process.env.CLOUDFLARE_R2_BUCKET = 'rhyvia';
+    process.env.CLOUDFLARE_R2_PRIVATE_BUCKET = 'rhyvia-media-private';
+    delete process.env.RHYVIA_APP_ENV;
+    delete process.env.NEXT_PUBLIC_APP_ENV;
+    delete process.env.RHYVIA_MEDIA_WORKER_ALLOW_STAGING;
+
+    // 6a. Canonical production rhyvia.fishu.io.vn without RHYVIA_APP_ENV -> media service allowed
+    process.env.VERCEL_ENV = 'production';
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = 'rhyvia.fishu.io.vn';
+    process.env.NEXT_PUBLIC_SITE_URL = 'https://rhyvia.fishu.io.vn';
+    process.env.VERCEL_URL = 'rhyvia-prod-abc123.vercel.app';
+    expect(createConfiguredMediaService().ok).toBe(true);
+
+    // 6b. Production-project preview -> media service blocked with PRODUCTION_BUCKET_COLLISION
+    process.env.VERCEL_ENV = 'preview';
+    const previewMediaSvc = createConfiguredMediaService();
+    expect(previewMediaSvc.ok).toBe(false);
+    if (!previewMediaSvc.ok) {
+      expect(previewMediaSvc.code).toBe('PRODUCTION_BUCKET_COLLISION');
+    }
+
+    // 6c. rhyvia-staging.vercel.app with conflicting production signals -> media service 503 + outbox-drain 403
+    process.env.RHYVIA_APP_ENV = 'production';
+    process.env.VERCEL_ENV = 'production';
+    process.env.NEXT_PUBLIC_SITE_URL = 'https://rhyvia-staging.vercel.app';
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = 'rhyvia.fishu.io.vn';
+
+    const conflictingMediaSvc = createConfiguredMediaService();
+    expect(conflictingMediaSvc.ok).toBe(false);
+    if (!conflictingMediaSvc.ok) {
+      expect(conflictingMediaSvc.code).toBe('PRODUCTION_BUCKET_COLLISION');
+    }
+
+    const secret = 'rhyvia-prod-hostname-worker-secret-32c!';
+    const ts = String(Math.floor(Date.now() / 1000));
+    const idem = 'idem-rhyvia-staging-conflict-check';
+    const pathname = '/api/v1/media/internal/outbox-drain';
+    const sig = computeWorkerHmacSignature(secret, ts, 'POST', pathname, idem);
+    process.env.RHYVIA_MEDIA_WORKER_SECRET = secret;
+    process.env.RHYVIA_MEDIA_WORKER_REQUIRE_HMAC = 'true';
+
+    const outboxRes = await outboxDrainPost(
+      new Request(`https://rhyvia-staging.vercel.app${pathname}`, {
+        method: 'POST',
+        headers: {
+          'x-rhyvia-worker-timestamp': ts,
+          'x-rhyvia-worker-signature': sig,
+          'x-rhyvia-worker-idempotency-key': idem,
+        },
+      })
+    );
+    expect(outboxRes.status).toBe(403);
+    expect(await outboxRes.json()).toMatchObject({ code: 'STAGING_WORKER_DISABLED' });
+  });
 });
